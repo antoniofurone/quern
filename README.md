@@ -21,6 +21,36 @@ forward pass to other architectures.
 The name comes from the hand quern: a simple mechanism that still grinds the grain
 all the way through.
 
+## Design philosophy: depth over breadth
+
+Frameworks like [candle](https://github.com/huggingface/candle),
+[burn](https://github.com/tracel-ai/burn) or
+[mistral.rs](https://github.com/EricLBuehler/mistral.rs) aim to run many
+architectures on many backends (CPU/CUDA/Metal/WASM) through a shared
+generic `Tensor` abstraction. That's the right design for a reusable
+library — but it means understanding what actually happens for one specific
+model on one specific backend requires tracing through that abstraction's
+dispatch.
+
+`quern` makes the opposite trade: one architecture at a time (GPT-2 today),
+implemented as directly as possible. `ops::matmul`/`layernorm`/`softmax`/`gelu`
+operate on plain `Vec<f32>` with explicit shapes, no generic tensor type, no
+trait dispatch. `model.rs`'s forward pass reads top to bottom as the literal
+sequence of operations on the real weights — nothing is hidden behind an
+abstraction that also has to support every other architecture this engine
+doesn't implement.
+
+This isn't just aesthetics: it's why the CPU-thread dispatch bug (rayon
+re-entered once per row instead of once per call, see the matmul history)
+was easy to find and fix — `matmul` is ~30 literal lines, not a generic
+tensor-ops layer with backend dispatch to unwind first. The cost is real:
+no out-of-the-box support for new architectures (each one is bespoke work,
+tracked in [issue #2](https://github.com/antoniofurone/quern/issues/2)), no
+reuse as a dependency by other projects, no inherited quantization/GGUF
+ecosystem. The roadmap reflects the same priority — maturing the one
+existing path (lazy weight loading, hardware self-tuning) before widening it
+to more architectures, and the HTTP API server deliberately last.
+
 ## Project structure
 
 ```
