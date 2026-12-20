@@ -1,15 +1,61 @@
 //! Elementary numeric operations used by the GPT-2 forward pass (inference
 //! only: no backward, training has been removed).
 
+use rayon::prelude::*;
+
+/// Floor for `matmul`'s per-task output width (in elements): however many
+/// threads are configured (see `hw::cpu_threads` and `--threads`), a task
+/// doesn't get smaller than this, so dispatch/scheduling overhead can't
+/// dominate over actual work. Measured empirically on distilgpt2: below
+/// this, more threads make matmul *slower*, not faster.
+const MIN_MATMUL_CHUNK: usize = 256;
+
 /// y = a(t x n) @ w(n x m) -> t x m
+///
+/// Dispatches to the parallel thread pool exactly once per call, not once
+/// per row: an earlier version called `par_chunks_mut` inside a `for i in
+/// 0..t` loop, which was fine for decode (t=1, the common case once the KV
+/// cache is warm) but, for prefill (t = prompt length, up to hundreds of
+/// rows), re-entered the thread pool hundreds of times per call and made
+/// generation several times *slower* with more threads instead of faster.
 pub fn matmul(a: &[f32], w: &[f32], t: usize, n: usize, m: usize) -> Vec<f32> {
     let mut out = vec![0f32; t * m];
-    for i in 0..t {
-        for k in 0..n {
-            let a_ik = a[i * n + k];
-            for j in 0..m {
-                out[i * m + j] += a_ik * w[k * m + j];
+    let threads = rayon::current_num_threads().max(1);
+    if t >= threads {
+        // Prefill-shaped call (many rows): give each task a handful of
+        // whole rows, so the inner loop stays the cache-friendly "for each
+        // k, add to a contiguous run of columns" pattern.
+        let rows_per_chunk = (t / threads).max(1);
+        out.par_chunks_mut(rows_per_chunk * m).enumerate().for_each(|(c, out_chunk)| {
+            let row0 = c * rows_per_chunk;
+            for (ri, out_row) in out_chunk.chunks_mut(m).enumerate() {
+                let a_row = &a[(row0 + ri) * n..(row0 + ri + 1) * n];
+                for k in 0..n {
+                    let a_ik = a_row[k];
+                    let w_row = &w[k * m..k * m + m];
+                    for (o, &wv) in out_row.iter_mut().zip(w_row) {
+                        *o += a_ik * wv;
+                    }
+                }
             }
+        });
+    } else {
+        // Decode-shaped call (few rows, often just one): split each row's
+        // columns across tasks instead, with a floor so a high thread count
+        // can't slice it into pieces too tiny to be worth parallelizing.
+        let chunk = (m / threads).max(MIN_MATMUL_CHUNK);
+        for i in 0..t {
+            let a_row = &a[i * n..(i + 1) * n];
+            out[i * m..(i + 1) * m].par_chunks_mut(chunk).enumerate().for_each(|(c, out_chunk)| {
+                let j0 = c * chunk;
+                for k in 0..n {
+                    let a_ik = a_row[k];
+                    let w_row = &w[k * m + j0..k * m + j0 + out_chunk.len()];
+                    for (o, &wv) in out_chunk.iter_mut().zip(w_row) {
+                        *o += a_ik * wv;
+                    }
+                }
+            });
         }
     }
     out
