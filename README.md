@@ -6,8 +6,6 @@
   </picture>
 </p>
 
-# quern
-
 A pure inference engine for LLMs downloaded from Hugging Face. No training: it
 loads already-trained weights and generates text. Designed to stay readable and
 to run even on low-powered machines (CPU, no ML framework, no GPU required).
