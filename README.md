@@ -164,7 +164,7 @@ Repos tested: `distilgpt2` (82M parameters, 6 layers — the lightest) and `gpt2
 ### Options
 
 ```bash
-quern --model-dir DIR [--seed N] [--temp X] [--max N] [--max-ram-pct N] "prompt"
+quern --model-dir DIR [--seed N] [--temp X] [--max N] [--max-ram-pct N] [--threads N] "prompt"
 ```
 
 - `--model-dir DIR`: folder with `config.json`, `vocab.json`, `merges.txt`,
@@ -177,6 +177,11 @@ quern --model-dir DIR [--seed N] [--temp X] [--max N] [--max-ram-pct N] "prompt"
 - `--max-ram-pct N`: percentage (1-100) of the currently available RAM that the
   model weights may use (see `hw.rs`). Above that budget, `model.safetensors` is
   memory-mapped instead of read whole into memory. Default `50`.
+- `--threads N`: threads used to parallelize `ops::matmul` (see `hw.rs`). Default
+  `0` (auto: `min(detected cores, 4)` — measured on `distilgpt2`, throughput
+  peaks around 2-4 threads and then *drops* with more, once per-call dispatch
+  overhead outweighs the actual work; bigger models may benefit from a higher
+  value, worth trying explicitly).
 
 Example:
 

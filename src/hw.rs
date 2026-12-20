@@ -1,7 +1,9 @@
-//! Hardware inspection: for now just how much RAM is actually available,
-//! used to decide how to load the model weights (see `safetensors.rs`).
-//! First building block for the broader "inspect the hardware, then
-//! configure itself" direction described in the README's next steps.
+//! Hardware inspection: how much RAM is actually available (used to decide
+//! how to load the model weights, see `safetensors.rs`) and how many CPU
+//! threads to use (used to size the parallel thread pool, see `ops.rs`).
+//! Building blocks for the broader "inspect the hardware, then configure
+//! itself" direction described in the README's next steps. SIMD/GPU-aware
+//! tuning is tracked separately (issue #11), not handled here.
 
 use sysinfo::System;
 
@@ -18,4 +20,10 @@ pub fn ram_budget_bytes(pct: u8) -> u64 {
     };
     sys.refresh_memory();
     sys.available_memory() * pct.min(100) as u64 / 100
+}
+
+/// Number of CPU threads to parallelize matmul across, when not overridden
+/// by `--threads`. Falls back to 1 (sequential) if the OS doesn't report it.
+pub fn cpu_threads() -> usize {
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
 }
