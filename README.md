@@ -1,11 +1,12 @@
 # quern
 
-A pure inference engine for models of the GPT-2 family downloaded from Hugging
-Face (`gpt2`, `distilgpt2`, `gpt2-medium`, ...). No training: it loads
-already-trained weights (`model.safetensors`) and generates text. Designed to
-stay readable and to run even on low-powered machines (CPU, no ML framework, no
-GPU required) — at the cost, for now, of being slow on long contexts (see
-"Limitations and next steps").
+A pure inference engine for LLMs downloaded from Hugging Face. No training: it
+loads already-trained weights and generates text. Designed to stay readable and
+to run even on low-powered machines (CPU, no ML framework, no GPU required).
+GPT-2 (`gpt2`, `distilgpt2`, `gpt2-medium`, ...) is the first model family it
+supports, not the only one planned — see
+[issue #2](https://github.com/antoniofurone/quern/issues/2) for extending the
+forward pass to other architectures.
 
 The name comes from the hand quern: a simple mechanism that still grinds the grain
 all the way through.
@@ -32,11 +33,13 @@ bytes and know nothing about the model; `bpe.rs` only knows how to convert text<
 `model.rs` only knows how to run the forward pass; `generate.rs` orchestrates
 everything for the CLI.
 
-## Architecture (standard GPT-2)
+## Architecture: GPT-2 (first supported family)
 
 `quern` implements exactly the `GPT2LMHeadModel` architecture from Hugging Face, read
 at runtime from `config.json` (so dimensions — number of layers, D, heads — are not
 hardcoded: the same code runs on `distilgpt2` as well as `gpt2` or `gpt2-medium`).
+It's the first model family `quern` supports; other architectures will need their
+own forward pass (see [issue #2](https://github.com/antoniofurone/quern/issues/2)).
 
 ```mermaid
 flowchart TD
@@ -50,7 +53,7 @@ flowchart TD
         C3 --> C4["c_proj projection (+ bias)"]
         C4 --> C5(("x += attn_out<br/>(residual)"))
         C5 --> C6["layernorm(x) [ln_2: gain+bias]"]
-        C6 --> C7["MLP: c_fc (+bias) -> GELU (&quot;gelu_new&quot;) -> c_proj (+bias)"]
+        C6 --> C7["MLP: c_fc (+bias) -> GELU ('gelu_new') -> c_proj (+bias)"]
         C7 --> C8(("x += mlp_out<br/>(residual)"))
     end
 
