@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 180" role="img" aria-label="quern">
+  <title>quern</title>
+  <g>
+    <circle cx="90" cy="90" r="70" fill="#3a3024" stroke="#c9b78f" stroke-width="4"/>
+    <circle cx="90" cy="90" r="52" fill="#b98a4a" stroke="#e8cf9c" stroke-width="3"/>
+    <g stroke="#e8cf9c" stroke-width="4" stroke-linecap="round">
+      <line x1="90" y1="42" x2="90" y2="58"/>
+      <line x1="90" y1="42" x2="90" y2="58" transform="rotate(45 90 90)"/>
+      <line x1="90" y1="42" x2="90" y2="58" transform="rotate(90 90 90)"/>
+      <line x1="90" y1="42" x2="90" y2="58" transform="rotate(135 90 90)"/>
+      <line x1="90" y1="42" x2="90" y2="58" transform="rotate(180 90 90)"/>
+      <line x1="90" y1="42" x2="90" y2="58" transform="rotate(225 90 90)"/>
+      <line x1="90" y1="42" x2="90" y2="58" transform="rotate(270 90 90)"/>
+      <line x1="90" y1="42" x2="90" y2="58" transform="rotate(315 90 90)"/>
+    </g>
+    <circle cx="90" cy="90" r="10" fill="#f2e6c9"/>
+    <circle cx="116" cy="59" r="7" fill="#f2e6c9"/>
+  </g>
+  <text x="190" y="120" font-family="Verdana, Geneva, sans-serif" font-weight="700" font-size="78" fill="#f2e6c9">quern</text>
+</svg>
