@@ -212,6 +212,23 @@ impl Bpe {
 mod tests {
     use super::*;
 
+    #[test]
+    fn byte_to_unicode_is_a_bijection() {
+        let table = byte_to_unicode();
+        let mut seen = std::collections::HashSet::new();
+        for &c in &table {
+            assert!(seen.insert(c), "character {c:?} mapped from more than one byte");
+        }
+        assert_eq!(seen.len(), 256);
+    }
+
+    #[test]
+    fn pretokenize_splits_contractions_words_and_punctuation() {
+        assert_eq!(Bpe::pretokenize("don't"), vec!["don", "'t"]);
+        assert_eq!(Bpe::pretokenize("He said hi."), vec!["He", " said", " hi", "."]);
+        assert_eq!(Bpe::pretokenize("a  b"), vec!["a", " ", " b"]);
+    }
+
     /// Requires `models/distilgpt2/{vocab.json,merges.txt}` (see
     /// `scripts/fetch_hf_model.py`): if the folder doesn't exist the test
     /// fails immediately with an I/O error, not silently.

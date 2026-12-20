@@ -14,6 +14,7 @@
 //! 0 — once the window fills up.
 
 use crate::bpe::Bpe;
+use crate::hw;
 use crate::json;
 use crate::ops::{add_bias, gelu, layernorm, matmul, softmax};
 use crate::safetensors::SafeTensors;
@@ -73,8 +74,11 @@ fn join(dir: &str, file: &str) -> String {
 
 impl Gpt2Model {
     /// Loads model and tokenizer from a folder downloaded with
-    /// `scripts/fetch_hf_model.py` (or a manual equivalent).
-    pub fn load(dir: &str) -> Result<(Gpt2Model, Bpe), String> {
+    /// `scripts/fetch_hf_model.py` (or a manual equivalent). `max_ram_pct`
+    /// caps how much of the available RAM the weights may use (see `hw.rs`);
+    /// above that, `model.safetensors` is memory-mapped instead of read
+    /// whole into memory.
+    pub fn load(dir: &str, max_ram_pct: u8) -> Result<(Gpt2Model, Bpe), String> {
         let config_path = join(dir, "config.json");
         let config_src = fs::read_to_string(&config_path).map_err(|e| format!("{config_path}: {e}"))?;
         let config = json::parse(&config_src)?;
@@ -94,7 +98,8 @@ impl Gpt2Model {
         let eps = config.get("layer_norm_epsilon").and_then(json::Value::as_f64).unwrap_or(1e-5) as f32;
         let eos_token_id = config.get("eos_token_id").and_then(json::Value::as_usize).unwrap_or(50256) as u32;
 
-        let st = SafeTensors::load(&join(dir, "model.safetensors"))?;
+        let ram_budget = hw::ram_budget_bytes(max_ram_pct);
+        let st = SafeTensors::load(&join(dir, "model.safetensors"), ram_budget)?;
         let wte = st.get_f32("transformer.wte.weight")?;
         let wpe = st.get_f32("transformer.wpe.weight")?;
         let ln_f_w = st.get_f32("transformer.ln_f.weight")?;
@@ -209,5 +214,36 @@ impl Gpt2Model {
         let last = &x[(tn - 1) * d..tn * d];
         // Output head = transposed embedding (weight tying), as in GPT-2.
         (0..self.cfg.vocab).map(|tok| (0..d).map(|e| last[e] * self.wte[tok * d + e]).sum()).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Requires `models/distilgpt2` (see `scripts/fetch_hf_model.py`): checks
+    /// that running the forward pass token-by-token through the KV cache
+    /// gives the same logits as a single forward pass over the whole
+    /// sequence at once -- the property `generate.rs`'s sliding-window shift
+    /// relies on when it rebuilds the cache for a retained window.
+    #[test]
+    fn incremental_forward_matches_single_pass_forward() {
+        let (model, bpe) = Gpt2Model::load("models/distilgpt2", 100).unwrap();
+        let toks: Vec<usize> = bpe.encode("The quick brown fox").into_iter().map(|t| t as usize).collect();
+        assert!(toks.len() > 1, "need more than one token to test incremental forward");
+
+        let mut cache_full = model.new_cache();
+        let logits_full = model.forward(&toks, 0, &mut cache_full);
+
+        let mut cache_inc = model.new_cache();
+        let mut logits_inc = model.forward(&toks[..1], 0, &mut cache_inc);
+        for i in 1..toks.len() {
+            logits_inc = model.forward(&toks[i..i + 1], i, &mut cache_inc);
+        }
+
+        assert_eq!(logits_full.len(), logits_inc.len());
+        for (a, b) in logits_full.iter().zip(logits_inc.iter()) {
+            assert!((a - b).abs() < 1e-3, "logits diverge: {a} vs {b}");
+        }
     }
 }

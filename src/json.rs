@@ -240,3 +240,52 @@ impl<'a> Parser<'a> {
         s.parse::<f64>().map(Value::Num).map_err(|e| format!("numero non valido '{s}': {e}"))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_scalars() {
+        assert_eq!(parse("null").unwrap().as_str(), None);
+        assert_eq!(parse("true").unwrap().as_f64(), None); // Bool has no as_f64
+        assert_eq!(parse("42").unwrap().as_f64(), Some(42.0));
+        assert_eq!(parse("-3.5e2").unwrap().as_f64(), Some(-350.0));
+        assert_eq!(parse("\"hi\"").unwrap().as_str(), Some("hi"));
+    }
+
+    #[test]
+    fn parses_string_escapes_including_unicode_surrogate_pair() {
+        let v = parse(r#""a\n\t\"\u00e9\ud83d\ude00""#).unwrap();
+        assert_eq!(v.as_str(), Some("a\n\t\"\u{e9}\u{1f600}"));
+    }
+
+    #[test]
+    fn parses_nested_object_and_array() {
+        let v = parse(r#"{"a": [1, 2, {"b": "c"}], "d": null}"#).unwrap();
+        let a = v.get("a").unwrap().as_arr().unwrap();
+        assert_eq!(a[0].as_f64(), Some(1.0));
+        assert_eq!(a[2].get("b").unwrap().as_str(), Some("c"));
+        assert!(v.get("d").unwrap().as_str().is_none());
+        assert!(v.get("missing").is_none());
+    }
+
+    #[test]
+    fn parses_empty_object_and_array() {
+        assert!(parse("{}").unwrap().as_obj().unwrap().is_empty());
+        assert!(parse("[]").unwrap().as_arr().unwrap().is_empty());
+    }
+
+    #[test]
+    fn as_usize_truncates_floats() {
+        assert_eq!(parse("1024.0").unwrap().as_usize(), Some(1024));
+    }
+
+    #[test]
+    fn rejects_malformed_input() {
+        assert!(parse("{\"a\": }").is_err());
+        assert!(parse("[1, 2").is_err());
+        assert!(parse("\"unterminated").is_err());
+        assert!(parse("not json").is_err());
+    }
+}

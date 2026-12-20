@@ -8,6 +8,7 @@
 
 mod bpe;
 mod generate;
+mod hw;
 mod json;
 mod model;
 mod ops;

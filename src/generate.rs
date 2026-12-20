@@ -27,9 +27,12 @@ fn sample(logits: &[f32], temp: f32, rng: &mut Rng) -> usize {
 
 fn usage() -> ! {
     eprintln!(
-        "uso: quern --model-dir DIR [--seed N] [--temp X] [--max N] \"prompt\"\n\n\
+        "uso: quern --model-dir DIR [--seed N] [--temp X] [--max N] [--max-ram-pct N] \"prompt\"\n\n\
          DIR deve contenere config.json, vocab.json, merges.txt, model.safetensors\n\
-         (vedi scripts/fetch_hf_model.py per scaricarli da Hugging Face)."
+         (vedi scripts/fetch_hf_model.py per scaricarli da Hugging Face).\n\n\
+         --max-ram-pct N: percentuale (1-100) della RAM disponibile usabile per i pesi\n\
+         del modello; oltre quella soglia model.safetensors viene mappato in memoria\n\
+         (mmap) invece che letto per intero. Default 50."
     );
     process::exit(1);
 }
@@ -38,6 +41,7 @@ pub fn run(mut args: impl Iterator<Item = String>) {
     let mut seed = 42u64;
     let mut temp = 0.8f32;
     let mut max_new = 64usize;
+    let mut max_ram_pct = 50u8;
     let mut model_dir: Option<String> = None;
     let mut prompt: Option<String> = None;
 
@@ -46,14 +50,18 @@ pub fn run(mut args: impl Iterator<Item = String>) {
             "--seed" => seed = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
             "--temp" => temp = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
             "--max" => max_new = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
+            "--max-ram-pct" => max_ram_pct = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
             "--model-dir" => model_dir = args.next(),
             _ => prompt = Some(a),
         }
     }
     let model_dir = model_dir.unwrap_or_else(|| usage());
     let prompt = prompt.unwrap_or_else(|| usage());
+    if max_ram_pct == 0 || max_ram_pct > 100 {
+        usage();
+    }
 
-    let (model, bpe) = Gpt2Model::load(&model_dir).unwrap_or_else(|e| {
+    let (model, bpe) = Gpt2Model::load(&model_dir, max_ram_pct).unwrap_or_else(|e| {
         eprintln!("errore caricamento modello: {e}");
         process::exit(1);
     });

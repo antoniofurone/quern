@@ -1,11 +1,11 @@
 # quern
 
-A pure inference engine, with no external dependencies, for models of the GPT-2
-family downloaded from Hugging Face (`gpt2`, `distilgpt2`, `gpt2-medium`, ...). No
-training: it loads already-trained weights (`model.safetensors`) and generates text.
-Designed to stay readable and to run even on low-powered machines (CPU, no ML
-framework, no GPU required) — at the cost, for now, of being slow on long contexts
-(see "Limitations and next steps").
+A pure inference engine for models of the GPT-2 family downloaded from Hugging
+Face (`gpt2`, `distilgpt2`, `gpt2-medium`, ...). No training: it loads
+already-trained weights (`model.safetensors`) and generates text. Designed to
+stay readable and to run even on low-powered machines (CPU, no ML framework, no
+GPU required) — at the cost, for now, of being slow on long contexts (see
+"Limitations and next steps").
 
 The name comes from the hand quern: a simple mechanism that still grinds the grain
 all the way through.
@@ -103,20 +103,33 @@ GPT-2/DistilGPT-2/GPT-Neo: each byte is first remapped to a printable unicode
 character (so even control bytes become "normal" characters the BPE can work with),
 then the text is pre-tokenized (English contractions, words, numbers, punctuation,
 whitespace — the same split as GPT-2's reference regex, here rewritten by hand using
-the unicode classifications already present in std's `char`, without a regex crate),
-and finally each pre-token is repeatedly merged according to the priority order in
+the unicode classifications already present in std's `char`), and finally each
+pre-token is repeatedly merged according to the priority order in
 `merges.txt` until only symbols already present in `vocab.json` remain.
 
 ## Build
-
-Only the standard Rust toolchain is needed (no external dependencies in
-`Cargo.toml`).
 
 ```bash
 cargo build --release
 ```
 
 The binary is created at `target/release/quern`.
+
+## Testing
+
+```bash
+cargo test --release
+```
+
+Most tests are pure unit tests (parsing, numeric ops, the RNG, the BPE
+pre-tokenizer, safetensors loading in both the eager and memory-mapped
+paths) and need nothing beyond the repo itself. A couple of tests exercise
+real model weights — the BPE encoder against known GPT-2 token ids, and the
+KV cache by checking that running the forward pass token-by-token gives the
+same logits as a single pass over the whole sequence — and require
+`models/distilgpt2` to already be downloaded (see below); if it's missing,
+those two tests fail with a plain I/O error rather than being silently
+skipped.
 
 ## Downloading a model
 
@@ -142,7 +155,7 @@ Repos tested: `distilgpt2` (82M parameters, 6 layers — the lightest) and `gpt2
 ### Options
 
 ```bash
-quern --model-dir DIR [--seed N] [--temp X] [--max N] "prompt"
+quern --model-dir DIR [--seed N] [--temp X] [--max N] [--max-ram-pct N] "prompt"
 ```
 
 - `--model-dir DIR`: folder with `config.json`, `vocab.json`, `merges.txt`,
@@ -152,6 +165,9 @@ quern --model-dir DIR [--seed N] [--temp X] [--max N] "prompt"
   token, deterministic). Default `0.8`.
 - `--max N`: maximum number of new tokens to generate (stops earlier if the model
   emits `<|endoftext|>`). Default `64`.
+- `--max-ram-pct N`: percentage (1-100) of the currently available RAM that the
+  model weights may use (see `hw.rs`). Above that budget, `model.safetensors` is
+  memory-mapped instead of read whole into memory. Default `50`.
 
 Example:
 
@@ -159,36 +175,13 @@ Example:
 ./target/release/quern --model-dir models/distilgpt2 --seed 7 --temp 0.7 --max 40 "The weather today is"
 ```
 
-## Limitations and next steps
+## Known limitations and roadmap
 
-- **Fully loaded into RAM**: `distilgpt2` takes about 330MB of RAM for the weights
-  alone. Memory-mapped loading is the natural next step for larger models or
-  weaker machines.
-- **GPT-2 family only**: no RoPE, no GQA, no local attention — other families
-  (LLaMA-style, GPT-Neo-style) would require a different forward pass.
-- **`model.safetensors` only**: repos that only publish `pytorch_model.bin` are not
-  supported (would need a pickle+zip parser, out of scope for now).
-- **Quantization (F32 only)**: the model folders we download today (`gpt2`,
-  `distilgpt2`, `gpt2-medium`) only publish `model.safetensors` in F32 — quern
-  doesn't read any other dtype (see `SafeTensors::get_f32`). Lower-precision repos
-  aren't available for these models, so quantization (f16/int8) isn't something we
-  get "for free" from the download: it would have to be an engine feature we build
-  ourselves (e.g. converting weights at load time with a chosen scale/zero-point
-  scheme, or quantized matmul kernels), trading some accuracy for less RAM and
-  faster CPU matmuls — worth a dedicated design pass rather than bundling it here.
-- **No hardware self-tuning**: today the run configuration (threading, batch size,
-  precision, ...) is fixed rather than adapted to the machine it runs on. A future
-  step is to inspect the available hardware at startup (CPU core count, available
-  RAM, SIMD features, GPU if any) and then decide the
-  configuration to run with automatically — including, for the less mechanical
-  trade-offs, by delegating the decision to an LLM (a general-purpose model should
-  be enough for this) rather than hand-written heuristics.
-- **No standard API server** (deliberately last): today `quern` is only a CLI.
-  Exposing an OpenAI-compatible HTTP API (`/v1/completions` /
-  `/v1/chat/completions`) would let it be used as a drop-in backend by agent
-  frameworks and SDKs (e.g. Google ADK, LangChain, OpenAI SDK clients, ...)
-  without each one needing a custom integration — but it makes more sense once
-  the engine itself (context handling, hardware tuning) is in better shape.
+Tracked as [GitHub issues](https://github.com/antoniofurone/quern/issues) rather
+than here, so they can be prioritized and closed independently: lazy paged-in
+weights for models bigger than RAM, support for model families beyond GPT-2,
+`pytorch_model.bin` support, weight quantization, hardware self-tuning beyond
+RAM, and (deliberately last) a standard OpenAI-compatible HTTP API server.
 
 ## License
 
