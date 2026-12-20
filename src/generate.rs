@@ -1,0 +1,113 @@
+//! The executable's only mode: loads a GPT-2 model downloaded from
+//! Hugging Face (see `scripts/fetch_hf_model.py`) and generates text
+//! autoregressively starting from a prompt.
+
+use crate::model::Gpt2Model;
+use crate::ops::softmax;
+use crate::rng::Rng;
+use std::process;
+
+/// Samples the next token from the logits. temp <= 0 => greedy (argmax,
+/// deterministic); otherwise softmax with temperature and cumulative-sum sampling.
+fn sample(logits: &[f32], temp: f32, rng: &mut Rng) -> usize {
+    if temp <= 0.0 {
+        return logits.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0;
+    }
+    let mut p: Vec<f32> = logits.iter().map(|l| l / temp).collect();
+    softmax(&mut p);
+    let mut r = rng.uniform();
+    for (i, w) in p.iter().enumerate() {
+        r -= w;
+        if r <= 0.0 {
+            return i;
+        }
+    }
+    p.len() - 1 // fallback for floating-point rounding
+}
+
+fn usage() -> ! {
+    eprintln!(
+        "uso: quern --model-dir DIR [--seed N] [--temp X] [--max N] \"prompt\"\n\n\
+         DIR deve contenere config.json, vocab.json, merges.txt, model.safetensors\n\
+         (vedi scripts/fetch_hf_model.py per scaricarli da Hugging Face)."
+    );
+    process::exit(1);
+}
+
+pub fn run(mut args: impl Iterator<Item = String>) {
+    let mut seed = 42u64;
+    let mut temp = 0.8f32;
+    let mut max_new = 64usize;
+    let mut model_dir: Option<String> = None;
+    let mut prompt: Option<String> = None;
+
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--seed" => seed = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
+            "--temp" => temp = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
+            "--max" => max_new = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
+            "--model-dir" => model_dir = args.next(),
+            _ => prompt = Some(a),
+        }
+    }
+    let model_dir = model_dir.unwrap_or_else(|| usage());
+    let prompt = prompt.unwrap_or_else(|| usage());
+
+    let (model, bpe) = Gpt2Model::load(&model_dir).unwrap_or_else(|e| {
+        eprintln!("errore caricamento modello: {e}");
+        process::exit(1);
+    });
+    eprintln!(
+        "[quern: {} layer, d={}, {} head, vocab={}, ctx={}]",
+        model.cfg.layers, model.cfg.d, model.cfg.heads, model.cfg.vocab, model.cfg.ctx
+    );
+
+    let mut toks: Vec<usize> = bpe.encode(&prompt).into_iter().map(|id| id as usize).collect();
+    if toks.is_empty() {
+        toks = bpe.encode(" ").into_iter().map(|id| id as usize).collect();
+    }
+    if toks.len() > model.cfg.ctx {
+        toks = toks[toks.len() - model.cfg.ctx..].to_vec();
+    }
+    let start = toks.len(); // from here on these are generated tokens, not the prompt
+    let mut rng = Rng::new(seed);
+    let mut cache = model.new_cache();
+
+    // `window` mirrors exactly what's in `cache`: cache position i holds the
+    // K/V of window[i]. `toks` instead is the full output (prompt +
+    // generated), never truncated, used only to decode the final text.
+    let mut window = toks.clone();
+    let mut logits = model.forward(&window, 0, &mut cache); // prefill
+
+    // Autoregressive generation with a sliding KV cache: most steps run the
+    // forward pass on just the token that was just generated, reusing the
+    // cached K/V. GPT-2's positions are a learned table of `n_positions`
+    // rows, so once `window` is full we can't just keep appending — instead
+    // we drop its oldest half and recompute the cache for what's kept,
+    // rebasing positions to start again at 0. That recompute is O(window),
+    // but it only happens once every ~ctx/2 tokens, so the amortized
+    // per-token cost stays low; the trade-off is that the model gradually
+    // loses visibility into the oldest half of the discarded context.
+    for i in 0..max_new {
+        let next = sample(&logits, temp, &mut rng);
+        if next as u32 == model.cfg.eos_token_id {
+            break;
+        }
+        toks.push(next);
+        if i + 1 == max_new {
+            break;
+        }
+
+        if window.len() >= model.cfg.ctx {
+            let drop_n = (window.len() / 2).max(1);
+            window.drain(0..drop_n);
+            cache = model.new_cache();
+            model.forward(&window, 0, &mut cache);
+        }
+        let pos = window.len();
+        window.push(next);
+        logits = model.forward(&[next], pos, &mut cache);
+    }
+    let generated: Vec<u32> = toks[start..].iter().map(|&t| t as u32).collect();
+    println!("{}", bpe.decode(&generated));
+}

@@ -1,0 +1,242 @@
+//! Minimal JSON parser (a subset sufficient for `config.json`, `vocab.json`
+//! and the `model.safetensors` header): no external dependency.
+
+use std::collections::HashMap;
+
+#[derive(Debug, Clone)]
+pub enum Value {
+    Null,
+    // The files we read (config.json, vocab.json, safetensors header) have
+    // the occasional boolean value (e.g. "use_cache"), but no field we read
+    // needs it: the parser represents it anyway to stay a complete JSON
+    // parser, not just for the fields we need today.
+    #[allow(dead_code)]
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<Value>),
+    Obj(HashMap<String, Value>),
+}
+
+impl Value {
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Value::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Value::Num(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    pub fn as_usize(&self) -> Option<usize> {
+        self.as_f64().map(|n| n as usize)
+    }
+
+    pub fn as_obj(&self) -> Option<&HashMap<String, Value>> {
+        match self {
+            Value::Obj(o) => Some(o),
+            _ => None,
+        }
+    }
+
+    pub fn as_arr(&self) -> Option<&[Value]> {
+        match self {
+            Value::Arr(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        self.as_obj().and_then(|o| o.get(key))
+    }
+}
+
+/// Parses a complete JSON document. Errors reported as a string (line/column
+/// not tracked: not needed for the small, machine-generated files we read).
+pub fn parse(src: &str) -> Result<Value, String> {
+    let chars: Vec<char> = src.chars().collect();
+    let mut p = Parser { c: &chars, i: 0 };
+    p.skip_ws();
+    let v = p.parse_value()?;
+    p.skip_ws();
+    Ok(v)
+}
+
+struct Parser<'a> {
+    c: &'a [char],
+    i: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn peek(&self) -> Option<char> {
+        self.c.get(self.i).copied()
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let ch = self.peek();
+        if ch.is_some() {
+            self.i += 1;
+        }
+        ch
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(' ' | '\t' | '\n' | '\r')) {
+            self.i += 1;
+        }
+    }
+
+    fn expect(&mut self, ch: char) -> Result<(), String> {
+        match self.bump() {
+            Some(c) if c == ch => Ok(()),
+            other => Err(format!("atteso '{ch}', trovato {other:?} a pos {}", self.i)),
+        }
+    }
+
+    fn parse_value(&mut self) -> Result<Value, String> {
+        self.skip_ws();
+        match self.peek() {
+            Some('{') => self.parse_obj(),
+            Some('[') => self.parse_arr(),
+            Some('"') => self.parse_str().map(Value::Str),
+            Some('t') => self.parse_lit("true", Value::Bool(true)),
+            Some('f') => self.parse_lit("false", Value::Bool(false)),
+            Some('n') => self.parse_lit("null", Value::Null),
+            Some(c) if c == '-' || c.is_ascii_digit() => self.parse_num(),
+            other => Err(format!("valore inatteso {other:?} a pos {}", self.i)),
+        }
+    }
+
+    fn parse_lit(&mut self, lit: &str, val: Value) -> Result<Value, String> {
+        for want in lit.chars() {
+            self.expect(want)?;
+        }
+        Ok(val)
+    }
+
+    fn parse_obj(&mut self) -> Result<Value, String> {
+        self.expect('{')?;
+        let mut map = HashMap::new();
+        self.skip_ws();
+        if self.peek() == Some('}') {
+            self.i += 1;
+            return Ok(Value::Obj(map));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_str()?;
+            self.skip_ws();
+            self.expect(':')?;
+            let val = self.parse_value()?;
+            map.insert(key, val);
+            self.skip_ws();
+            match self.bump() {
+                Some(',') => continue,
+                Some('}') => break,
+                other => return Err(format!("atteso ',' o '}}' nell'oggetto, trovato {other:?}")),
+            }
+        }
+        Ok(Value::Obj(map))
+    }
+
+    fn parse_arr(&mut self) -> Result<Value, String> {
+        self.expect('[')?;
+        let mut out = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(']') {
+            self.i += 1;
+            return Ok(Value::Arr(out));
+        }
+        loop {
+            let val = self.parse_value()?;
+            out.push(val);
+            self.skip_ws();
+            match self.bump() {
+                Some(',') => continue,
+                Some(']') => break,
+                other => return Err(format!("atteso ',' o ']' nell'array, trovato {other:?}")),
+            }
+        }
+        Ok(Value::Arr(out))
+    }
+
+    fn parse_str(&mut self) -> Result<String, String> {
+        self.expect('"')?;
+        let mut out = String::new();
+        loop {
+            match self.bump() {
+                None => return Err("stringa non terminata".to_string()),
+                Some('"') => break,
+                Some('\\') => match self.bump() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('/') => out.push('/'),
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('r') => out.push('\r'),
+                    Some('b') => out.push('\u{8}'),
+                    Some('f') => out.push('\u{c}'),
+                    Some('u') => {
+                        let cp = self.parse_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&cp) {
+                            // high surrogate: must be followed by a low \uXXXX
+                            self.expect('\\')?;
+                            self.expect('u')?;
+                            let low = self.parse_hex4()?;
+                            let c = 0x10000
+                                + (cp - 0xD800) * 0x400
+                                + (low.wrapping_sub(0xDC00));
+                            out.push(char::from_u32(c).unwrap_or('\u{FFFD}'));
+                        } else {
+                            out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                        }
+                    }
+                    other => return Err(format!("escape sconosciuto \\{other:?}")),
+                },
+                Some(c) => out.push(c),
+            }
+        }
+        Ok(out)
+    }
+
+    fn parse_hex4(&mut self) -> Result<u32, String> {
+        let mut v = 0u32;
+        for _ in 0..4 {
+            let c = self.bump().ok_or("escape \\u incompleto")?;
+            v = v * 16 + c.to_digit(16).ok_or("cifra esadecimale non valida")?;
+        }
+        Ok(v)
+    }
+
+    fn parse_num(&mut self) -> Result<Value, String> {
+        let start = self.i;
+        if self.peek() == Some('-') {
+            self.i += 1;
+        }
+        while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
+            self.i += 1;
+        }
+        if self.peek() == Some('.') {
+            self.i += 1;
+            while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
+                self.i += 1;
+            }
+        }
+        if matches!(self.peek(), Some('e' | 'E')) {
+            self.i += 1;
+            if matches!(self.peek(), Some('+' | '-')) {
+                self.i += 1;
+            }
+            while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
+                self.i += 1;
+            }
+        }
+        let s: String = self.c[start..self.i].iter().collect();
+        s.parse::<f64>().map(Value::Num).map_err(|e| format!("numero non valido '{s}': {e}"))
+    }
+}
