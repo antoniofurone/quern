@@ -6,9 +6,13 @@
   </picture>
 </p>
 
-A pure inference engine for LLMs downloaded from Hugging Face. No training: it
-loads already-trained weights and generates text. Designed to stay readable and
-to run even on low-powered machines (CPU, no ML framework, no GPU required).
+A pure inference engine for LLMs in `model.safetensors` format. No training: it
+loads already-trained weights and generates text. The weights can come from
+anywhere (Hugging Face, a private registry, your own fine-tune, ...) — all
+that matters is that they match a supported architecture and file format; the
+bundled download script just happens to target Hugging Face today. Designed
+to stay readable and to run even on low-powered machines (CPU, no ML
+framework, no GPU required).
 GPT-2 (`gpt2`, `distilgpt2`, `gpt2-medium`, ...) is the first model family it
 supports, not the only one planned — see
 [issue #2](https://github.com/antoniofurone/quern/issues/2) for extending the
@@ -31,7 +35,7 @@ src/
   rng.rs          pseudo-random generator (xorshift64*) for sampling
   generate.rs     CLI: arg parsing, autoregressive loop, sampling
 scripts/
-  fetch_hf_model.py   downloads config/vocab/merges/weights of an HF repo into a folder
+  fetch_hf_model.py   downloads config/vocab/merges/weights from a Hugging Face repo into a folder
 ```
 
 Modules are split by responsibility: `json.rs`/`safetensors.rs` only know how to read
@@ -76,6 +80,12 @@ skipped.
 
 ## Downloading a model
 
+`quern` itself doesn't care where a model directory comes from — it only needs
+`config.json`, `vocab.json`, `merges.txt` and `model.safetensors` in a
+supported architecture (see [Supported model families](#supported-model-families)).
+A helper script is included for the common case of pulling one from Hugging
+Face:
+
 ```bash
 python3 scripts/fetch_hf_model.py --repo distilgpt2 --out models/distilgpt2
 ```
@@ -85,9 +95,10 @@ Downloads `config.json`, `vocab.json`, `merges.txt`, `model.safetensors` (~330MB
 install). The `models/` folder is not tracked in git (see `.gitignore`).
 
 Repos tested: `distilgpt2` (82M parameters, 6 layers — the lightest) and `gpt2`
-(124M, 12 layers). Any HF repo with a `GPT2LMHeadModel` architecture and a
-`model.safetensors` file should work the same way, since dimensions are read from
-`config.json` at runtime.
+(124M, 12 layers). Any Hugging Face repo with a `GPT2LMHeadModel` architecture
+and a `model.safetensors` file should work the same way, since dimensions are
+read from `config.json` at runtime — and so should any other source of
+weights in that same format, HF or not.
 
 ## Generating text
 
