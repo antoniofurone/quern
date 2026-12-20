@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.svg">
+    <img alt="quern" src="assets/logo-light.svg" width="360">
+  </picture>
+</p>
+
 # quern
 
 A pure inference engine for models of the GPT-2 family downloaded from Hugging
