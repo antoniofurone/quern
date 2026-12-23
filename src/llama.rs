@@ -296,8 +296,14 @@ mod tests {
     /// committed to the repo -- see the README's model-download section):
     /// this test is skipped with a clear message when the folder isn't
     /// there, the same way `gemma.rs`'s/`qwen2.rs`'s real-model tests are.
+    ///
+    /// `max_ram_pct` is deliberately tiny -- see `gemma.rs`'s equivalent
+    /// helper for why (issue #43's BF16 caching, combined with several
+    /// families' tests loading concurrently, can OOM a modest machine at
+    /// a generous budget; this test doesn't need that cache's speed
+    /// benefit for a five-token prompt).
     fn load_real_model() -> Option<(LlamaModel, Bpe)> {
-        match LlamaModel::load("models/Llama-3.2-1B", 100, false) {
+        match LlamaModel::load("models/Llama-3.2-1B", 1, false) {
             Ok(pair) => Some(pair),
             Err(_) => {
                 eprintln!("skipping: models/Llama-3.2-1B not present (gated model, needs a Hugging Face token)");

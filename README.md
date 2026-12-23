@@ -279,7 +279,24 @@ quern --model-dir DIR [--seed N] [--temp X] [--max N] [--max-ram-pct N] [--quant
   "available RAM" accounts for a cgroup memory limit (Docker, Kubernetes,
   Cloud Run and similar all enforce these) when one is actually set, not just
   the host's own memory — otherwise `--max-ram-pct` could compute a budget
-  bigger than what a container is really allowed to use.
+  bigger than what a container is really allowed to use. Also governs a
+  second decision, not its own flag: Gemma/Qwen2/Llama 3.2 checkpoints
+  ship as BF16, whose two-byte elements can never be viewed in place as
+  `f32` the way F32 can — every access would otherwise re-decode the
+  *entire* tensor from scratch, every forward pass, every generated
+  token. If the decoded size fits `--max-ram-pct`'s budget, every BF16
+  tensor is decoded to `f32` **once**, at load, and cached for the rest
+  of the run instead
+  ([issue #43](https://github.com/antoniofurone/quern/issues/43)) —
+  logged at startup as `"BF16 weights decoded once and cached as f32"`.
+  Measured on real checkpoints (`--threads 1`, to isolate it from thread
+  scheduling): decode throughput improved ~3x on `Qwen2.5-0.5B` and ~4.4x
+  on `Llama-3.2-1B`. If it doesn't fit the budget, weights stay decoded
+  lazily on every access, same as before this existed — exactly the
+  `--max-ram-pct` trade-off `SafeTensors::load`'s own eager-vs-mmap choice
+  already makes for F32, just one level up. Skipped entirely under
+  `--quantize` (see below): that flag already asks explicitly to minimize
+  RAM, which caching back to full `f32` size would quietly undo.
 - `--quantize`: converts every weight matrix (attention/MLP projections,
   embeddings — rank ≥ 2 tensors, the ones that actually dominate a model's
   parameter count) to symmetric per-row int8 right after loading, freeing
@@ -291,8 +308,11 @@ quern --model-dir DIR [--seed N] [--temp X] [--max N] [--max-ram-pct N] [--quant
   essentially no RAM saved. Cuts weight RAM to about a quarter of F32 (half
   of BF16) — logged at startup as `before_mb`/`after_mb` — but doesn't speed
   up matmul itself: each quantized tensor is dequantized back to `f32` on
-  every access (same cost shape as the existing BF16 decode-on-access
-  path), not multiplied in int8 directly, which would need SIMD intrinsics
+  every access, every forward pass (unlike the BF16 caching described
+  below, deliberately *not* applied here — `--quantize` is an explicit
+  request to minimize RAM, which caching every tensor back to full `f32`
+  size would quietly undo), not multiplied in int8 directly, which would
+  need SIMD intrinsics
   (deliberately out of scope here, tracked separately in
   [issue #11](https://github.com/antoniofurone/quern/issues/11)). Accuracy
   impact in practice (checked against the same prompt without `--quantize`):
