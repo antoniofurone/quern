@@ -1,5 +1,8 @@
-//! Elementary numeric operations used by the GPT-2 forward pass (inference
-//! only: no backward, training has been removed).
+//! Elementary numeric operations used by model forward passes (inference
+//! only: no backward, training has been removed). `matmul`/`layernorm`/
+//! `softmax`/`gelu` are used by GPT-2 (`model.rs`); `matmul_wt`/`rmsnorm`/
+//! `apply_rope` by Gemma (`gemma.rs`) -- see each one's doc comment for why
+//! they're different functions rather than one shared, more general one.
 
 use rayon::prelude::*;
 
@@ -61,6 +64,47 @@ pub fn matmul(a: &[f32], w: &[f32], t: usize, n: usize, m: usize) -> Vec<f32> {
     out
 }
 
+/// y = a(t x n) @ w(m x n)^T -> t x m, where `w` is stored *out-features*
+/// major: row `j` is output feature `j`'s own `n`-length weight vector --
+/// the layout every plain `nn.Linear` weight has in a Hugging Face
+/// checkpoint (Gemma's `q_proj`/`k_proj`/.../`down_proj`, all bias-free).
+/// `matmul`'s `w` is laid out the other way around (in-features major),
+/// which is what GPT-2's `Conv1D` weights happen to already be -- the two
+/// layouts need genuinely different inner loops (a running sum spread
+/// across contiguous output columns here vs. a per-output-element dot
+/// product there), so this is a second function rather than a transposed
+/// call into the first.
+pub fn matmul_wt(a: &[f32], w: &[f32], t: usize, n: usize, m: usize) -> Vec<f32> {
+    let mut out = vec![0f32; t * m];
+    let threads = rayon::current_num_threads().max(1);
+    if t >= threads {
+        let rows_per_chunk = (t / threads).max(1);
+        out.par_chunks_mut(rows_per_chunk * m).enumerate().for_each(|(c, out_chunk)| {
+            let row0 = c * rows_per_chunk;
+            for (ri, out_row) in out_chunk.chunks_mut(m).enumerate() {
+                let a_row = &a[(row0 + ri) * n..(row0 + ri + 1) * n];
+                for (j, o) in out_row.iter_mut().enumerate() {
+                    let w_row = &w[j * n..(j + 1) * n];
+                    *o = a_row.iter().zip(w_row).map(|(x, y)| x * y).sum();
+                }
+            }
+        });
+    } else {
+        let chunk = (m / threads).max(MIN_MATMUL_CHUNK);
+        for i in 0..t {
+            let a_row = &a[i * n..(i + 1) * n];
+            out[i * m..(i + 1) * m].par_chunks_mut(chunk).enumerate().for_each(|(c, out_chunk)| {
+                let j0 = c * chunk;
+                for (jj, o) in out_chunk.iter_mut().enumerate() {
+                    let w_row = &w[(j0 + jj) * n..(j0 + jj + 1) * n];
+                    *o = a_row.iter().zip(w_row).map(|(x, y)| x * y).sum();
+                }
+            });
+        }
+    }
+    out
+}
+
 /// Adds the bias (length m) to every row of y (t x m), in place.
 pub fn add_bias(y: &mut [f32], bias: &[f32], t: usize, m: usize) {
     for i in 0..t {
@@ -100,9 +144,61 @@ pub fn softmax(v: &mut [f32]) {
     }
 }
 
-/// Tanh approximation of GELU ("gelu_new", the same one used by GPT-2/BERT).
+/// Tanh approximation of GELU ("gelu_new", the same one used by GPT-2/BERT,
+/// and -- verified against Google's reference implementation -- by
+/// Gemma's GeGLU MLP too).
 pub fn gelu(x: f32) -> f32 {
     0.5 * x * (1.0 + (0.7978845608 * (x + 0.044715 * x * x * x)).tanh())
+}
+
+/// RMSNorm (root-mean-square layer norm): normalizes each row by its RMS
+/// only, with no mean subtraction (unlike `layernorm`), then scales by
+/// `weight`. When `unit_offset` is true the scale applied is `1 + weight`
+/// instead of plain `weight` -- Gemma's own convention, verified against
+/// its reference implementation (LLaMA-style models use `unit_offset:
+/// false`; `gemma.rs` always passes `true`, but the flag lives here since
+/// the difference is in the norm math, not in anything Gemma-specific
+/// about how it's called).
+pub fn rmsnorm(x: &[f32], t: usize, d: usize, weight: &[f32], eps: f32, unit_offset: bool) -> Vec<f32> {
+    let mut out = vec![0f32; x.len()];
+    for i in 0..t {
+        let row = &x[i * d..(i + 1) * d];
+        let mean_sq = row.iter().map(|v| v * v).sum::<f32>() / d as f32;
+        let inv = 1.0 / (mean_sq + eps).sqrt();
+        for k in 0..d {
+            let w = if unit_offset { 1.0 + weight[k] } else { weight[k] };
+            out[i * d + k] = row[k] * inv * w;
+        }
+    }
+    out
+}
+
+/// Applies rotary position embeddings (RoPE) in place to `x`, laid out as
+/// `t` positions x `n_heads` heads x `head_dim` (row-major, that order).
+/// Rotates each head's vector as `head_dim / 2` pairs `(i, i + head_dim/2)`
+/// -- the "rotate-half" convention (verified against Gemma's reference
+/// implementation and matching HF's `LlamaRotaryEmbedding`), not the
+/// "interleaved" `(2i, 2i+1)` pairing some other RoPE implementations use.
+/// `start_pos` is the absolute position of `x`'s first row (see
+/// `Gpt2Model::forward`'s identically-named parameter for why: the KV
+/// cache only ever passes the newly-seen tokens here, not the whole
+/// sequence).
+pub fn apply_rope(x: &mut [f32], t: usize, n_heads: usize, head_dim: usize, start_pos: usize, theta: f32) {
+    let half = head_dim / 2;
+    for i in 0..t {
+        let pos = (start_pos + i) as f32;
+        for h in 0..n_heads {
+            let base = (i * n_heads + h) * head_dim;
+            for k in 0..half {
+                let freq = theta.powf(-2.0 * k as f32 / head_dim as f32);
+                let (sin, cos) = (pos * freq).sin_cos();
+                let x1 = x[base + k];
+                let x2 = x[base + k + half];
+                x[base + k] = x1 * cos - x2 * sin;
+                x[base + k + half] = x2 * cos + x1 * sin;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -168,5 +264,55 @@ mod tests {
         assert_eq!(gelu(0.0), 0.0);
         assert!((gelu(1.0) - 0.8411919).abs() < 1e-5);
         assert!(gelu(-5.0).abs() < 1e-3); // saturates towards 0 for very negative x
+    }
+
+    #[test]
+    fn matmul_wt_matches_hand_computed_product_with_transposed_weight() {
+        // a (1x2) @ w(2x2)^T -> (1x2), w stored out-features-major: row 0 =
+        // [1,2] (output feature 0's weights), row 1 = [3,4] (feature 1's).
+        let a = [2.0, 3.0];
+        let w = [1.0, 2.0, 3.0, 4.0];
+        let out = matmul_wt(&a, &w, 1, 2, 2);
+        assert_eq!(out, vec![8.0, 18.0]);
+    }
+
+    #[test]
+    fn rmsnorm_normalizes_by_root_mean_square_not_mean_and_variance() {
+        let x = [3.0, 4.0]; // mean-square = (9+16)/2 = 12.5, not centered first (unlike layernorm)
+        let out = rmsnorm(&x, 1, 2, &[0.0, 0.0], 1e-6, true); // unit_offset: scale = 1+0 = 1
+        assert!((out[0] - 0.84852815).abs() < 1e-5);
+        assert!((out[1] - 1.1313709).abs() < 1e-5);
+    }
+
+    #[test]
+    fn rmsnorm_unit_offset_flag_changes_the_applied_scale() {
+        let x = [3.0, 4.0];
+        let normed = rmsnorm(&x, 1, 2, &[0.0, 0.0], 1e-6, false); // scale = weight = 0 directly
+        assert_eq!(normed, vec![0.0, 0.0]);
+        let with_offset = rmsnorm(&x, 1, 2, &[0.0, 0.0], 1e-6, true); // scale = 1 + 0 = 1
+        assert!(with_offset[0] > 0.0);
+    }
+
+    #[test]
+    fn apply_rope_rotates_pairs_i_and_i_plus_half_by_position_dependent_angle() {
+        // head_dim=4, one head, one position (pos=1): pair (0,2) uses
+        // frequency theta^0=1 (angle=1 rad), pair (1,3) uses a much smaller
+        // frequency (angle close to 0, so nearly unrotated).
+        let mut x = [1.0, 0.0, 0.0, 1.0]; // [pair0.a, pair1.a, pair0.b, pair1.b]
+        apply_rope(&mut x, 1, 1, 4, 1, 10000.0);
+        let expected = [0.5403023, -0.009999833, 0.8414710, 0.9999500];
+        for (actual, exp) in x.iter().zip(expected) {
+            assert!((actual - exp).abs() < 1e-5, "{x:?} vs {expected:?}");
+        }
+    }
+
+    #[test]
+    fn apply_rope_at_position_zero_is_a_no_op() {
+        // angle = pos * freq = 0 for every pair when pos=0, so cos=1,sin=0:
+        // rotation is the identity regardless of head_dim/theta.
+        let mut x = [1.0, 2.0, 3.0, 4.0];
+        let original = x;
+        apply_rope(&mut x, 1, 1, 4, 0, 10000.0);
+        assert_eq!(x, original);
     }
 }

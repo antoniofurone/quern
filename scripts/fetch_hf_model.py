@@ -1,48 +1,105 @@
 #!/usr/bin/env python3
-"""Downloads from Hugging Face the files `quern` needs for a GPT-2-family
-model (config.json, vocab.json, merges.txt, model.safetensors) and saves
-them to a local folder, ready for `quern --model-dir DIR "prompt"`.
+"""Downloads from Hugging Face the files `quern` needs for a model and
+saves them to a local folder, ready for `quern --model-dir DIR "prompt"`.
 
-Uses only the standard library (urllib): no dependency to install,
-consistent with the Rust project's "no dependencies" philosophy.
+Uses only the standard library (urllib): no dependency to install.
 
-Works with any Hugging Face repo that publishes those four files in
-safetensors format for the GPT2LMHeadModel architecture (e.g. "gpt2",
-"distilgpt2", "gpt2-medium"). If the repo only publishes
+Works for any repo publishing weights as `model.safetensors` (optionally
+sharded, with a `model.safetensors.index.json`) for a supported
+architecture: GPT-2-family (needs `vocab.json` + `merges.txt`) or Gemma
+(needs `tokenizer.json`). Every file below is tried; a 404 for one that
+doesn't apply to this repo's family (e.g. `merges.txt` for a Gemma repo)
+is not an error, it's just skipped. If the repo only publishes
 "pytorch_model.bin" (no "model.safetensors"), this script isn't enough: it
 would need a separate converter, which quern doesn't provide.
 
+Gated repos (e.g. `google/gemma-2b`: requires accepting Google's license
+on huggingface.co first) need an access token. Reads one, if present, from
+`--token-file` (default `~/.cache/huggingface/token`, the same path
+`huggingface-cli login` writes) or the `HF_TOKEN` environment variable.
+Never pass a token on the command line (`--token`): it would end up in
+shell history and `ps` output; a file or env var doesn't.
+
 Usage:
     python3 scripts/fetch_hf_model.py --repo distilgpt2 --out models/distilgpt2
+    python3 scripts/fetch_hf_model.py --repo google/gemma-2b --out models/gemma-2b
 """
 import argparse
+import json
 import os
+import urllib.error
 import urllib.request
 
-FILES = ["config.json", "vocab.json", "merges.txt", "model.safetensors"]
+# Every file that some supported family might need. Tried in this order;
+# a 404 just means "this repo's family doesn't use this file".
+CANDIDATE_FILES = ["config.json", "vocab.json", "merges.txt", "tokenizer.json", "model.safetensors", "model.safetensors.index.json"]
 
 
-def fetch(repo: str, filename: str, out_dir: str) -> None:
+def read_token(token_file: str) -> str | None:
+    token = os.environ.get("HF_TOKEN")
+    if token:
+        return token.strip()
+    expanded = os.path.expanduser(token_file)
+    if os.path.isfile(expanded):
+        with open(expanded) as f:
+            return f.read().strip()
+    return None
+
+
+def fetch(repo: str, filename: str, out_dir: str, token: str | None) -> bool:
+    """Downloads `filename` to `out_dir`. Returns False (and leaves no
+    file behind) if the repo doesn't have it (404) -- that's expected for
+    the files outside this repo's own family, not an error."""
     url = f"https://huggingface.co/{repo}/resolve/main/{filename}"
     dest = os.path.join(out_dir, filename)
-    print(f"scarico {url} -> {dest}")
-    with urllib.request.urlopen(url, timeout=120) as resp, open(dest, "wb") as f:
-        while True:
-            chunk = resp.read(1024 * 1024)
-            if not chunk:
-                break
-            f.write(chunk)
+    req = urllib.request.Request(url)
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            print(f"scarico {url} -> {dest}")
+            with open(dest, "wb") as f:
+                while True:
+                    chunk = resp.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+        return True
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return False
+        if e.code in (401, 403):
+            raise SystemExit(
+                f"{url}: accesso negato (HTTP {e.code}). Se e' un repo con licenza da accettare "
+                "(es. google/gemma-2b), accettala su huggingface.co, genera un token di lettura su "
+                "huggingface.co/settings/tokens, e passalo con --token-file o la variabile HF_TOKEN."
+            )
+        raise
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--repo", required=True, help="repo Hugging Face, es. distilgpt2")
+    ap.add_argument("--repo", required=True, help="repo Hugging Face, es. distilgpt2 o google/gemma-2b")
     ap.add_argument("--out", required=True, help="cartella locale di destinazione")
+    ap.add_argument("--token-file", default="~/.cache/huggingface/token", help="percorso del token HF (default: ~/.cache/huggingface/token)")
     args = ap.parse_args()
 
+    token = read_token(args.token_file)
     os.makedirs(args.out, exist_ok=True)
-    for filename in FILES:
-        fetch(args.repo, filename, args.out)
+
+    fetched = {f: fetch(args.repo, f, args.out, token) for f in CANDIDATE_FILES}
+
+    # Sharded safetensors (e.g. Gemma): the index lists every shard
+    # filename under "weight_map"; fetch each one too.
+    if fetched["model.safetensors.index.json"]:
+        with open(os.path.join(args.out, "model.safetensors.index.json")) as f:
+            index = json.load(f)
+        shard_names = sorted(set(index["weight_map"].values()))
+        for shard in shard_names:
+            fetch(args.repo, shard, args.out, token)
+    elif not fetched["model.safetensors"]:
+        raise SystemExit(f"{args.repo}: ne' model.safetensors ne' model.safetensors.index.json trovati -- repo non supportato (forse solo pytorch_model.bin?)")
+
     print(f"fatto: modello pronto in {args.out}")
 
 

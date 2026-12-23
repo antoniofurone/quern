@@ -8,6 +8,7 @@
 //! (BPE tokenization -> forward -> sampling).
 
 mod bpe;
+mod gemma;
 mod generate;
 mod hw;
 mod json;
@@ -16,6 +17,7 @@ mod models;
 mod ops;
 mod rng;
 mod safetensors;
+mod sp_bpe;
 
 use std::env;
 
