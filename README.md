@@ -235,8 +235,9 @@ non-ASCII output (see `Bpe::decode_token_streaming` in `src/bpe.rs`).
 ### Options
 
 ```bash
-quern --model-dir DIR [--seed N] [--temp X] [--max N] [--max-ram-pct N] [--threads N]
-      [--top-k N] [--top-p X] [--frequency-penalty X] [--presence-penalty X] "prompt"
+quern --model-dir DIR [--seed N] [--temp X] [--max N] [--max-ram-pct N] [--quantize]
+      [--threads N] [--top-k N] [--top-p X] [--frequency-penalty X]
+      [--presence-penalty X] "prompt"
 ```
 
 - `--model-dir DIR`: folder with `config.json`, a tokenizer and weight files
@@ -254,6 +255,30 @@ quern --model-dir DIR [--seed N] [--temp X] [--max N] [--max-ram-pct N] [--threa
   Cloud Run and similar all enforce these) when one is actually set, not just
   the host's own memory — otherwise `--max-ram-pct` could compute a budget
   bigger than what a container is really allowed to use.
+- `--quantize`: converts every weight matrix (attention/MLP projections,
+  embeddings — rank ≥ 2 tensors, the ones that actually dominate a model's
+  parameter count) to symmetric per-row int8 right after loading, freeing
+  the original F32/BF16 backing (see `safetensors::ModelWeights::quantize`,
+  [issue #4](https://github.com/antoniofurone/quern/issues/4)). Default off.
+  Small vectors (biases, LayerNorm/RMSNorm gains — rank < 2) are always left
+  at full precision regardless of this flag: they're a negligible fraction
+  of total parameters, and quantizing them risks visible accuracy loss for
+  essentially no RAM saved. Cuts weight RAM to about a quarter of F32 (half
+  of BF16) — logged at startup as `before_mb`/`after_mb` — but doesn't speed
+  up matmul itself: each quantized tensor is dequantized back to `f32` on
+  every access (same cost shape as the existing BF16 decode-on-access
+  path), not multiplied in int8 directly, which would need SIMD intrinsics
+  (deliberately out of scope here, tracked separately in
+  [issue #11](https://github.com/antoniofurone/quern/issues/11)). Accuracy
+  impact in practice (checked against the same prompt without `--quantize`):
+  negligible with sampling (`--temp` > `0`) or on a model with more layers to
+  average errors out over (`Qwen2.5-0.5B`'s greedy output is byte-for-byte
+  identical for the first 20-odd tokens, one word apart further in); more
+  visible with greedy decoding (`--temp 0`) on a small model like
+  `distilgpt2`, where a single flipped argmax from quantization noise can
+  tip it into the same kind of degenerate repetition loop greedy decoding
+  is already prone to even unquantized — `--frequency-penalty`/
+  `--presence-penalty` are the fix either way.
 - `--threads N`: threads used to parallelize `ops::matmul` (see `hw.rs`). Default
   `0` (auto: `min(detected cores, 4)` — measured on `distilgpt2`, throughput
   peaks around 2-4 threads and then *drops* with more, once per-call dispatch
@@ -317,8 +342,9 @@ endpoint once there's a server (see
 Tracked as [GitHub issues](https://github.com/antoniofurone/quern/issues) rather
 than here, so they can be prioritized and closed independently: support for
 model families beyond GPT-2/Gemma 1/Qwen2/Llama 3.2 (Gemma 2, 3, 3n and 4
-included), `pytorch_model.bin` support, weight quantization, hardware
-self-tuning beyond CPU/RAM (SIMD, GPU), and (deliberately last) a standard
+included), `pytorch_model.bin` support, hardware self-tuning beyond CPU/RAM
+(SIMD, GPU — int8 weight-only quantization landed, see `--quantize` above;
+int8 matmul kernels are part of this one), and (deliberately last) a standard
 OpenAI-compatible HTTP API server.
 
 ## License

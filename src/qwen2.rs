@@ -107,8 +107,9 @@ impl Qwen2Model {
     /// Face (e.g. `Qwen/Qwen2.5-0.5B`, ungated). `max_ram_pct` caps how
     /// much of the available RAM the weights may use (see `hw.rs`); above
     /// that, the model is memory-mapped instead of read whole into memory
-    /// (see `ModelWeights::load_dir`).
-    pub fn load(dir: &str, max_ram_pct: u8) -> Result<(Qwen2Model, Bpe), String> {
+    /// (see `ModelWeights::load_dir`). `quantize` converts weight matrices
+    /// to int8 after loading (see `ModelWeights::quantize`, issue #4).
+    pub fn load(dir: &str, max_ram_pct: u8, quantize: bool) -> Result<(Qwen2Model, Bpe), String> {
         let config_path = join(dir, "config.json");
         let config_src = fs::read_to_string(&config_path).map_err(|e| format!("{config_path}: {e}"))?;
         let config = json::parse(&config_src)?;
@@ -139,7 +140,7 @@ impl Qwen2Model {
         }
 
         let ram_budget = hw::ram_budget_bytes(max_ram_pct);
-        let tensors = ModelWeights::load_dir(dir, ram_budget)?;
+        let tensors = ModelWeights::load_dir(dir, ram_budget, quantize)?;
 
         let mut layers = Vec::with_capacity(layers_n);
         for l in 0..layers_n {
@@ -281,7 +282,7 @@ mod tests {
     /// is skipped with a clear message when the folder isn't there, the
     /// same way `gemma.rs`'s real-model test is.
     fn load_real_model() -> Option<(Qwen2Model, Bpe)> {
-        match Qwen2Model::load("models/Qwen2.5-0.5B", 100) {
+        match Qwen2Model::load("models/Qwen2.5-0.5B", 100, false) {
             Ok(pair) => Some(pair),
             Err(_) => {
                 eprintln!("skipping: models/Qwen2.5-0.5B not present");
