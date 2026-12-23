@@ -262,8 +262,19 @@ mod tests {
     /// `google/gemma-2b` (see the README) -- not committed to the repo, so
     /// this test is skipped with a clear message when the folder isn't
     /// there, the same way `sp_bpe.rs`'s real-tokenizer tests are.
+    ///
+    /// `max_ram_pct` is deliberately tiny (`1`, not the `100` a single
+    /// standalone run could afford): this and the other families'
+    /// equivalent tests can run concurrently in the same `cargo test`
+    /// process, and since issue #43 landed, a generous budget would make
+    /// each of them eagerly cache its BF16 weights as a full `f32` copy
+    /// (gemma-2b's alone is several GB) -- fine one at a time, but
+    /// together enough to OOM a modest machine. This test only calls
+    /// `forward` a few times on a five-token prompt, so it doesn't need
+    /// that cache's speed benefit anyway; forcing the lazy, RAM-frugal
+    /// path here is the right call, not just a workaround.
     fn load_real_model() -> Option<(GemmaModel, SentencePieceBpe)> {
-        match GemmaModel::load("models/gemma-2b", 100, false) {
+        match GemmaModel::load("models/gemma-2b", 1, false) {
             Ok(pair) => Some(pair),
             Err(_) => {
                 eprintln!("skipping: models/gemma-2b not present (gated model, needs a Hugging Face token)");
