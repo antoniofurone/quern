@@ -347,6 +347,7 @@ pub fn run(mut args: impl Iterator<Item = String>) {
     let threads = if threads == 0 { hw::cpu_threads().min(4) } else { threads };
     rayon::ThreadPoolBuilder::new().num_threads(threads).build_global().ok();
     tracing::info!(threads, "using thread(s) for matmul");
+    tracing::info!(simd = hw::simd_tier(), gpu = hw::gpu_summary(), "hardware");
 
     let model = LoadedModel::load(&model_dir, max_ram_pct, quantize).unwrap_or_else(|e| {
         tracing::error!(error = %e, "errore caricamento modello");

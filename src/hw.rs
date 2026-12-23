@@ -1,9 +1,9 @@
 //! Hardware inspection: how much RAM is actually available (used to decide
-//! how to load the model weights, see `safetensors.rs`) and how many CPU
-//! threads to use (used to size the parallel thread pool, see `ops.rs`).
-//! Building blocks for the broader "inspect the hardware, then configure
-//! itself" direction described in the README's next steps. SIMD/GPU-aware
-//! tuning is tracked separately (issue #11), not handled here.
+//! how to load the model weights, see `safetensors.rs`), how many CPU
+//! threads to use (used to size the parallel thread pool, see `ops.rs`),
+//! and which SIMD instruction set `ops.rs`'s `dot`/`axpy` can actually use
+//! on this CPU. Building blocks for the broader "inspect the hardware,
+//! then configure itself" direction described in the README's next steps.
 //!
 //! RAM detection accounts for cgroup memory limits (Docker, Kubernetes,
 //! Cloud Run and similar all enforce these), not just the host's own
@@ -11,6 +11,13 @@
 //! larger than what this process is actually allowed to use inside a
 //! container (see issue #16). Whichever constraint is tighter wins, since
 //! both apply at once.
+//!
+//! `simd_tier`/`gpu_summary` are purely for the one startup log line (see
+//! `generate::run`): `ops.rs`'s actual SIMD dispatch re-checks the CPU
+//! feature itself at the call site (via the same `is_x86_feature_detected!`
+//! this module uses, cheap after the first call per its own documentation)
+//! rather than reading a value computed here, so the two never need to be
+//! kept in sync.
 
 use std::fs;
 use sysinfo::System;
@@ -98,6 +105,43 @@ fn parse_cgroup_v1(limit: &str, usage: Option<&str>) -> Option<u64> {
 /// by `--threads`. Falls back to 1 (sequential) if the OS doesn't report it.
 pub fn cpu_threads() -> usize {
     std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+}
+
+/// Which SIMD kernel `ops::dot`/`ops::axpy` will actually use on this CPU,
+/// as a human-readable label for the startup log -- not used to make any
+/// decision itself (see this module's doc comment for why).
+pub fn simd_tier() -> &'static str {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            return "avx2+fma";
+        }
+        return "scalar";
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // Part of the aarch64 baseline ISA (every ARMv8-A core has it), so
+        // no runtime check is needed the way x86_64's AVX2 does -- unlike
+        // x86_64, where it's an optional extension even on 64-bit chips.
+        return "neon";
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        "scalar"
+    }
+}
+
+/// Best-effort GPU presence check, for the startup log only -- `quern` has
+/// no GPU offload path at all today (see issue #11), so this never changes
+/// behavior, only what gets reported. Deliberately minimal: a real "detect
+/// and decide how to use it" GPU story is a much bigger undertaking than
+/// CPU/RAM tuning, tracked separately and not attempted here.
+pub fn gpu_summary() -> &'static str {
+    if cfg!(target_os = "linux") && std::path::Path::new("/dev/nvidia0").exists() {
+        "nvidia (detected, not used: no GPU backend yet)"
+    } else {
+        "none detected"
+    }
 }
 
 #[cfg(test)]

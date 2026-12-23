@@ -15,6 +15,165 @@ use rayon::prelude::*;
 /// this, more threads make matmul *slower*, not faster.
 const MIN_MATMUL_CHUNK: usize = 256;
 
+/// `y[i] += a * x[i]` for every `i` (a "scaled vector add", classically
+/// called AXPY) -- `matmul`'s innermost loop, pulled out into its own
+/// function so SIMD and scalar versions can share one call site instead of
+/// duplicating `matmul`'s threading/chunking logic per architecture. Not
+/// `pub`: `matmul` is the only caller, same reasoning as `dot` below.
+fn axpy(y: &mut [f32], a: f32, x: &[f32]) {
+    debug_assert_eq!(y.len(), x.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // Safety: the feature check just above is exactly what
+            // `#[target_feature(enable = ...)]` requires before calling a
+            // function built with those instructions -- calling it without
+            // that check would be undefined behavior on a CPU lacking them,
+            // which is why this isn't simply written as a safe function.
+            return unsafe { axpy_avx2(y, a, x) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // Safety: NEON is part of the aarch64 baseline ISA (see
+        // `hw::simd_tier`'s doc comment) -- always present, no runtime
+        // check needed the way AVX2 needs one on x86_64.
+        return unsafe { axpy_neon(y, a, x) };
+    }
+    #[allow(unreachable_code)]
+    axpy_scalar(y, a, x)
+}
+
+fn axpy_scalar(y: &mut [f32], a: f32, x: &[f32]) {
+    for (yi, &xi) in y.iter_mut().zip(x) {
+        *yi += a * xi;
+    }
+}
+
+/// AVX2+FMA: 8 `f32` lanes (256 bits) per iteration, `y = fma(x, a, y)`;
+/// whatever doesn't fill a full 8-lane step (`y.len() % 8`) falls back to
+/// the scalar loop, same tail-handling shape as `dot_avx2` below.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn axpy_avx2(y: &mut [f32], a: f32, x: &[f32]) {
+    use std::arch::x86_64::*;
+    let n = y.len();
+    let va = _mm256_set1_ps(a);
+    let mut i = 0;
+    while i + 8 <= n {
+        // Safety: `i + 8 <= n == y.len() == x.len()`, so both 8-element
+        // reads/writes starting at `i` stay in bounds; `loadu`/`storeu`
+        // don't require any particular alignment, only that the range is
+        // valid, which this loop guarantees on every iteration.
+        unsafe {
+            let vx = _mm256_loadu_ps(x.as_ptr().add(i));
+            let vy = _mm256_loadu_ps(y.as_ptr().add(i));
+            let vr = _mm256_fmadd_ps(vx, va, vy);
+            _mm256_storeu_ps(y.as_mut_ptr().add(i), vr);
+        }
+        i += 8;
+    }
+    axpy_scalar(&mut y[i..], a, &x[i..]);
+}
+
+/// NEON: 4 `f32` lanes (128 bits) per iteration -- same structure as
+/// `axpy_avx2`, just half the lane width (NEON has no 256-bit registers).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn axpy_neon(y: &mut [f32], a: f32, x: &[f32]) {
+    use std::arch::aarch64::*;
+    let n = y.len();
+    let va = vdupq_n_f32(a);
+    let mut i = 0;
+    while i + 4 <= n {
+        // Safety: same reasoning as `axpy_avx2`'s loop, 4 lanes instead of 8.
+        unsafe {
+            let vx = vld1q_f32(x.as_ptr().add(i));
+            let vy = vld1q_f32(y.as_ptr().add(i));
+            let vr = vfmaq_f32(vy, vx, va);
+            vst1q_f32(y.as_mut_ptr().add(i), vr);
+        }
+        i += 4;
+    }
+    axpy_scalar(&mut y[i..], a, &x[i..]);
+}
+
+/// Dot product of two equal-length slices -- `matmul_wt`'s innermost loop,
+/// pulled out for the same reason `axpy` is (see its doc comment). Not
+/// `pub`: nothing outside `ops.rs` calls numeric kernels this granular
+/// directly, every other module only ever goes through `matmul`/`matmul_wt`.
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // Safety: see `axpy`'s identical check just above.
+            return unsafe { dot_avx2(a, b) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // Safety: see `axpy`'s identical NEON branch just above.
+        return unsafe { dot_neon(a, b) };
+    }
+    #[allow(unreachable_code)]
+    dot_scalar(a, b)
+}
+
+fn dot_scalar(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// AVX2+FMA: accumulates 8 lanes at a time, then horizontally sums the
+/// accumulator and adds the scalar tail -- the usual SIMD dot-product
+/// shape (vectorize the multiply-adds, only the final reduction is
+/// scalar).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_avx2(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = a.len();
+    let mut acc = _mm256_setzero_ps();
+    let mut i = 0;
+    while i + 8 <= n {
+        // Safety: `i + 8 <= n == a.len() == b.len()`, so both 8-element
+        // unaligned reads starting at `i` stay in bounds.
+        unsafe {
+            let va = _mm256_loadu_ps(a.as_ptr().add(i));
+            let vb = _mm256_loadu_ps(b.as_ptr().add(i));
+            acc = _mm256_fmadd_ps(va, vb, acc);
+        }
+        i += 8;
+    }
+    let mut lanes = [0f32; 8];
+    // Safety: `lanes` is exactly 8 `f32` wide, matching the 256-bit `acc`.
+    unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), acc) };
+    lanes.iter().sum::<f32>() + dot_scalar(&a[i..], &b[i..])
+}
+
+/// NEON: same shape as `dot_avx2`, 4 lanes (128 bits) instead of 8.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_neon(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::aarch64::*;
+    let n = a.len();
+    let mut acc = vdupq_n_f32(0.0);
+    let mut i = 0;
+    while i + 4 <= n {
+        // Safety: same reasoning as `dot_avx2`'s loop, 4 lanes instead of 8.
+        unsafe {
+            let va = vld1q_f32(a.as_ptr().add(i));
+            let vb = vld1q_f32(b.as_ptr().add(i));
+            acc = vfmaq_f32(acc, va, vb);
+        }
+        i += 4;
+    }
+    let mut lanes = [0f32; 4];
+    // Safety: `lanes` is exactly 4 `f32` wide, matching the 128-bit `acc`.
+    unsafe { vst1q_f32(lanes.as_mut_ptr(), acc) };
+    lanes.iter().sum::<f32>() + dot_scalar(&a[i..], &b[i..])
+}
+
 /// y = a(t x n) @ w(n x m) -> t x m
 ///
 /// Dispatches to the parallel thread pool exactly once per call, not once
@@ -38,9 +197,7 @@ pub fn matmul(a: &[f32], w: &[f32], t: usize, n: usize, m: usize) -> Vec<f32> {
                 for k in 0..n {
                     let a_ik = a_row[k];
                     let w_row = &w[k * m..k * m + m];
-                    for (o, &wv) in out_row.iter_mut().zip(w_row) {
-                        *o += a_ik * wv;
-                    }
+                    axpy(out_row, a_ik, w_row);
                 }
             }
         });
@@ -56,9 +213,7 @@ pub fn matmul(a: &[f32], w: &[f32], t: usize, n: usize, m: usize) -> Vec<f32> {
                 for k in 0..n {
                     let a_ik = a_row[k];
                     let w_row = &w[k * m + j0..k * m + j0 + out_chunk.len()];
-                    for (o, &wv) in out_chunk.iter_mut().zip(w_row) {
-                        *o += a_ik * wv;
-                    }
+                    axpy(out_chunk, a_ik, w_row);
                 }
             });
         }
@@ -87,7 +242,7 @@ pub fn matmul_wt(a: &[f32], w: &[f32], t: usize, n: usize, m: usize) -> Vec<f32>
                 let a_row = &a[(row0 + ri) * n..(row0 + ri + 1) * n];
                 for (j, o) in out_row.iter_mut().enumerate() {
                     let w_row = &w[j * n..(j + 1) * n];
-                    *o = a_row.iter().zip(w_row).map(|(x, y)| x * y).sum();
+                    *o = dot(a_row, w_row);
                 }
             }
         });
@@ -99,7 +254,7 @@ pub fn matmul_wt(a: &[f32], w: &[f32], t: usize, n: usize, m: usize) -> Vec<f32>
                 let j0 = c * chunk;
                 for (jj, o) in out_chunk.iter_mut().enumerate() {
                     let w_row = &w[(j0 + jj) * n..(j0 + jj + 1) * n];
-                    *o = a_row.iter().zip(w_row).map(|(x, y)| x * y).sum();
+                    *o = dot(a_row, w_row);
                 }
             });
         }
@@ -302,6 +457,35 @@ mod tests {
         let w = [7.0, 8.0, 9.0, 10.0, 11.0, 12.0];
         let out = matmul(&a, &w, 2, 3, 2);
         assert_eq!(out, vec![58.0, 64.0, 139.0, 154.0]);
+    }
+
+    #[test]
+    fn dot_matches_naive_sum_across_lane_boundaries() {
+        // Lengths straddling both SIMD lane widths (4 for NEON, 8 for
+        // AVX2): 0, 1, exactly one lane, one lane plus a remainder, two
+        // lanes, and a longer run -- covers the tail-handling in both
+        // `dot_avx2`/`dot_neon` and the plain scalar fallback.
+        for n in [0usize, 1, 4, 7, 8, 9, 15, 16, 17, 100] {
+            let a: Vec<f32> = (0..n).map(|i| i as f32 * 0.5 + 1.0).collect();
+            let b: Vec<f32> = (0..n).map(|i| (n - i) as f32 * 0.25 - 2.0).collect();
+            let want: f32 = a.iter().zip(&b).map(|(x, y)| x * y).sum();
+            let got = dot(&a, &b);
+            assert!((got - want).abs() < 1e-2, "n={n}: got {got}, want {want}");
+        }
+    }
+
+    #[test]
+    fn axpy_matches_naive_scaled_add_across_lane_boundaries() {
+        for n in [0usize, 1, 4, 7, 8, 9, 15, 16, 17, 100] {
+            let a = 1.5f32;
+            let x: Vec<f32> = (0..n).map(|i| i as f32 * 0.5 + 1.0).collect();
+            let mut y: Vec<f32> = (0..n).map(|i| (n - i) as f32 * 0.25 - 2.0).collect();
+            let want: Vec<f32> = y.iter().zip(&x).map(|(yi, xi)| yi + a * xi).collect();
+            axpy(&mut y, a, &x);
+            for (got, want) in y.iter().zip(&want) {
+                assert!((got - want).abs() < 1e-2, "n={n}: got {got}, want {want}");
+            }
+        }
     }
 
     #[test]
