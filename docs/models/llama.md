@@ -135,3 +135,86 @@ own pre-token (`\p{N}`), Llama 3 greedily groups up to 3 consecutive
 digits per pre-token (`\p{N}{1,3}`, e.g. `"12345"` → `["123", "45"]`) —
 verified against Python's `regex` module on the exact pattern, since a
 `{1,3}` quantifier's greediness isn't obvious without checking.
+
+## Manual verification: same prompts as Qwen3-0.6B
+
+`Llama-3.2-1B` (16 layers, ~1.24B params) is not instruction-tuned and has
+no "thinking"/reasoning post-training, unlike `Qwen3-0.6B` (28 layers,
+~0.6B params) — and like Qwen3, `quern` runs it here as plain-text
+completion, no chat template. The five prompts below are byte-identical to
+[Qwen3's manual-verification section](qwen3.md#manual-verification-reasoninginstruction-tasks),
+same seed/`--temp`/`--frequency-penalty`/`--max` per prompt, run only to
+compare outputs between the two families already supported — not a formal
+benchmark (single seed, no retries, two models of different size).
+
+**JSON extraction** (`--seed 5 --temp 0.1 --frequency-penalty 0.3 --max 80`)
+— correct, same as Qwen3:
+
+Output: `{"name":"Jane Doe","email":"jane.doe@example.com","amount":420.50}`
+— then, once the requested JSON is done, drifts into an unrelated
+`Solution:` block of plausible-looking JavaScript reconstructing the same
+object, rather than Qwen3's behavior of looping the same JSON text
+verbatim. Both are "filler" once `--max` runs out; Llama's filler just
+happens to look like a different, coherent continuation instead of a loop.
+
+**PII substitution** (`--seed 2 --temp 0.1 --frequency-penalty 0.3
+--max 220`) — reaches the correct sentence immediately, unlike Qwen3:
+
+Output starts with `Contact Jane Doe at [EMAIL] for details.` on the first
+line — right the first time, no visible reasoning trace needed (expected:
+this model has no RL reasoning post-training to produce one). It then
+fills the rest of `--max` with a repeating `## Explanation` block that
+restates the same two sentences about the `[EMAIL]` token's syntax,
+instead of stopping — the same underlying problem as Qwen3 (nothing tells
+either model to stop after a clean answer), but Llama's correct answer is
+usable immediately, while Qwen3's only became reachable (not guaranteed to
+be emitted first) after a long reasoning trace.
+
+**Multi-item JSON array extraction** (`--seed 7 --temp 0.1
+--frequency-penalty 0.3 --max 250`) — right structure, different
+interpretation than Qwen3:
+
+Output: `[{"item":"Wireless Mouse","qty":2,"price_usd":19.99}, {"item":"USB-C Hub","qty":1,"price_usd":34.50}, {"item":"Notebook","qty":3,"price_usd":4.25}]`
+— right keys on every element, but `price_usd` is left as the unit price
+(no multiplication by `qty`), the opposite reading from Qwen3's, which
+computed `qty * unit_price`. The prompt never disambiguates unit vs. line
+total, so neither reading is wrong. Then repeats the same array verbatim
+under a `Expected Output:` heading instead of stopping, once `--max` runs
+out.
+
+**Logic-deduction riddle** (`--seed 11 --temp 0.1 --frequency-penalty 0.3
+--max 180`) — correct first word, unlike Qwen3:
+
+Output starts `The answer is "dog."` — right immediately (Qwen3's first
+emitted word was the wrong `fish`, only later corrected inside its
+reasoning trace). Past that, Llama's continuation degenerates into
+repetitive, partly self-contradictory "explanation" sentences (at one
+point asserting Alice has a dog while also saying Bob has one) rather than
+a clean stop — a different failure mode from Qwen3's (which stayed
+internally consistent throughout its longer reasoning trace), but it
+happens after the correct answer is already on the page, where Qwen3's
+confusion came before it.
+
+**Multi-type PII listing** (`--seed 4 --temp 0.1 --frequency-penalty 0.3
+--max 180`) — failed outright, same as Qwen3:
+
+Output is eleven repeated lines of the literal placeholder `TYPE: VALUE`,
+never substituting an actual extracted value — the same failure mode as
+Qwen3 on this exact prompt (which also looped the unfilled placeholder,
+though Qwen3 additionally degenerated into fragmented sub-word pieces
+where Llama's repetition stayed token-stable).
+
+**Overall pattern**: on these five prompts, `Llama-3.2-1B` reaches the
+*correct answer sooner* on three of them (JSON extraction, PII
+substitution, the riddle) because it has no reasoning trace to work
+through first — useful when `--max` is tight, at the cost of no visible
+work to check. Both models fail identically on the hardest prompt
+(multi-type PII listing) and diverge on a genuinely ambiguous one (the
+line-item JSON array) rather than one model being simply more "correct."
+Neither model stops cleanly once it has produced a right answer — expected
+from both, since neither is driven through a chat template or has any
+signal telling it the task is done. None of this isolates general model
+quality: `Llama-3.2-1B` has roughly double `Qwen3-0.6B`'s parameters, is
+not a reasoning model, and `quern` runs both through the same
+raw-completion limitation described in Qwen3's own manual-verification
+section above.
