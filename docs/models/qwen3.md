@@ -166,3 +166,74 @@ rather than stopping there — it needs either a much larger `--max` or (not
 implemented here) a chat template with thinking-mode control to get a
 terse final answer efficiently. The underlying reasoning is correct; only
 getting a short, clean answer out of it isn't, without those two pieces.
+
+Three more, deliberately harder, real results — not cherry-picked, no
+retries on failure:
+
+**Multi-item JSON array extraction** — right structure, but an ambiguous
+instruction got a defensible-if-unintended interpretation:
+
+```bash
+./target/release/quern --model-dir models/Qwen3-0.6B --seed 7 --temp 0.1 --frequency-penalty 0.3 --max 250 'Extract every line item from the order below into a JSON array. Each element must have keys "item", "qty" and "price_usd" (a number).
+
+Order:
+2x Wireless Mouse @ $19.99 each
+1x USB-C Hub @ $34.50
+3x Notebook @ $4.25 each
+
+JSON:'
+```
+
+Output: `[{"item": "Wireless Mouse", "qty": 2, "price_usd": 39.98}, {"item": "USB-C Hub", "qty": 1, "price_usd": 34.50}, {"item": "Notebook", "qty": 3, "price_usd": 12.75}]`
+— right keys on every element, and it did real arithmetic (`qty *
+unit_price`, e.g. `2 * 19.99 = 39.98`) rather than copying the unit price
+verbatim. The prompt never said whether `price_usd` meant unit price or
+line total, so this isn't clearly wrong — just not what was intended.
+Loops repeating the same JSON as filler once `--max` runs out, same as
+the JSON test above.
+
+**Logic-deduction riddle** (Alice/Bob/Carol, one pet each: cat, dog, fish;
+Alice doesn't have the fish; Bob has neither cat nor fish) — a genuinely
+mixed result:
+
+```bash
+./target/release/quern --model-dir models/Qwen3-0.6B --seed 11 --temp 0.1 --frequency-penalty 0.3 --max 180 'Answer the riddle with a single word, then stop.
+
+Three friends, Alice, Bob and Carol, each have a different pet: a cat, a dog, and a fish. Alice does not have the fish. Bob does not have the cat or the fish. What pet does Bob have?
+
+Answer:'
+```
+
+The very first word printed is `fish` — **wrong** (Bob is explicitly
+ruled out from having the fish by the riddle itself). But the reasoning
+trace that follows immediately second-guesses that answer and correctly
+derives, step by step, that Bob's only remaining option is the dog. The
+right answer is reachable in the model's own reasoning; nothing in
+`quern`'s raw completion mode makes the first token it emits match where
+that reasoning ends up.
+
+**Multi-type PII listing** (name, email, phone, a patient ID, one line
+each) — failed outright:
+
+```bash
+./target/release/quern --model-dir models/Qwen3-0.6B --seed 4 --temp 0.1 --frequency-penalty 0.3 --max 180 'Read the text, then list every piece of personal data found, one per line, as "TYPE: VALUE".
+
+Text: Please send the contract to Dr. Elena Varga at elena.varga@medclinic.it or call her at +39 06 1234567. Her patient file number is PT-88213.
+
+List:'
+```
+
+Never fills in a real value — just repeats the literal placeholder
+`[TYPE: VALUE]`, then degenerates into fragmented word pieces
+(`[ TYPE : VALU E ]`), likely `--frequency-penalty` pushing away from
+repeating whole tokens and into splitting them instead once it has
+nothing new to say.
+
+**Overall pattern**: single-field or single-structure extraction tends to
+work; tasks needing several distinct extracted items, or a clean final
+answer *after* a long reasoning trace, often don't converge cleanly
+without a chat template and thinking-mode control — neither implemented
+here. This is a limitation of testing an instruction-tuned reasoning model
+through raw completion, not evidence the forward pass itself is wrong
+(see the KV-cache consistency test above, which is exact-numerics-exact,
+not fuzzy like these).
