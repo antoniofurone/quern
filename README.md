@@ -352,7 +352,15 @@ quern --model-dir DIR [--seed N] [--temp X] [--max N] [--max-ram-pct N] [--quant
 - `--top-p X`: nucleus sampling — restricts sampling to the smallest set of
   tokens whose cumulative probability reaches `X`. Default `1.0` (disabled).
   Also has no effect with `--temp 0`. Combinable with `--top-k`: whichever
-  of the two ends up stricter (keeps fewer tokens) wins.
+  of the two ends up stricter (keeps fewer tokens) wins. With `--top-k`
+  set, finding the kept tokens only needs to partition them to the front
+  (`select_nth_unstable_by`, O(n)) and sort that small prefix, instead of
+  sorting the entire vocabulary just to keep a handful of tokens —
+  measured 5-8x faster for `--top-k 40` across GPT-2/Qwen2/Gemma's vocab
+  sizes ([issue #44](https://github.com/antoniofurone/quern/issues/44)).
+  Pure `--top-p` (no `--top-k`) still sorts everything: in the worst case
+  any number of tokens could be needed to reach the cumulative threshold,
+  so there's no such bound to exploit there.
 - `--frequency-penalty X`: subtracts `X * (times already generated)` from a
   token's logit, discouraging tokens proportionally to how often they've
   already appeared (prompt included). Default `0.0` (disabled). Named after
