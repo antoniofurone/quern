@@ -2,13 +2,18 @@
 //! character, then applies the learned merges in priority order. No
 //! external dependency (no regex crate: pre-tokenization is hand-written
 //! using the unicode classifications already in std's `char`). Shared by
-//! two families that publish this same `vocab.json` + `merges.txt` byte-
-//! remapping scheme but split words differently before merging: GPT-2/
-//! DistilGPT-2/GPT-Neo (`load`/`pretokenize`) and Qwen2 (`load_qwen2`/
-//! `pretokenize_qwen2`, verified against Qwen2.5-0.5B's real
-//! `tokenizer.json` pre-tokenizer regex, which is not GPT-2's). Everything
-//! else -- the byte<->unicode table, the merge loop, encode/decode -- is
-//! identical between them and lives here once.
+//! three families that all use this same byte-remapping scheme but split
+//! words differently before merging, and differ in where the vocab/merges
+//! come from and whether a token is prepended: GPT-2/DistilGPT-2/GPT-Neo
+//! (`load`/`pretokenize`, reading `vocab.json` + `merges.txt`), Qwen2
+//! (`load_qwen2`/`pretokenize_qwen2`, same two files, verified against
+//! Qwen2.5-0.5B's real `tokenizer.json` pre-tokenizer regex, which is not
+//! GPT-2's), and Llama 3 (`load_llama3`/`pretokenize_llama3`, verified
+//! against Llama-3.2-1B's real `tokenizer.json` -- vocab/merges embedded
+//! in that one file instead of separate `vocab.json`/`merges.txt`, which
+//! Llama 3 doesn't publish, plus an always-prepended `<|begin_of_text|>`).
+//! Everything else -- the byte<->unicode table, the merge loop, encode/
+//! decode -- is identical between all three and lives here once.
 
 use crate::json;
 use std::collections::HashMap;
@@ -21,6 +26,13 @@ pub struct Bpe {
     byte_encoder: [char; 256],
     byte_decoder: HashMap<char, u8>,
     pretokenize_fn: fn(&str) -> Vec<String>,
+    /// `Some(id)` when every `encode` call must prepend this token (Llama
+    /// 3's `<|begin_of_text|>`, verified from its real `tokenizer.json`'s
+    /// `post_processor`: a `TemplateProcessing` that always inserts it at
+    /// the start, like Gemma's own `<bos>` handling in `sp_bpe.rs`).
+    /// `None` for GPT-2/Qwen2 (verified: both have a plain `ByteLevel`
+    /// post-processor, no `TemplateProcessing`).
+    bos_id: Option<u32>,
 }
 
 /// GPT-2's "classic" byte->unicode map: bytes that are already printable
@@ -91,7 +103,61 @@ impl Bpe {
         let byte_encoder = byte_to_unicode();
         let byte_decoder = byte_encoder.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
 
-        Ok(Bpe { encoder, decoder, merges, byte_encoder, byte_decoder, pretokenize_fn })
+        Ok(Bpe { encoder, decoder, merges, byte_encoder, byte_decoder, pretokenize_fn, bos_id: None })
+    }
+
+    /// Llama 3's tokenizer: byte-level BPE like GPT-2/Qwen2, but published
+    /// as one `tokenizer.json` (`model.vocab`/`model.merges`, same
+    /// string-pair-per-line format as `merges.txt`, just embedded) instead
+    /// of separate `vocab.json`/`merges.txt` files -- verified against
+    /// Llama-3.2-1B's real `tokenizer.json`, where those two files are
+    /// absent (404 on download) and this is the only place the mapping
+    /// exists. `model.vocab` alone is 128000 entries, short of the
+    /// `config.json` `vocab_size` of 128256: the remaining 256 are
+    /// `added_tokens` (special tokens like `<|begin_of_text|>`,
+    /// `<|end_of_text|>`, `<|eot_id|>`), merged in here too so `decode`
+    /// doesn't silently drop one if it's ever actually generated.
+    pub fn load_llama3(tokenizer_json_path: &str) -> Result<Bpe, String> {
+        let src = fs::read_to_string(tokenizer_json_path).map_err(|e| format!("{tokenizer_json_path}: {e}"))?;
+        let root = json::parse(&src)?;
+        let model = root.get("model").ok_or_else(|| format!("{tokenizer_json_path}: campo 'model' mancante"))?;
+        let vocab_obj = model.get("vocab").and_then(json::Value::as_obj).ok_or_else(|| format!("{tokenizer_json_path}: 'model.vocab' mancante o non un oggetto"))?;
+
+        let mut encoder = HashMap::with_capacity(vocab_obj.len());
+        let mut decoder = HashMap::with_capacity(vocab_obj.len());
+        for (tok, id) in vocab_obj {
+            let id = id.as_usize().ok_or_else(|| format!("{tokenizer_json_path}: id non numerico per '{tok}'"))? as u32;
+            encoder.insert(tok.clone(), id);
+            decoder.insert(id, tok.clone());
+        }
+
+        let merges_arr = model.get("merges").and_then(json::Value::as_arr).ok_or_else(|| format!("{tokenizer_json_path}: 'model.merges' mancante o non un array"))?;
+        let mut merges = HashMap::new();
+        for (rank, line) in merges_arr.iter().enumerate() {
+            let line = line.as_str().ok_or_else(|| format!("{tokenizer_json_path}: voce di merge non stringa"))?;
+            let mut parts = line.split(' ');
+            let a = parts.next().ok_or_else(|| format!("{tokenizer_json_path}: riga merge malformata: '{line}'"))?;
+            let b = parts.next().ok_or_else(|| format!("{tokenizer_json_path}: riga merge malformata: '{line}'"))?;
+            merges.insert((a.to_string(), b.to_string()), rank);
+        }
+
+        let added = root.get("added_tokens").and_then(json::Value::as_arr).ok_or_else(|| format!("{tokenizer_json_path}: 'added_tokens' mancante"))?;
+        let mut bos_id = None;
+        for tok in added {
+            let id = tok.get("id").and_then(json::Value::as_usize).ok_or_else(|| format!("{tokenizer_json_path}: 'added_tokens[].id' mancante o non numerico"))? as u32;
+            let content = tok.get("content").and_then(json::Value::as_str).ok_or_else(|| format!("{tokenizer_json_path}: 'added_tokens[].content' mancante"))?;
+            encoder.insert(content.to_string(), id);
+            decoder.insert(id, content.to_string());
+            if content == "<|begin_of_text|>" {
+                bos_id = Some(id);
+            }
+        }
+        let bos_id = bos_id.ok_or_else(|| format!("{tokenizer_json_path}: '<|begin_of_text|>' assente da 'added_tokens'"))?;
+
+        let byte_encoder = byte_to_unicode();
+        let byte_decoder = byte_encoder.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
+
+        Ok(Bpe { encoder, decoder, merges, byte_encoder, byte_decoder, pretokenize_fn: Self::pretokenize_llama3, bos_id: Some(bos_id) })
     }
 
     /// Splits text into "pre-tokens" equivalent to GPT-2's reference regex
@@ -270,6 +336,91 @@ impl Bpe {
         out
     }
 
+    /// Llama 3's pre-tokenizer regex (from its real `tokenizer.json`,
+    /// verified): `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|
+    /// \p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`.
+    /// Identical to `pretokenize_qwen2` in every branch except digits:
+    /// Qwen2 splits them one at a time (`\p{N}`), Llama 3 greedily takes
+    /// up to 3 consecutive digits per pre-token (`\p{N}{1,3}`, e.g.
+    /// "12345" -> "123", "45" -- verified against Python's `regex` module
+    /// on this exact pattern, since a `{1,3}` quantifier's greediness
+    /// isn't obvious without checking).
+    fn pretokenize_llama3(text: &str) -> Vec<String> {
+        const SUFFIXES: [&str; 7] = ["'s", "'t", "'re", "'ve", "'m", "'ll", "'d"];
+        let chars: Vec<char> = text.chars().collect();
+        let n = chars.len();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < n {
+            if chars[i] == '\'' {
+                let rest_lower: String = chars[i..].iter().collect::<String>().to_lowercase();
+                if let Some(suf) = SUFFIXES.iter().find(|s| rest_lower.starts_with(*s)) {
+                    let len = suf.chars().count();
+                    out.push(chars[i..i + len].iter().collect());
+                    i += len;
+                    continue;
+                }
+            }
+            let eligible_lead = |c: char| c != '\r' && c != '\n' && !c.is_alphabetic() && !c.is_numeric();
+            let lead_letters = if eligible_lead(chars[i]) { i + 1 } else { i };
+            if lead_letters < n && chars[lead_letters].is_alphabetic() {
+                let mut j = lead_letters + 1;
+                while j < n && chars[j].is_alphabetic() {
+                    j += 1;
+                }
+                out.push(chars[i..j].iter().collect());
+                i = j;
+                continue;
+            }
+            // \p{N}{1,3}: up to 3 consecutive digits, greedily -- unlike
+            // Qwen2's one-at-a-time splitting.
+            if chars[i].is_numeric() {
+                let mut j = i + 1;
+                while j < n && j < i + 3 && chars[j].is_numeric() {
+                    j += 1;
+                }
+                out.push(chars[i..j].iter().collect());
+                i = j;
+                continue;
+            }
+            let lead_punct = if chars[i] == ' ' { i + 1 } else { i };
+            if lead_punct < n && !chars[lead_punct].is_whitespace() && !chars[lead_punct].is_alphabetic() && !chars[lead_punct].is_numeric() {
+                let mut j = lead_punct + 1;
+                while j < n && !chars[j].is_whitespace() && !chars[j].is_alphabetic() && !chars[j].is_numeric() {
+                    j += 1;
+                }
+                while j < n && (chars[j] == '\r' || chars[j] == '\n') {
+                    j += 1;
+                }
+                out.push(chars[i..j].iter().collect());
+                i = j;
+                continue;
+            }
+            if chars[i].is_whitespace() {
+                let mut j = i;
+                while j < n && chars[j].is_whitespace() {
+                    j += 1;
+                }
+                if let Some(last_nl) = (i..j).rev().find(|&k| chars[k] == '\r' || chars[k] == '\n') {
+                    out.push(chars[i..=last_nl].iter().collect());
+                    i = last_nl + 1;
+                    continue;
+                }
+                if j > i + 1 && j < n {
+                    out.push(chars[i..j - 1].iter().collect());
+                    i = j - 1;
+                } else {
+                    out.push(chars[i..j].iter().collect());
+                    i = j;
+                }
+                continue;
+            }
+            out.push(chars[i].to_string());
+            i += 1;
+        }
+        out
+    }
+
     /// Applies BPE merges to a pre-token already remapped byte->unicode,
     /// repeatedly merging the adjacent pair with the lowest rank until none
     /// is left to merge.
@@ -293,6 +444,9 @@ impl Bpe {
 
     pub fn encode(&self, text: &str) -> Vec<u32> {
         let mut ids = Vec::new();
+        if let Some(bos) = self.bos_id {
+            ids.push(bos);
+        }
         for piece in (self.pretokenize_fn)(text) {
             let symbols: Vec<String> =
                 piece.bytes().map(|b| self.byte_encoder[b as usize].to_string()).collect();
@@ -503,13 +657,62 @@ mod tests {
         assert_encode_and_roundtrip(&bpe, "", &[]);
     }
 
+    /// Requires `models/Llama-3.2-1B/tokenizer.json` (gated on Hugging
+    /// Face, not committed -- see the README's model-download section):
+    /// skips with a clear message instead of failing when it's not
+    /// present, same reasoning as `sp_bpe.rs`'s equivalent.
+    fn load_real_llama3_tokenizer() -> Option<Bpe> {
+        match Bpe::load_llama3("models/Llama-3.2-1B/tokenizer.json") {
+            Ok(t) => Some(t),
+            Err(_) => {
+                eprintln!("skipping: models/Llama-3.2-1B/tokenizer.json not present (gated model, needs a Hugging Face token)");
+                None
+            }
+        }
+    }
+
+    fn assert_llama3_encode_and_roundtrip(bpe: &Bpe, text: &str, expected_ids_after_bos: &[u32]) {
+        let ids = bpe.encode(text);
+        assert_eq!(ids[0], bpe.bos_id.unwrap(), "encode must prepend <|begin_of_text|>");
+        assert_eq!(&ids[1..], expected_ids_after_bos, "unexpected token ids for {text:?}");
+        let mut pending = Vec::new();
+        let decoded: String = ids[1..].iter().map(|&id| bpe.decode_token_streaming(id, &mut pending)).collect();
+        assert!(pending.is_empty(), "leftover undecoded bytes for {text:?}");
+        assert_eq!(decoded, text, "round trip mismatch for {text:?}");
+    }
+
+    /// Expected ids generated by the independent `tokenizers` Python
+    /// library (v0.20.3) against the real `models/Llama-3.2-1B/
+    /// tokenizer.json`, not derived from this file's own `encode`. Same
+    /// cases as the Qwen2 test above, for a direct side-by-side of where
+    /// the two families tokenize identical input differently (e.g.
+    /// "2024": Qwen2 splits every digit, Llama 3 groups up to 3 -- " 2024"
+    /// -> " ", "202", "4"), plus the always-prepended `<|begin_of_text|>`
+    /// and an empty string still getting it.
+    #[test]
+    fn encode_matches_known_llama3_ids_via_independent_library() {
+        let Some(bpe) = load_real_llama3_tokenizer() else { return };
+        assert_llama3_encode_and_roundtrip(&bpe, "Hello world", &[9906, 1917]);
+        assert_llama3_encode_and_roundtrip(&bpe, "co-worker", &[1030, 66616]);
+        assert_llama3_encode_and_roundtrip(&bpe, "e-mail", &[68, 11724]);
+        assert_llama3_encode_and_roundtrip(&bpe, "The year 2024 was odd", &[791, 1060, 220, 2366, 19, 574, 10535]);
+        assert_llama3_encode_and_roundtrip(&bpe, "a, b.\tc\n\nd", &[64, 11, 293, 13, 1470, 271, 67]);
+        assert_llama3_encode_and_roundtrip(&bpe, "\u{4f60}\u{597d}\u{4e16}\u{754c}", &[57668, 53901, 102616]);
+        assert_llama3_encode_and_roundtrip(&bpe, "Hello \u{1F44B} world \u{1F389}", &[9906, 62904, 233, 1917, 11410, 236, 231]);
+        assert_llama3_encode_and_roundtrip(&bpe, "don't can't it's", &[15357, 956, 649, 956, 433, 596]);
+        assert_llama3_encode_and_roundtrip(&bpe, "DON'T", &[85741, 17773]);
+        assert_llama3_encode_and_roundtrip(&bpe, "  multiple   spaces  ", &[220, 5361, 256, 12908, 256]);
+        assert_llama3_encode_and_roundtrip(&bpe, "line1\nline2", &[1074, 16, 198, 1074, 17]);
+        assert_llama3_encode_and_roundtrip(&bpe, "", &[]);
+    }
+
     /// Builds a minimal `Bpe` by hand (no vocab.json/merges.txt needed):
     /// `decode_token_streaming` only ever touches `decoder` and
     /// `byte_decoder`.
     fn tiny_bpe(decoder: HashMap<u32, String>) -> Bpe {
         let byte_encoder = byte_to_unicode();
         let byte_decoder: HashMap<char, u8> = byte_encoder.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
-        Bpe { encoder: HashMap::new(), decoder, merges: HashMap::new(), byte_encoder, byte_decoder, pretokenize_fn: Bpe::pretokenize }
+        Bpe { encoder: HashMap::new(), decoder, merges: HashMap::new(), byte_encoder, byte_decoder, pretokenize_fn: Bpe::pretokenize, bos_id: None }
     }
 
     #[test]

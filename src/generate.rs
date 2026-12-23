@@ -8,6 +8,7 @@ use crate::bpe::Bpe;
 use crate::gemma::GemmaModel;
 use crate::hw;
 use crate::json;
+use crate::llama::LlamaModel;
 use crate::model::Gpt2Model;
 use crate::ops::softmax;
 use crate::qwen2::Qwen2Model;
@@ -27,6 +28,7 @@ enum LoadedModel {
     Gpt2(Gpt2Model, Bpe),
     Gemma(GemmaModel, SentencePieceBpe),
     Qwen2(Qwen2Model, Bpe),
+    Llama(LlamaModel, Bpe),
 }
 
 /// The KV cache variant matching whichever `LoadedModel` variant created
@@ -36,6 +38,7 @@ enum Cache {
     Gpt2(crate::model::KvCache),
     Gemma(crate::gemma::KvCache),
     Qwen2(crate::qwen2::KvCache),
+    Llama(crate::llama::KvCache),
 }
 
 impl LoadedModel {
@@ -68,6 +71,7 @@ impl LoadedModel {
                 Err(format!("model_type '{model_type}' non ancora supportato (solo Gemma 1, model_type 'gemma'; vedi issue #2)"))
             }
             "qwen2" => Qwen2Model::load(dir, max_ram_pct).map(|(m, t)| LoadedModel::Qwen2(m, t)),
+            "llama" => LlamaModel::load(dir, max_ram_pct).map(|(m, t)| LoadedModel::Llama(m, t)),
             _ => Gpt2Model::load(dir, max_ram_pct).map(|(m, t)| LoadedModel::Gpt2(m, t)),
         }
     }
@@ -77,6 +81,7 @@ impl LoadedModel {
             LoadedModel::Gpt2(_, bpe) => bpe.encode(text).into_iter().map(|t| t as usize).collect(),
             LoadedModel::Gemma(_, t) => t.encode(text).into_iter().map(|t| t as usize).collect(),
             LoadedModel::Qwen2(_, bpe) => bpe.encode(text).into_iter().map(|t| t as usize).collect(),
+            LoadedModel::Llama(_, bpe) => bpe.encode(text).into_iter().map(|t| t as usize).collect(),
         }
     }
 
@@ -85,6 +90,7 @@ impl LoadedModel {
             LoadedModel::Gpt2(_, bpe) => bpe.decode_token_streaming(id, pending),
             LoadedModel::Gemma(_, t) => t.decode_token_streaming(id, pending),
             LoadedModel::Qwen2(_, bpe) => bpe.decode_token_streaming(id, pending),
+            LoadedModel::Llama(_, bpe) => bpe.decode_token_streaming(id, pending),
         }
     }
 
@@ -93,6 +99,7 @@ impl LoadedModel {
             LoadedModel::Gpt2(m, _) => m.cfg.ctx,
             LoadedModel::Gemma(m, _) => m.cfg.ctx,
             LoadedModel::Qwen2(m, _) => m.cfg.ctx,
+            LoadedModel::Llama(m, _) => m.cfg.ctx,
         }
     }
 
@@ -101,6 +108,7 @@ impl LoadedModel {
             LoadedModel::Gpt2(m, _) => m.cfg.eos_token_id,
             LoadedModel::Gemma(m, _) => m.cfg.eos_token_id,
             LoadedModel::Qwen2(m, _) => m.cfg.eos_token_id,
+            LoadedModel::Llama(m, _) => m.cfg.eos_token_id,
         }
     }
 
@@ -109,6 +117,7 @@ impl LoadedModel {
             LoadedModel::Gpt2(m, _) => Cache::Gpt2(m.new_cache()),
             LoadedModel::Gemma(m, _) => Cache::Gemma(m.new_cache()),
             LoadedModel::Qwen2(m, _) => Cache::Qwen2(m.new_cache()),
+            LoadedModel::Llama(m, _) => Cache::Llama(m.new_cache()),
         }
     }
 
@@ -121,6 +130,7 @@ impl LoadedModel {
             (LoadedModel::Gpt2(m, _), Cache::Gpt2(c)) => m.forward(new_toks, start_pos, c),
             (LoadedModel::Gemma(m, _), Cache::Gemma(c)) => m.forward(new_toks, start_pos, c),
             (LoadedModel::Qwen2(m, _), Cache::Qwen2(c)) => m.forward(new_toks, start_pos, c),
+            (LoadedModel::Llama(m, _), Cache::Llama(c)) => m.forward(new_toks, start_pos, c),
             _ => unreachable!("cache/model family mismatch"),
         }
     }
@@ -142,6 +152,16 @@ impl LoadedModel {
             ),
             LoadedModel::Qwen2(m, _) => tracing::info!(
                 family = "qwen2",
+                layers = m.cfg.layers,
+                d = m.cfg.d,
+                heads = m.cfg.heads,
+                kv_heads = m.cfg.kv_heads,
+                vocab = m.cfg.vocab,
+                ctx = m.cfg.ctx,
+                "model loaded"
+            ),
+            LoadedModel::Llama(m, _) => tracing::info!(
+                family = "llama",
                 layers = m.cfg.layers,
                 d = m.cfg.d,
                 heads = m.cfg.heads,

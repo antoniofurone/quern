@@ -232,8 +232,8 @@ impl Qwen2Model {
             drop(v_w);
             add_bias(&mut v_new, &self.tensor(&layer.v_b), tn, kv_dim);
 
-            apply_rope(&mut q, tn, heads, hd, start_pos, self.cfg.rope_theta);
-            apply_rope(&mut k_new, tn, kv_heads, hd, start_pos, self.cfg.rope_theta);
+            apply_rope(&mut q, tn, heads, hd, start_pos, self.cfg.rope_theta, None);
+            apply_rope(&mut k_new, tn, kv_heads, hd, start_pos, self.cfg.rope_theta, None);
             lc.k.extend_from_slice(&k_new);
             lc.v.extend_from_slice(&v_new);
 

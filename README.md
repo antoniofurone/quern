@@ -14,8 +14,9 @@ bundled download script just happens to target Hugging Face today. Designed
 to stay readable and to run even on low-powered machines (CPU, no ML
 framework, no GPU required).
 GPT-2 (`gpt2`, `distilgpt2`, `gpt2-medium`, ...), Gemma (1st generation,
-e.g. `google/gemma-2b`) and Qwen2/Qwen2.5 (e.g. `Qwen/Qwen2.5-0.5B`) are the
-model families it supports today, not the only ones planned — see
+e.g. `google/gemma-2b`), Qwen2/Qwen2.5 (e.g. `Qwen/Qwen2.5-0.5B`) and
+Llama 3.2 (e.g. `meta-llama/Llama-3.2-1B`) are the model families it
+supports today, not the only ones planned — see
 [issue #2](https://github.com/antoniofurone/quern/issues/2) for extending the
 forward pass to other architectures.
 
@@ -64,15 +65,17 @@ src/
   main.rs         entry point: dispatches to models::run ("models" subcommand) or generate::run
   json.rs         minimal JSON parser (config.json, vocab.json, safetensors header)
   safetensors.rs  reader for model.safetensors, single-file or sharded, F32/BF16
-  bpe.rs          byte-level BPE tokenizer shared by GPT-2 and Qwen2 (vocab.json +
-                   merges.txt), each with its own pre-tokenizer regex
+  bpe.rs          byte-level BPE tokenizer shared by GPT-2, Qwen2 (vocab.json +
+                   merges.txt) and Llama 3 (same scheme, embedded in tokenizer.json),
+                   each with its own pre-tokenizer regex
   sp_bpe.rs       Gemma's SentencePiece-style BPE tokenizer (tokenizer.json, byte-fallback)
   model.rs        Gpt2Model struct: weight loading and inference forward pass
   gemma.rs        GemmaModel struct: weight loading and inference forward pass
   qwen2.rs        Qwen2Model struct: weight loading and inference forward pass
+  llama.rs        LlamaModel struct: weight loading and inference forward pass
   models.rs       CLI: `quern models list|rm`, local model folder management
-  ops.rs          numeric operations: matmul, layernorm, softmax, gelu, rmsnorm, RoPE,
-                   causal_gqa_attention, silu
+  ops.rs          numeric operations: matmul, layernorm, softmax, gelu, rmsnorm, RoPE
+                   (+ llama3 frequency rescaling), causal_gqa_attention, silu
   rng.rs          pseudo-random generator (xorshift64*) for sampling
   generate.rs     CLI: arg parsing, autoregressive loop, sampling, LoadedModel dispatch
 scripts/
@@ -82,11 +85,11 @@ scripts/
 
 Modules are split by responsibility: `json.rs`/`safetensors.rs` only know how to read
 bytes and know nothing about the model; `bpe.rs`/`sp_bpe.rs` only know how to convert
-text<->id for their own family; `model.rs`/`gemma.rs`/`qwen2.rs` only know how to run
-their forward pass; `generate.rs` orchestrates everything for the CLI, dispatching to
-whichever family a given `config.json` declares. A piece of math genuinely
-identical across families (e.g. `ops::causal_gqa_attention`, shared by
-Gemma and Qwen2) lives once in `ops.rs` rather than being copied into each
+text<->id for their own family; `model.rs`/`gemma.rs`/`qwen2.rs`/`llama.rs` only know
+how to run their forward pass; `generate.rs` orchestrates everything for the CLI,
+dispatching to whichever family a given `config.json` declares. A piece of math
+genuinely identical across families (e.g. `ops::causal_gqa_attention`, shared by
+Gemma, Qwen2 and Llama 3) lives once in `ops.rs` rather than being copied into each
 model's own file.
 
 ## Supported model families
@@ -104,6 +107,11 @@ format:
 - [Qwen2/Qwen2.5](docs/models/qwen2.md) (e.g. `Qwen/Qwen2.5-0.5B`, ungated) —
   closest to Gemma's architecture (RoPE, GQA reuse the same code), but plain
   RMSNorm, SwiGLU, and q/k/v projection biases that Gemma 1 doesn't have.
+- [Llama 3.2](docs/models/llama.md) (e.g. `meta-llama/Llama-3.2-1B`,
+  **gated**) — closest to Qwen2's architecture (RoPE, GQA, RMSNorm, SwiGLU
+  all reuse the same code), but no bias anywhere (like Gemma 1) and a RoPE
+  frequency rescaling (`ops::RopeScaling`) none of the other three families
+  need, letting it run at a much longer context than it was pretrained on.
 
 See [issue #2](https://github.com/antoniofurone/quern/issues/2) for
 extending the forward pass to further architectures.
@@ -122,7 +130,7 @@ The binary is created at `target/release/quern`.
 cargo test --release
 ```
 
-Most tests are pure unit tests (parsing, numeric ops, the RNG, all three
+Most tests are pure unit tests (parsing, numeric ops, the RNG, all four
 pre-tokenizers, safetensors loading across the eager/memory-mapped/sharded/BF16
 paths) and need nothing beyond the repo itself. A few tests exercise real
 model weights — each tokenizer against known token ids, and each family's
@@ -132,11 +140,11 @@ same logits as a single pass over the whole sequence:
 - GPT-2's two such tests need `models/distilgpt2` (see below).
 - Qwen2's two such tests need `models/Qwen2.5-0.5B`, ungated, same as
   `distilgpt2` — no token required, just a download.
-- Gemma's two such tests need `models/gemma-2b`, which is gated (requires an
-  HF account that has accepted the license, and a token — see
-  [Downloading a model](#downloading-a-model)) and skip themselves with a
-  message rather than failing if the folder isn't present, since not every
-  contributor will have gone through that.
+- Gemma's and Llama 3.2's tests need `models/gemma-2b`/`models/Llama-3.2-1B`,
+  which are gated (require an HF account that has accepted the license, and
+  a token — see [Downloading a model](#downloading-a-model)) and skip
+  themselves with a message rather than failing if the folder isn't
+  present, since not every contributor will have gone through that.
 
 ## Downloading a model
 
@@ -150,6 +158,7 @@ common case of pulling one from Hugging Face:
 python3 scripts/fetch_hf_model.py --repo distilgpt2 --out models/distilgpt2
 python3 scripts/fetch_hf_model.py --repo google/gemma-2b --out models/gemma-2b
 python3 scripts/fetch_hf_model.py --repo Qwen/Qwen2.5-0.5B --out models/Qwen2.5-0.5B
+python3 scripts/fetch_hf_model.py --repo meta-llama/Llama-3.2-1B --out models/Llama-3.2-1B
 ```
 
 It fetches whichever of `config.json`, `vocab.json`, `merges.txt`,
@@ -159,8 +168,9 @@ is not an error), and — if an index file is present — every shard it lists,
 using only `urllib` (no Python dependency to install). The `models/` folder
 is not tracked in git (see `.gitignore`).
 
-**Gated repos** (Gemma's included) require accepting the license on the
-model's Hugging Face page while logged in, then a read-only access token
+**Gated repos** (Gemma's and Llama 3.2's included) require accepting the
+license on the model's Hugging Face page while logged in, then a read-only
+access token
 ([huggingface.co/settings/tokens](https://huggingface.co/settings/tokens)).
 Save it to `~/.cache/huggingface/token` (the script's default, also the path
 the official `huggingface-cli login` uses) or export it as `HF_TOKEN` —
@@ -169,7 +179,8 @@ into shell history and `ps` output.
 
 Repos tested: `distilgpt2` (82M parameters, 6 layers), `gpt2` (124M, 12
 layers), `google/gemma-2b` (2.5B, 18 layers, gated, ~5GB of sharded BF16
-weights), `Qwen/Qwen2.5-0.5B` (0.5B, 24 layers, ungated, ~1GB BF16). Any
+weights), `Qwen/Qwen2.5-0.5B` (0.5B, 24 layers, ungated, ~1GB BF16),
+`meta-llama/Llama-3.2-1B` (1B, 16 layers, gated, ~2.3GB BF16). Any
 Hugging Face repo matching a supported architecture should
 work the same way, since dimensions are read from `config.json` at
 runtime — and so should any other source of weights in that same format,
@@ -305,9 +316,10 @@ endpoint once there's a server (see
 
 Tracked as [GitHub issues](https://github.com/antoniofurone/quern/issues) rather
 than here, so they can be prioritized and closed independently: support for
-model families beyond GPT-2/Gemma 1 (Gemma 2, 3, 3n and 4 included), `pytorch_model.bin`
-support, weight quantization, hardware self-tuning beyond CPU/RAM (SIMD,
-GPU), and (deliberately last) a standard OpenAI-compatible HTTP API server.
+model families beyond GPT-2/Gemma 1/Qwen2/Llama 3.2 (Gemma 2, 3, 3n and 4
+included), `pytorch_model.bin` support, weight quantization, hardware
+self-tuning beyond CPU/RAM (SIMD, GPU), and (deliberately last) a standard
+OpenAI-compatible HTTP API server.
 
 ## License
 
