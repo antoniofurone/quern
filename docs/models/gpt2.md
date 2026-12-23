@@ -102,4 +102,7 @@ punctuation, whitespace — the same split as GPT-2's reference regex, here
 rewritten by hand using the unicode classifications already present in std's
 `char`), and finally each pre-token is repeatedly merged according to the
 priority order in `merges.txt` until only symbols already present in
-`vocab.json` remain.
+`vocab.json` remain. `bpe.rs`'s byte<->unicode table, merge loop and
+encode/decode machinery are also reused as-is by Qwen2 (see
+[qwen2.md](qwen2.md)), which publishes this same `vocab.json` +
+`merges.txt` scheme but needs its own, different pre-tokenizer.

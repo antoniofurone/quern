@@ -1,8 +1,10 @@
 //! Elementary numeric operations used by model forward passes (inference
 //! only: no backward, training has been removed). `matmul`/`layernorm`/
 //! `softmax`/`gelu` are used by GPT-2 (`model.rs`); `matmul_wt`/`rmsnorm`/
-//! `apply_rope` by Gemma (`gemma.rs`) -- see each one's doc comment for why
-//! they're different functions rather than one shared, more general one.
+//! `apply_rope`/`causal_gqa_attention` by Gemma (`gemma.rs`) and Qwen2
+//! (`qwen2.rs`), which also uses `silu` in place of `gelu` -- see each
+//! one's doc comment for why they're different functions rather than one
+//! shared, more general one.
 
 use rayon::prelude::*;
 
@@ -201,6 +203,52 @@ pub fn apply_rope(x: &mut [f32], t: usize, n_heads: usize, head_dim: usize, star
     }
 }
 
+/// Causal grouped-query/multi-query attention: for the `t` new positions
+/// (absolute positions `start_pos..start_pos+t`), each of `heads` query
+/// heads attends over every cached key/value up to its own position; query
+/// head `qh` reads KV head `qh / (heads / kv_heads)` -- GQA grouping,
+/// multi-query when `kv_heads == 1`, plain multi-head when `kv_heads ==
+/// heads`. `k`/`v` must already include the new positions' own K/V (the
+/// caller appends to its KV cache before calling this) and are laid out
+/// `position x (kv_heads * head_dim)`; `q` is `t x (heads * head_dim)`.
+/// Shared between Gemma's and Qwen2's forward passes, which both need
+/// exactly this (identical math in both; only how the q/k/v projections
+/// themselves are computed differs per architecture).
+pub fn causal_gqa_attention(q: &[f32], k: &[f32], v: &[f32], t: usize, heads: usize, kv_heads: usize, head_dim: usize, start_pos: usize) -> Vec<f32> {
+    let queries_per_kv = heads / kv_heads;
+    let q_dim = heads * head_dim;
+    let kv_dim = kv_heads * head_dim;
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let mut att = vec![0f32; t * q_dim];
+    for qh in 0..heads {
+        let kvh = qh / queries_per_kv;
+        let qo = qh * head_dim;
+        let ko = kvh * head_dim;
+        for i in 0..t {
+            let pos = start_pos + i;
+            let mut sc: Vec<f32> = (0..=pos)
+                .map(|j| (0..head_dim).map(|e| q[i * q_dim + qo + e] * k[j * kv_dim + ko + e]).sum::<f32>() * scale)
+                .collect();
+            softmax(&mut sc);
+            for (j, w) in sc.iter().enumerate() {
+                for e in 0..head_dim {
+                    att[i * q_dim + qo + e] += w * v[j * kv_dim + ko + e];
+                }
+            }
+        }
+    }
+    att
+}
+
+/// SiLU/swish activation (`x * sigmoid(x)`), the gating nonlinearity in
+/// Qwen2's SwiGLU MLP (`hidden_act: "silu"` in its reference config,
+/// verified against `modeling_qwen2.py`) -- unlike GPT-2/Gemma's GELU,
+/// its own separate function since the two are genuinely different curves,
+/// not different names for the same thing.
+pub fn silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,5 +362,28 @@ mod tests {
         let original = x;
         apply_rope(&mut x, 1, 1, 4, 0, 10000.0);
         assert_eq!(x, original);
+    }
+
+    #[test]
+    fn causal_gqa_attention_matches_hand_computed_softmax_weighted_sum() {
+        // 2 query heads sharing a single KV head (MQA), head_dim=2, one new
+        // position (t=1) at start_pos=1 attending over 2 cached positions
+        // (0 and 1, i.e. itself). Expected values hand-computed in Python
+        // from the same scaled-dot-product-softmax formula.
+        let q = [1.0, 0.0, 0.0, 1.0]; // head0=[1,0], head1=[0,1]
+        let k = [1.0, 0.0, 0.0, 1.0]; // pos0=[1,0], pos1=[0,1]
+        let v = [10.0, 20.0, 30.0, 40.0]; // pos0=[10,20], pos1=[30,40]
+        let out = causal_gqa_attention(&q, &k, &v, 1, 2, 1, 2, 1);
+        let expected = [16.60476901, 26.60476901, 23.39523098, 33.39523098];
+        for (actual, exp) in out.iter().zip(expected) {
+            assert!((actual - exp).abs() < 1e-4, "{out:?} vs {expected:?}");
+        }
+    }
+
+    #[test]
+    fn silu_matches_hand_computed_values() {
+        assert!((silu(1.0) - 0.7310586).abs() < 1e-5);
+        assert!((silu(-2.0) - (-0.23840584)).abs() < 1e-5);
+        assert_eq!(silu(0.0), 0.0);
     }
 }
