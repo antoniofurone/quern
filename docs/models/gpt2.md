@@ -80,11 +80,17 @@ All read from the actual weights:
 `safetensors.rs` reads the format Hugging Face uses to publish weights in a way
 that is safe and fast to read: 8 bytes (length, little-endian u64) + JSON
 header (tensor name -> `{dtype, shape, data_offsets}`) + raw data blob. Only
-`dtype F32` is needed here; tensors are reinterpreted as little-endian `f32`
-starting from the declared offsets, with no unnecessary copies. Some
-checkpoints only publish `pytorch_model.bin` (PyTorch's pickle+zip format):
-that is **not** supported — a repo that also publishes `model.safetensors` is
-required (most recent repos do; the download script checks for this).
+`dtype F32` is needed here. `Gpt2Model` doesn't decode tensors into owned
+copies up front: `forward` resolves each weight into a `&[f32]` view right
+before using it, zero-copy in the common case (a direct cast of the
+little-endian bytes at the declared offset, whether they come from a `Vec<u8>`
+or a memory-mapped file). This is what lets a model bigger than the configured
+RAM budget run at all: the OS pages in only the bytes a forward pass actually
+touches, instead of this process holding every tensor resident as a separate
+decoded copy. Some checkpoints only publish `pytorch_model.bin` (PyTorch's
+pickle+zip format): that is **not** supported — a repo that also publishes
+`model.safetensors` is required (most recent repos do; the download script
+checks for this).
 
 ## Tokenizer: GPT-2 byte-level BPE
 

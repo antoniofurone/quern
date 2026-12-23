@@ -12,6 +12,19 @@
 //! position table has that many rows): `generate.rs` enforces this by
 //! sliding the cache — dropping the oldest tokens and rebasing positions to
 //! 0 — once the window fills up.
+//!
+//! Weights aren't decoded up front into owned `Vec<f32>` fields: `Gpt2Model`
+//! keeps the `SafeTensors` (and, when the model is bigger than the RAM
+//! budget, its memory-mapped file) alive, and `Layer` only stores tensor
+//! *names*. `forward` resolves each weight into a `&[f32]` view right
+//! before using it (`SafeTensors::get_f32_view`, zero-copy in the common
+//! case). This is what lets a model bigger than RAM run at all: the OS
+//! pages in only the bytes a forward pass actually touches, and can evict
+//! them under memory pressure, instead of this process holding every
+//! tensor resident as a separate decoded copy forever. `forward` stays
+//! `&self` (no interior mutability) precisely so one loaded model can be
+//! shared, lock-free, across concurrent requests once there's a server
+//! (#6) — each request only needs its own `KvCache`.
 
 use crate::bpe::Bpe;
 use crate::hw;
@@ -31,28 +44,28 @@ pub struct Gpt2Config {
     pub eos_token_id: u32,
 }
 
+/// Holds tensor *names*, not decoded data: weights are resolved against
+/// `Gpt2Model::tensors` on demand inside `forward` (see `Gpt2Model::tensor`),
+/// not materialized up front. See the module docs on why.
 struct Layer {
-    ln1_w: Vec<f32>,
-    ln1_b: Vec<f32>,
-    attn_w: Vec<f32>, // D x 3D
-    attn_b: Vec<f32>, // 3D
-    proj_w: Vec<f32>, // D x D
-    proj_b: Vec<f32>, // D
-    ln2_w: Vec<f32>,
-    ln2_b: Vec<f32>,
-    fc_w: Vec<f32>,  // D x FF
-    fc_b: Vec<f32>,  // FF
-    fc2_w: Vec<f32>, // FF x D
-    fc2_b: Vec<f32>, // D
+    ln1_w: String,
+    ln1_b: String,
+    attn_w: String, // D x 3D
+    attn_b: String, // 3D
+    proj_w: String, // D x D
+    proj_b: String, // D
+    ln2_w: String,
+    ln2_b: String,
+    fc_w: String,  // D x FF
+    fc_b: String,  // FF
+    fc2_w: String, // FF x D
+    fc2_b: String, // D
 }
 
 pub struct Gpt2Model {
     pub cfg: Gpt2Config,
-    wte: Vec<f32>, // vocab x D
-    wpe: Vec<f32>, // ctx x D
+    tensors: SafeTensors,
     layers: Vec<Layer>,
-    ln_f_w: Vec<f32>,
-    ln_f_b: Vec<f32>,
 }
 
 /// Accumulated K/V for one layer: each entry is one position, (t_seen x D).
@@ -99,39 +112,59 @@ impl Gpt2Model {
         let eos_token_id = config.get("eos_token_id").and_then(json::Value::as_usize).unwrap_or(50256) as u32;
 
         let ram_budget = hw::ram_budget_bytes(max_ram_pct);
-        let st = SafeTensors::load(&join(dir, "model.safetensors"), ram_budget)?;
-        let wte = st.get_f32("transformer.wte.weight")?;
-        let wpe = st.get_f32("transformer.wpe.weight")?;
-        let ln_f_w = st.get_f32("transformer.ln_f.weight")?;
-        let ln_f_b = st.get_f32("transformer.ln_f.bias")?;
+        let tensors = SafeTensors::load(&join(dir, "model.safetensors"), ram_budget)?;
 
         let mut layers = Vec::with_capacity(layers_n);
         let mut ff = 4 * d; // overwritten below based on the actual shape of the first layer
         for l in 0..layers_n {
             let p = format!("transformer.h.{l}.");
-            let fc_w = st.get_f32(&format!("{p}mlp.c_fc.weight"))?;
-            ff = fc_w.len() / d;
+            let fc_w = format!("{p}mlp.c_fc.weight");
+            ff = tensors.get_f32_view(&fc_w)?.len() / d;
             layers.push(Layer {
-                ln1_w: st.get_f32(&format!("{p}ln_1.weight"))?,
-                ln1_b: st.get_f32(&format!("{p}ln_1.bias"))?,
-                attn_w: st.get_f32(&format!("{p}attn.c_attn.weight"))?,
-                attn_b: st.get_f32(&format!("{p}attn.c_attn.bias"))?,
-                proj_w: st.get_f32(&format!("{p}attn.c_proj.weight"))?,
-                proj_b: st.get_f32(&format!("{p}attn.c_proj.bias"))?,
-                ln2_w: st.get_f32(&format!("{p}ln_2.weight"))?,
-                ln2_b: st.get_f32(&format!("{p}ln_2.bias"))?,
+                ln1_w: format!("{p}ln_1.weight"),
+                ln1_b: format!("{p}ln_1.bias"),
+                attn_w: format!("{p}attn.c_attn.weight"),
+                attn_b: format!("{p}attn.c_attn.bias"),
+                proj_w: format!("{p}attn.c_proj.weight"),
+                proj_b: format!("{p}attn.c_proj.bias"),
+                ln2_w: format!("{p}ln_2.weight"),
+                ln2_b: format!("{p}ln_2.bias"),
                 fc_w,
-                fc_b: st.get_f32(&format!("{p}mlp.c_fc.bias"))?,
-                fc2_w: st.get_f32(&format!("{p}mlp.c_proj.weight"))?,
-                fc2_b: st.get_f32(&format!("{p}mlp.c_proj.bias"))?,
+                fc_b: format!("{p}mlp.c_fc.bias"),
+                fc2_w: format!("{p}mlp.c_proj.weight"),
+                fc2_b: format!("{p}mlp.c_proj.bias"),
             });
         }
 
+        // Resolve every tensor name once here, so a missing/malformed
+        // tensor fails loudly at load time -- not deep inside the first
+        // `forward` call, possibly only once a request reaches a layer or
+        // weight a quick smoke test never touched.
+        for name in ["transformer.wte.weight", "transformer.wpe.weight", "transformer.ln_f.weight", "transformer.ln_f.bias"] {
+            tensors.get_f32_view(name)?;
+        }
+        for layer in &layers {
+            for name in [
+                &layer.ln1_w, &layer.ln1_b, &layer.attn_w, &layer.attn_b, &layer.proj_w, &layer.proj_b, &layer.ln2_w, &layer.ln2_b, &layer.fc_w,
+                &layer.fc_b, &layer.fc2_w, &layer.fc2_b,
+            ] {
+                tensors.get_f32_view(name)?;
+            }
+        }
+
         let cfg = Gpt2Config { vocab, ctx, d, heads, layers: layers_n, ff, eps, eos_token_id };
-        let model = Gpt2Model { cfg, wte, wpe, layers, ln_f_w, ln_f_b };
+        let model = Gpt2Model { cfg, tensors, layers };
 
         let bpe = Bpe::load(&join(dir, "vocab.json"), &join(dir, "merges.txt"))?;
         Ok((model, bpe))
+    }
+
+    /// Resolves a weight tensor by name into a `&[f32]` view, zero-copy in
+    /// the common case (see `SafeTensors::get_f32_view`). Panics if `name`
+    /// doesn't exist, which `load` has already ruled out for every name
+    /// `forward` ever passes here.
+    fn tensor(&self, name: &str) -> std::borrow::Cow<'_, [f32]> {
+        self.tensors.get_f32_view(name).unwrap_or_else(|e| panic!("tensore '{name}' risolto a load() ma non a forward(): {e}"))
     }
 
     /// Creates an empty KV cache, one entry per layer, for a new sequence.
@@ -151,19 +184,26 @@ impl Gpt2Model {
         let hd = d / heads;
         let ff = self.cfg.ff;
 
+        let wte = self.tensor("transformer.wte.weight");
+        let wpe = self.tensor("transformer.wpe.weight");
         let mut x = vec![0f32; tn * d];
         for (i, &tok) in new_toks.iter().enumerate() {
             let pos = start_pos + i;
             for k in 0..d {
-                x[i * d + k] = self.wte[tok * d + k] + self.wpe[pos * d + k];
+                x[i * d + k] = wte[tok * d + k] + wpe[pos * d + k];
             }
         }
+        drop(wpe);
 
         for (layer, lc) in self.layers.iter().zip(cache.layers.iter_mut()) {
             // Attention block (pre-norm + residual).
-            let h = layernorm(&x, tn, d, &layer.ln1_w, &layer.ln1_b, self.cfg.eps);
-            let mut qkv = matmul(&h, &layer.attn_w, tn, d, 3 * d);
-            add_bias(&mut qkv, &layer.attn_b, tn, 3 * d);
+            let ln1_w = self.tensor(&layer.ln1_w);
+            let ln1_b = self.tensor(&layer.ln1_b);
+            let h = layernorm(&x, tn, d, &ln1_w, &ln1_b, self.cfg.eps);
+            let attn_w = self.tensor(&layer.attn_w);
+            let attn_b = self.tensor(&layer.attn_b);
+            let mut qkv = matmul(&h, &attn_w, tn, d, 3 * d);
+            add_bias(&mut qkv, &attn_b, tn, 3 * d);
             let mut q = vec![0f32; tn * d];
             for i in 0..tn {
                 q[i * d..(i + 1) * d].copy_from_slice(&qkv[i * 3 * d..i * 3 * d + d]);
@@ -190,30 +230,40 @@ impl Gpt2Model {
                     }
                 }
             }
-            let mut proj = matmul(&att, &layer.proj_w, tn, d, d);
-            add_bias(&mut proj, &layer.proj_b, tn, d);
+            let proj_w = self.tensor(&layer.proj_w);
+            let proj_b = self.tensor(&layer.proj_b);
+            let mut proj = matmul(&att, &proj_w, tn, d, d);
+            add_bias(&mut proj, &proj_b, tn, d);
             for i in 0..tn * d {
                 x[i] += proj[i];
             }
 
             // MLP block (pre-norm + residual).
-            let h = layernorm(&x, tn, d, &layer.ln2_w, &layer.ln2_b, self.cfg.eps);
-            let mut u = matmul(&h, &layer.fc_w, tn, d, ff);
-            add_bias(&mut u, &layer.fc_b, tn, ff);
+            let ln2_w = self.tensor(&layer.ln2_w);
+            let ln2_b = self.tensor(&layer.ln2_b);
+            let h = layernorm(&x, tn, d, &ln2_w, &ln2_b, self.cfg.eps);
+            let fc_w = self.tensor(&layer.fc_w);
+            let fc_b = self.tensor(&layer.fc_b);
+            let mut u = matmul(&h, &fc_w, tn, d, ff);
+            add_bias(&mut u, &fc_b, tn, ff);
             for e in u.iter_mut() {
                 *e = gelu(*e);
             }
-            let mut m = matmul(&u, &layer.fc2_w, tn, ff, d);
-            add_bias(&mut m, &layer.fc2_b, tn, d);
+            let fc2_w = self.tensor(&layer.fc2_w);
+            let fc2_b = self.tensor(&layer.fc2_b);
+            let mut m = matmul(&u, &fc2_w, tn, ff, d);
+            add_bias(&mut m, &fc2_b, tn, d);
             for i in 0..tn * d {
                 x[i] += m[i];
             }
         }
 
-        let x = layernorm(&x, tn, d, &self.ln_f_w, &self.ln_f_b, self.cfg.eps);
+        let ln_f_w = self.tensor("transformer.ln_f.weight");
+        let ln_f_b = self.tensor("transformer.ln_f.bias");
+        let x = layernorm(&x, tn, d, &ln_f_w, &ln_f_b, self.cfg.eps);
         let last = &x[(tn - 1) * d..tn * d];
         // Output head = transposed embedding (weight tying), as in GPT-2.
-        (0..self.cfg.vocab).map(|tok| (0..d).map(|e| last[e] * self.wte[tok * d + e]).sum()).collect()
+        (0..self.cfg.vocab).map(|tok| (0..d).map(|e| last[e] * wte[tok * d + e]).sum()).collect()
     }
 }
 

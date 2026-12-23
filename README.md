@@ -167,10 +167,11 @@ Example:
 ## Known limitations and roadmap
 
 Tracked as [GitHub issues](https://github.com/antoniofurone/quern/issues) rather
-than here, so they can be prioritized and closed independently: lazy paged-in
-weights for models bigger than RAM, support for model families beyond GPT-2,
-`pytorch_model.bin` support, weight quantization, hardware self-tuning beyond
-RAM, and (deliberately last) a standard OpenAI-compatible HTTP API server.
+than here, so they can be prioritized and closed independently: support for
+model families beyond GPT-2, `pytorch_model.bin` support, weight
+quantization, hardware self-tuning beyond CPU/RAM (SIMD, GPU, container/cloud
+resource limits), and (deliberately last) a standard OpenAI-compatible HTTP
+API server.
 
 ## License
 
