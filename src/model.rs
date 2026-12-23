@@ -90,8 +90,9 @@ impl Gpt2Model {
     /// `scripts/fetch_hf_model.py` (or a manual equivalent). `max_ram_pct`
     /// caps how much of the available RAM the weights may use (see `hw.rs`);
     /// above that, `model.safetensors` is memory-mapped instead of read
-    /// whole into memory.
-    pub fn load(dir: &str, max_ram_pct: u8) -> Result<(Gpt2Model, Bpe), String> {
+    /// whole into memory. `quantize` converts weight matrices to int8 after
+    /// loading (see `safetensors::ModelWeights::quantize`, issue #4).
+    pub fn load(dir: &str, max_ram_pct: u8, quantize: bool) -> Result<(Gpt2Model, Bpe), String> {
         let config_path = join(dir, "config.json");
         let config_src = fs::read_to_string(&config_path).map_err(|e| format!("{config_path}: {e}"))?;
         let config = json::parse(&config_src)?;
@@ -112,7 +113,7 @@ impl Gpt2Model {
         let eos_token_id = config.get("eos_token_id").and_then(json::Value::as_usize).unwrap_or(50256) as u32;
 
         let ram_budget = hw::ram_budget_bytes(max_ram_pct);
-        let tensors = ModelWeights::load_dir(dir, ram_budget)?;
+        let tensors = ModelWeights::load_dir(dir, ram_budget, quantize)?;
 
         let mut layers = Vec::with_capacity(layers_n);
         let mut ff = 4 * d; // overwritten below based on the actual shape of the first layer
@@ -278,7 +279,7 @@ mod tests {
     /// relies on when it rebuilds the cache for a retained window.
     #[test]
     fn incremental_forward_matches_single_pass_forward() {
-        let (model, bpe) = Gpt2Model::load("models/distilgpt2", 100).unwrap();
+        let (model, bpe) = Gpt2Model::load("models/distilgpt2", 100, false).unwrap();
         let toks: Vec<usize> = bpe.encode("The quick brown fox").into_iter().map(|t| t as usize).collect();
         assert!(toks.len() > 1, "need more than one token to test incremental forward");
 

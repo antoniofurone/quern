@@ -21,6 +21,11 @@
 //! it opens whichever shape the model directory actually has and hands back
 //! one `get_f32_view` that looks up the right shard underneath, whichever
 //! layout the directory actually has.
+//!
+//! `load_dir`'s `quantize` flag (see issue #4), when set, converts the
+//! loaded weights to int8 right after loading (`ModelWeights::quantize`):
+//! an opt-in RAM reduction, not a speed one -- see that function's doc
+//! comment for the scheme and its trade-offs.
 
 use crate::json::{self, Value};
 use memmap2::Mmap;
@@ -31,6 +36,7 @@ use std::fs::{self, File};
 struct Entry {
     dtype: String,
     offset: (usize, usize),
+    shape: Vec<usize>,
 }
 
 enum Backing {
@@ -106,7 +112,14 @@ impl SafeTensors {
             }
             let start = offs[0].as_usize().ok_or_else(|| format!("{path}: offset non valido per '{name}'"))?;
             let end = offs[1].as_usize().ok_or_else(|| format!("{path}: offset non valido per '{name}'"))?;
-            entries.insert(name.clone(), Entry { dtype, offset: (start, end) });
+            let shape = v
+                .get("shape")
+                .and_then(Value::as_arr)
+                .ok_or_else(|| format!("{path}: tensore '{name}' senza shape"))?
+                .iter()
+                .map(|d| d.as_usize().ok_or_else(|| format!("{path}: dimensione di shape non valida per '{name}'")))
+                .collect::<Result<Vec<usize>, String>>()?;
+            entries.insert(name.clone(), Entry { dtype, offset: (start, end), shape });
         }
 
         Ok(SafeTensors { backing, data_start: 8 + header_len, entries })
@@ -179,6 +192,60 @@ impl SafeTensors {
             other => Err(format!("tensore '{name}' ha dtype {other}, atteso F32 o BF16")),
         }
     }
+
+    /// Every tensor's name and shape in this file -- used by
+    /// `ModelWeights::quantize` to decide, per tensor, whether it's worth
+    /// quantizing at all (see `QuantizedTensor`'s doc comment).
+    fn entries(&self) -> impl Iterator<Item = (&str, &[usize])> {
+        self.entries.iter().map(|(name, e)| (name.as_str(), e.shape.as_slice()))
+    }
+}
+
+/// Symmetric per-row int8 quantization of one weight matrix: `scale[r] =
+/// max(abs(row r)) / 127`, `data[r][c] = round(value[r][c] / scale[r])`.
+/// One scale per row (not one for the whole tensor) trades a negligible
+/// amount of extra memory (one `f32` per row, vs. one per whole matrix)
+/// for meaningfully better accuracy -- different output channels of a
+/// weight matrix often have quite different value ranges, and a single
+/// tensor-wide scale would waste int8's resolution on whichever channel
+/// has the largest magnitude.
+pub(crate) struct QuantizedTensor {
+    data: Vec<i8>,
+    scales: Vec<f32>,
+    row_width: usize,
+}
+
+impl QuantizedTensor {
+    fn quantize(values: &[f32], rows: usize) -> QuantizedTensor {
+        let row_width = values.len() / rows;
+        let mut data = vec![0i8; values.len()];
+        let mut scales = vec![0f32; rows];
+        for r in 0..rows {
+            let row = &values[r * row_width..(r + 1) * row_width];
+            let max_abs = row.iter().fold(0f32, |m, &v| m.max(v.abs()));
+            // A scale of 1.0 for an all-zero row is an arbitrary but safe
+            // choice: every value in it quantizes to 0/1.0 = 0 regardless,
+            // so dequantizing gives back exactly zero either way; this
+            // just avoids a 0/0 division.
+            let scale = if max_abs == 0.0 { 1.0 } else { max_abs / 127.0 };
+            scales[r] = scale;
+            for (i, &v) in row.iter().enumerate() {
+                data[r * row_width + i] = (v / scale).round().clamp(-127.0, 127.0) as i8;
+            }
+        }
+        QuantizedTensor { data, scales, row_width }
+    }
+
+    fn dequantize(&self) -> Vec<f32> {
+        let mut out = vec![0f32; self.data.len()];
+        for (r, &scale) in self.scales.iter().enumerate() {
+            let base = r * self.row_width;
+            for i in 0..self.row_width {
+                out[base + i] = self.data[base + i] as f32 * scale;
+            }
+        }
+        out
+    }
 }
 
 /// A model's weights, hiding whether they live in one `.safetensors` file or
@@ -187,6 +254,12 @@ impl SafeTensors {
 pub enum ModelWeights {
     Single(SafeTensors),
     Sharded { shards: Vec<SafeTensors>, tensor_shard: HashMap<String, usize> },
+    /// Built by `quantize` from a `Single`/`Sharded` value it consumes:
+    /// every rank->=2 tensor (weight matrices -- the big ones) replaced by
+    /// its `QuantizedTensor`, every smaller one (biases, LayerNorm/
+    /// RMSNorm gains) kept as plain `f32` (see `quantize`'s doc comment
+    /// for why). Never itself the result of `load_dir` directly.
+    Quantized { quantized: HashMap<String, QuantizedTensor>, passthrough: HashMap<String, Vec<f32>> },
 }
 
 impl ModelWeights {
@@ -194,7 +267,14 @@ impl ModelWeights {
     /// is present, loads every shard it names (each shard gets its own
     /// eager-vs-mmap decision against `ram_budget_bytes`, same as a
     /// single-file model); otherwise loads the single `model.safetensors`.
-    pub fn load_dir(dir: &str, ram_budget_bytes: u64) -> Result<ModelWeights, String> {
+    /// `quantize` then converts the result per `Self::quantize`'s doc
+    /// comment -- see issue #4.
+    pub fn load_dir(dir: &str, ram_budget_bytes: u64, quantize: bool) -> Result<ModelWeights, String> {
+        let raw = Self::load_dir_raw(dir, ram_budget_bytes)?;
+        if quantize { raw.quantize() } else { Ok(raw) }
+    }
+
+    fn load_dir_raw(dir: &str, ram_budget_bytes: u64) -> Result<ModelWeights, String> {
         let index_path = format!("{}/model.safetensors.index.json", dir.trim_end_matches('/'));
         match fs::read_to_string(&index_path) {
             Ok(index_src) => {
@@ -236,7 +316,82 @@ impl ModelWeights {
                 let &i = tensor_shard.get(name).ok_or_else(|| format!("tensore mancante: {name}"))?;
                 shards[i].get_f32_view(name)
             }
+            ModelWeights::Quantized { quantized, passthrough } => {
+                if let Some(qt) = quantized.get(name) {
+                    Ok(Cow::Owned(qt.dequantize()))
+                } else if let Some(v) = passthrough.get(name) {
+                    Ok(Cow::Borrowed(v))
+                } else {
+                    Err(format!("tensore mancante: {name}"))
+                }
+            }
         }
+    }
+
+    /// Every tensor's name and shape currently backing `self` -- `Single`/
+    /// `Sharded` only (see `quantize`'s doc comment for why `Quantized`
+    /// doesn't need this).
+    fn entries(&self) -> Vec<(String, Vec<usize>)> {
+        match self {
+            ModelWeights::Single(st) => st.entries().map(|(n, s)| (n.to_string(), s.to_vec())).collect(),
+            ModelWeights::Sharded { shards, .. } => {
+                shards.iter().flat_map(|st| st.entries().map(|(n, s)| (n.to_string(), s.to_vec()))).collect()
+            }
+            ModelWeights::Quantized { .. } => unreachable!("quantize is never called on already-quantized weights"),
+        }
+    }
+
+    /// Converts every weight matrix (rank >= 2: the big attention/MLP/
+    /// embedding tensors -- the ones that actually dominate a model's
+    /// parameter count) to symmetric per-row int8 (`QuantizedTensor`,
+    /// ~4x smaller than F32, ~2x smaller than BF16), and drops `self` --
+    /// consuming it, not just reading from it, is what actually frees the
+    /// RAM: quantizing without freeing the original F32/BF16 backing
+    /// would just add a *second*, smaller copy alongside the first,
+    /// saving nothing.
+    ///
+    /// Small vectors (rank < 2: biases, LayerNorm/RMSNorm gains) are left
+    /// as plain `f32` instead of being quantized too: they're a
+    /// negligible fraction of total parameters for every family `quern`
+    /// supports, and symmetric int8 on a short vector -- often with
+    /// values clustered near 1.0, as norm gains usually are -- risks
+    /// visible accuracy loss for essentially no RAM saved. They still
+    /// need to be copied out *before* `self` drops, though (see
+    /// `passthrough` below), or they'd be lost along with everything
+    /// else `self` owned.
+    ///
+    /// This is a RAM optimization, not a speed one: `get_f32_view`
+    /// dequantizes a quantized tensor back to `f32` on every access (same
+    /// cost shape as the existing BF16 decode-on-access path), so matmul
+    /// itself runs at the same per-element cost as before. A real
+    /// speedup would need an int8 matmul kernel (SIMD intrinsics),
+    /// deliberately out of scope here and tracked separately in #11.
+    fn quantize(self) -> Result<ModelWeights, String> {
+        let entries = self.entries();
+        let mut quantized = HashMap::with_capacity(entries.len());
+        let mut passthrough = HashMap::new();
+        let mut bytes_before = 0u64;
+        let mut bytes_after = 0u64;
+        for (name, shape) in entries {
+            let view = self.get_f32_view(&name)?;
+            bytes_before += view.len() as u64 * 4;
+            if shape.len() >= 2 {
+                let qt = QuantizedTensor::quantize(&view, shape[0]);
+                bytes_after += qt.data.len() as u64 + qt.scales.len() as u64 * 4;
+                quantized.insert(name, qt);
+            } else {
+                bytes_after += view.len() as u64 * 4;
+                passthrough.insert(name, view.into_owned());
+            }
+        }
+        tracing::info!(
+            tensors_quantized = quantized.len(),
+            tensors_passthrough = passthrough.len(),
+            before_mb = bytes_before / 1_000_000,
+            after_mb = bytes_after / 1_000_000,
+            "weights quantized to int8"
+        );
+        Ok(ModelWeights::Quantized { quantized, passthrough })
     }
 }
 
@@ -323,7 +478,7 @@ mod tests {
     fn model_weights_loads_a_sharded_model_dir() {
         let dir = std::env::temp_dir().join("quern_test_sharded_model");
         write_sharded_model(&dir);
-        let w = ModelWeights::load_dir(dir.to_str().unwrap(), u64::MAX).unwrap();
+        let w = ModelWeights::load_dir(dir.to_str().unwrap(), u64::MAX, false).unwrap();
         assert_eq!(w.get_f32_view("x").unwrap().into_owned(), vec![1.0]);
         assert_eq!(w.get_f32_view("y").unwrap().into_owned(), vec![2.0]);
         assert!(w.get_f32_view("z").is_err());
@@ -335,8 +490,44 @@ mod tests {
         let dir = std::env::temp_dir().join("quern_test_single_model");
         fs::create_dir_all(&dir).unwrap();
         write_tiny_safetensors(&dir.join("model.safetensors"), 0);
-        let w = ModelWeights::load_dir(dir.to_str().unwrap(), u64::MAX).unwrap();
+        let w = ModelWeights::load_dir(dir.to_str().unwrap(), u64::MAX, false).unwrap();
         assert_eq!(w.get_f32_view("w").unwrap().into_owned(), vec![1.0, 2.0, 3.0, 4.0]);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn model_weights_quantize_dequantizes_rank2_tensors_near_losslessly_and_passes_through_rank1() {
+        let dir = std::env::temp_dir().join("quern_test_quantize_model");
+        fs::create_dir_all(&dir).unwrap();
+        // "w" is rank 2 (shape [2,2]): gets quantized. Add a rank-1 "b" to
+        // the same file to check it's passed through unquantized instead.
+        let path = dir.join("model.safetensors");
+        let w_bytes: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0].iter().flat_map(|f| f.to_le_bytes()).collect();
+        let b_bytes: Vec<u8> = [0.1f32, -0.2].iter().flat_map(|f| f.to_le_bytes()).collect();
+        let header = format!(
+            r#"{{"w":{{"dtype":"F32","shape":[2,2],"data_offsets":[0,{}]}},"b":{{"dtype":"F32","shape":[2],"data_offsets":[{},{}]}}}}"#,
+            w_bytes.len(),
+            w_bytes.len(),
+            w_bytes.len() + b_bytes.len()
+        );
+        let header_bytes = header.as_bytes();
+        let mut file = fs::File::create(&path).unwrap();
+        file.write_all(&(header_bytes.len() as u64).to_le_bytes()).unwrap();
+        file.write_all(header_bytes).unwrap();
+        file.write_all(&w_bytes).unwrap();
+        file.write_all(&b_bytes).unwrap();
+
+        let w = ModelWeights::load_dir(dir.to_str().unwrap(), u64::MAX, true).unwrap();
+        // Quantized: each row's own max defines its scale, so the largest
+        // magnitude in each row round-trips exactly; the other value in a
+        // 2-element row can be off by at most half a quantization step.
+        let got = w.get_f32_view("w").unwrap();
+        let expected = [1.0f32, 2.0, 3.0, 4.0];
+        for (g, e) in got.iter().zip(expected) {
+            assert!((g - e).abs() < 0.02, "w mismatch: {got:?} vs {expected:?}");
+        }
+        // Rank 1: untouched, exact.
+        assert_eq!(w.get_f32_view("b").unwrap().into_owned(), vec![0.1, -0.2]);
         fs::remove_dir_all(&dir).ok();
     }
 

@@ -47,13 +47,13 @@ impl LoadedModel {
     /// project's behavior before any other family existed (and GPT-2's
     /// own HF checkpoints do always set it, so this only matters for a
     /// hand-written `config.json` missing the field entirely).
-    fn load(dir: &str, max_ram_pct: u8) -> Result<LoadedModel, String> {
+    fn load(dir: &str, max_ram_pct: u8, quantize: bool) -> Result<LoadedModel, String> {
         let config_path = format!("{}/config.json", dir.trim_end_matches('/'));
         let config_src = fs::read_to_string(&config_path).map_err(|e| format!("{config_path}: {e}"))?;
         let config = json::parse(&config_src)?;
         let model_type = config.get("model_type").and_then(json::Value::as_str).unwrap_or("gpt2");
         match model_type {
-            "gemma" => GemmaModel::load(dir, max_ram_pct).map(|(m, t)| LoadedModel::Gemma(m, t)),
+            "gemma" => GemmaModel::load(dir, max_ram_pct, quantize).map(|(m, t)| LoadedModel::Gemma(m, t)),
             // Later Gemma generations each use their own `model_type` and
             // have a structurally different forward pass (sliding-window
             // local/global attention, logit soft-capping, extra norms,
@@ -70,9 +70,9 @@ impl LoadedModel {
             "gemma2" | "gemma3" | "gemma3_text" | "gemma3n" | "gemma4" | "gemma4_unified" => {
                 Err(format!("model_type '{model_type}' non ancora supportato (solo Gemma 1, model_type 'gemma'; vedi issue #2)"))
             }
-            "qwen2" => Qwen2Model::load(dir, max_ram_pct).map(|(m, t)| LoadedModel::Qwen2(m, t)),
-            "llama" => LlamaModel::load(dir, max_ram_pct).map(|(m, t)| LoadedModel::Llama(m, t)),
-            _ => Gpt2Model::load(dir, max_ram_pct).map(|(m, t)| LoadedModel::Gpt2(m, t)),
+            "qwen2" => Qwen2Model::load(dir, max_ram_pct, quantize).map(|(m, t)| LoadedModel::Qwen2(m, t)),
+            "llama" => LlamaModel::load(dir, max_ram_pct, quantize).map(|(m, t)| LoadedModel::Llama(m, t)),
+            _ => Gpt2Model::load(dir, max_ram_pct, quantize).map(|(m, t)| LoadedModel::Gpt2(m, t)),
         }
     }
 
@@ -270,13 +270,19 @@ fn apply_top_k_top_p(p: &mut [f32], top_k: usize, top_p: f32) {
 fn usage() -> ! {
     eprintln!(
         "uso: quern --model-dir DIR [--seed N] [--temp X] [--max N] [--max-ram-pct N]\n\
-         [--threads N] [--top-k N] [--top-p X] [--frequency-penalty X]\n\
+         [--quantize] [--threads N] [--top-k N] [--top-p X] [--frequency-penalty X]\n\
          [--presence-penalty X] \"prompt\"\n\n\
          DIR deve contenere config.json, vocab.json, merges.txt, model.safetensors\n\
          (vedi scripts/fetch_hf_model.py per scaricarli da Hugging Face).\n\n\
          --max-ram-pct N: percentuale (1-100) della RAM disponibile usabile per i pesi\n\
          del modello; oltre quella soglia model.safetensors viene mappato in memoria\n\
          (mmap) invece che letto per intero. Default 50.\n\n\
+         --quantize: converte ogni matrice di pesi (rank >= 2) in int8 simmetrico\n\
+         per riga dopo il caricamento, liberando i byte F32/BF16 originali (~1/4\n\
+         della RAM in F32, ~1/2 in BF16). Vettori piccoli (bias, gain di\n\
+         LayerNorm/RMSNorm) restano sempre a piena precisione. Non velocizza il\n\
+         matmul (dequantizza a f32 ad ogni accesso); vedi README per l'impatto\n\
+         sull'accuratezza. Default disattivato.\n\n\
          --threads N: thread usati per parallelizzare matmul. Default 0 (auto:\n\
          min(core rilevati, 4) -- oltre 4-6 thread le prestazioni peggiorano sui\n\
          modelli piccoli, vedi README; con modelli piu' grandi puo' convenire un\n\
@@ -301,6 +307,7 @@ pub fn run(mut args: impl Iterator<Item = String>) {
     let mut temp = 0.8f32;
     let mut max_new = 64usize;
     let mut max_ram_pct = 50u8;
+    let mut quantize = false;
     let mut threads = 0usize;
     let mut top_k = 0usize;
     let mut top_p = 1.0f32;
@@ -315,6 +322,7 @@ pub fn run(mut args: impl Iterator<Item = String>) {
             "--temp" => temp = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
             "--max" => max_new = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
             "--max-ram-pct" => max_ram_pct = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
+            "--quantize" => quantize = true,
             "--threads" => threads = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
             "--top-k" => top_k = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
             "--top-p" => top_p = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
@@ -340,7 +348,7 @@ pub fn run(mut args: impl Iterator<Item = String>) {
     rayon::ThreadPoolBuilder::new().num_threads(threads).build_global().ok();
     tracing::info!(threads, "using thread(s) for matmul");
 
-    let model = LoadedModel::load(&model_dir, max_ram_pct).unwrap_or_else(|e| {
+    let model = LoadedModel::load(&model_dir, max_ram_pct, quantize).unwrap_or_else(|e| {
         tracing::error!(error = %e, "errore caricamento modello");
         process::exit(1);
     });
