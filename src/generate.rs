@@ -5,6 +5,7 @@
 //! family's config has.
 
 use crate::bpe::Bpe;
+use crate::chat::ChatTemplate;
 use crate::gemma::GemmaModel;
 use crate::hw;
 use crate::json;
@@ -93,6 +94,39 @@ impl LoadedModel {
             LoadedModel::Qwen2(_, bpe) => bpe.encode(text).into_iter().map(|t| t as usize).collect(),
             LoadedModel::Llama(_, bpe) => bpe.encode(text).into_iter().map(|t| t as usize).collect(),
             LoadedModel::Qwen3(_, bpe) => bpe.encode(text).into_iter().map(|t| t as usize).collect(),
+        }
+    }
+
+    /// Encodes an already chat-template-rendered prompt (see `--chat` in
+    /// `run`): unlike `encode`, never auto-prepends a family's own bos
+    /// token (`Bpe::encode_no_bos`), since a template that needs one (Llama
+    /// 3's does) already put its literal text in the rendered string --
+    /// `encode`'s unconditional prepend would double it. Identical to
+    /// `encode` for every family that doesn't auto-prepend anything
+    /// (Gpt2/Qwen2/Qwen3/Gemma all pass `text` straight through either way).
+    fn encode_chat(&self, text: &str) -> Vec<usize> {
+        match self {
+            LoadedModel::Gpt2(_, bpe) => bpe.encode_no_bos(text).into_iter().map(|t| t as usize).collect(),
+            LoadedModel::Gemma(_, t) => t.encode(text).into_iter().map(|t| t as usize).collect(),
+            LoadedModel::Qwen2(_, bpe) => bpe.encode_no_bos(text).into_iter().map(|t| t as usize).collect(),
+            LoadedModel::Llama(_, bpe) => bpe.encode_no_bos(text).into_iter().map(|t| t as usize).collect(),
+            LoadedModel::Qwen3(_, bpe) => bpe.encode_no_bos(text).into_iter().map(|t| t as usize).collect(),
+        }
+    }
+
+    /// Resolves a literal token string (e.g. a chat template's `eos_token`,
+    /// such as `<|im_end|>`/`<|eot_id|>`) to its id, for the generation
+    /// loop's stop check in `--chat` mode. `None` for Gemma (its
+    /// `SentencePieceBpe` has no equivalent lookup today -- out of scope
+    /// for #54, which only covers Qwen2/Qwen3/Llama 3) and whenever the
+    /// text isn't a token this model's vocabulary actually has.
+    fn token_id_for(&self, text: &str) -> Option<u32> {
+        match self {
+            LoadedModel::Gpt2(_, bpe) => bpe.token_to_id(text),
+            LoadedModel::Gemma(_, _) => None,
+            LoadedModel::Qwen2(_, bpe) => bpe.token_to_id(text),
+            LoadedModel::Llama(_, bpe) => bpe.token_to_id(text),
+            LoadedModel::Qwen3(_, bpe) => bpe.token_to_id(text),
         }
     }
 
@@ -309,9 +343,23 @@ fn usage() -> ! {
     eprintln!(
         "uso: quern --model-dir DIR [--seed N] [--temp X] [--max N] [--max-ram-pct N]\n\
          [--quantize] [--threads N] [--top-k N] [--top-p X] [--frequency-penalty X]\n\
-         [--presence-penalty X] \"prompt\"\n\n\
+         [--presence-penalty X] [--chat [--system TEXT]] \"prompt\"\n\n\
          DIR deve contenere config.json, vocab.json, merges.txt, model.safetensors\n\
          (vedi scripts/fetch_hf_model.py per scaricarli da Hugging Face).\n\n\
+         --chat: applica il chat template reale del repo (letto da\n\
+         tokenizer_config.json's 'chat_template', eseguito con un vero motore\n\
+         Jinja2 -- vedi chat.rs, issue #54) invece di trattare \"prompt\" come\n\
+         completamento di testo grezzo; \"prompt\" diventa il turno utente.\n\
+         Fallisce con un errore chiaro se il repo non pubblica un chat_template\n\
+         (es. una variante base/non-instruct). Ferma la generazione sul vero\n\
+         token di fine turno (tokenizer_config.json's 'eos_token'), non\n\
+         necessariamente lo stesso id di config.json's 'eos_token_id'.\n\n\
+         --system TEXT: messaggio di sistema, solo insieme a --chat.\n\n\
+         --no-think: per i modelli reasoning che lo supportano (es. Qwen3, via la\n\
+         variabile 'enable_thinking' del chat template), salta il blocco di\n\
+         ragionamento <think>...</think> e va dritto alla risposta finale. Solo\n\
+         insieme a --chat; nessun effetto su un template che non controlla\n\
+         'enable_thinking' (es. Llama 3).\n\n\
          --max-ram-pct N: percentuale (1-100) della RAM disponibile usabile per i pesi\n\
          del modello; oltre quella soglia model.safetensors viene mappato in memoria\n\
          (mmap) invece che letto per intero. Default 50.\n\n\
@@ -353,6 +401,9 @@ pub fn run(mut args: impl Iterator<Item = String>) {
     let mut presence_penalty = 0.0f32;
     let mut model_dir: Option<String> = None;
     let mut prompt: Option<String> = None;
+    let mut chat = false;
+    let mut system: Option<String> = None;
+    let mut no_think = false;
 
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -367,11 +418,17 @@ pub fn run(mut args: impl Iterator<Item = String>) {
             "--frequency-penalty" => frequency_penalty = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
             "--presence-penalty" => presence_penalty = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
             "--model-dir" => model_dir = args.next(),
+            "--chat" => chat = true,
+            "--system" => system = Some(args.next().unwrap_or_else(|| usage())),
+            "--no-think" => no_think = true,
             _ => prompt = Some(a),
         }
     }
     let model_dir = model_dir.unwrap_or_else(|| usage());
     let prompt = prompt.unwrap_or_else(|| usage());
+    if (system.is_some() || no_think) && !chat {
+        usage();
+    }
     if max_ram_pct == 0 || max_ram_pct > 100 {
         usage();
     }
@@ -393,7 +450,31 @@ pub fn run(mut args: impl Iterator<Item = String>) {
     });
     model.log_loaded();
 
-    let mut toks = model.encode(&prompt);
+    // In --chat mode, `prompt` is the user turn's text, not the literal
+    // text to tokenize: render it through the repo's real chat template
+    // first (see chat.rs), then tokenize *that* with `encode_chat` (no
+    // auto-prepended bos: the template already put one where its family
+    // needs it). `stop_id` overrides `model.eos_token_id()` in the decode
+    // loop below with the template's own `eos_token` resolved to an id --
+    // not necessarily the same token (see chat.rs's `eos_token` doc
+    // comment), and falls back to `model.eos_token_id()` if that string
+    // isn't resolvable (no `eos_token` set, or not in this vocabulary).
+    let (toks_text, stop_id) = if chat {
+        let template = ChatTemplate::load(&model_dir).unwrap_or_else(|| {
+            tracing::error!(model_dir, "--chat richiesto ma nessun 'chat_template' in tokenizer_config.json per questo repo (serve una variante instruct/chat, non base)");
+            process::exit(1);
+        });
+        let rendered = template.render(system.as_deref(), &prompt, no_think).unwrap_or_else(|e| {
+            tracing::error!(error = %e, "rendering del chat template fallito");
+            process::exit(1);
+        });
+        let stop_id = model.token_id_for(template.eos_token()).unwrap_or_else(|| model.eos_token_id());
+        (rendered, stop_id)
+    } else {
+        (prompt.clone(), model.eos_token_id())
+    };
+
+    let mut toks = if chat { model.encode_chat(&toks_text) } else { model.encode(&toks_text) };
     if toks.is_empty() {
         toks = model.encode(" ");
     }
@@ -443,7 +524,7 @@ pub fn run(mut args: impl Iterator<Item = String>) {
     let decode_start = Instant::now();
     for i in 0..max_new {
         let next = sample(&logits, &sampling, &counts, &mut rng);
-        if next as u32 == model.eos_token_id() {
+        if next as u32 == stop_id {
             break;
         }
         toks.push(next);

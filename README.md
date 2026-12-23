@@ -198,11 +198,17 @@ python3 scripts/fetch_hf_model.py --repo Qwen/Qwen3-0.6B --out models/Qwen3-0.6B
 ```
 
 It fetches whichever of `config.json`, `vocab.json`, `merges.txt`,
-`tokenizer.json`, `model.safetensors` and `model.safetensors.index.json`
-actually exist in the repo (a 404 for one that doesn't apply to that family
-is not an error), and — if an index file is present — every shard it lists,
-using only `urllib` (no Python dependency to install). The `models/` folder
-is not tracked in git (see `.gitignore`).
+`tokenizer.json`, `tokenizer_config.json`, `model.safetensors` and
+`model.safetensors.index.json` actually exist in the repo (a 404 for one
+that doesn't apply to that family is not an error), and — if an index file
+is present — every shard it lists, using only `urllib` (no Python
+dependency to install). The `models/` folder is not tracked in git (see
+`.gitignore`). `tokenizer_config.json` is present on instruct/chat-tuned
+repos (it carries the `chat_template` `--chat` needs, see
+[Generating text](#generating-text)) and absent on base ones, e.g.
+`meta-llama/Llama-3.2-1B` — a 404 for it there is expected, not a sign
+something went wrong; download the `-Instruct` repo instead if you need
+`--chat` with that family.
 
 **Gated repos** (Gemma's and Llama 3.2's included) require accepting the
 license on the model's Hugging Face page while logged in, then a read-only
@@ -274,7 +280,7 @@ non-ASCII output (see `Bpe::decode_token_streaming` in `src/bpe.rs`).
 ```bash
 quern --model-dir DIR [--seed N] [--temp X] [--max N] [--max-ram-pct N] [--quantize]
       [--threads N] [--top-k N] [--top-p X] [--frequency-penalty X]
-      [--presence-penalty X] "prompt"
+      [--presence-penalty X] [--chat [--system TEXT] [--no-think]] "prompt"
 ```
 
 - `--model-dir DIR`: folder with `config.json`, a tokenizer and weight files
@@ -385,6 +391,40 @@ quern --model-dir DIR [--seed N] [--temp X] [--max N] [--max-ram-pct N] [--quant
 - `--presence-penalty X`: subtracts a flat `X` from a token's logit if it
   has appeared at all (regardless of how many times). Default `0.0`
   (disabled). Also applies with `--temp 0`, same reasoning as above.
+- `--chat`: applies the repo's real chat template (read from
+  `tokenizer_config.json`'s `chat_template`, a Jinja2 template string
+  executed with an actual Jinja engine -- `minijinja` plus
+  `minijinja-contrib`'s `pycompat` for the Python string methods these
+  templates lean on -- not reimplemented by hand per family; see `chat.rs`,
+  [issue #54](https://github.com/antoniofurone/quern/issues/54)) instead of
+  treating `"prompt"` as raw-text completion: `"prompt"` becomes the user
+  turn. Fails with a clear error if the repo doesn't publish a
+  `chat_template` at all (e.g. a base, non-instruct checkpoint like
+  `Llama-3.2-1B` -- confirmed absent from its real `tokenizer_config.json`;
+  use the `-Instruct` repo instead). Stops generation on the template's own
+  `eos_token` (e.g. `<|im_end|>`, `<|eot_id|>`) resolved to a token id, which
+  isn't always the same id as `config.json`'s `eos_token_id`. Measured
+  directly: without `--chat`, neither `Qwen3-0.6B` nor `Llama-3.2-1B` ever
+  stops before `--max` on a prompt like "replace the email address with
+  [EMAIL]" -- the model keeps producing filler once the real answer is
+  already on the page, because raw completion never puts it in the
+  distribution where it learned to emit its turn-end token. With `--chat`,
+  `Llama-3.2-1B-Instruct` answers correctly and stops after 10 tokens; with
+  `--chat --no-think` (see below), so does `Qwen3-0.6B`, after 9.
+- `--system TEXT`: a system turn, rendered ahead of the user turn. Only
+  valid with `--chat`.
+- `--no-think`: for reasoning models whose chat template checks it (Qwen3's
+  does, confirmed from its real `chat_template`: `enable_thinking is
+  defined and enable_thinking is false`), skips the `<think>...</think>`
+  reasoning block and goes straight to a final answer -- the same thing the
+  real `enable_thinking=False` keyword argument does in `transformers`'
+  `apply_chat_template`. Only valid with `--chat`; no effect on a template
+  that never checks `enable_thinking` (Llama 3's doesn't). Trades some
+  accuracy for a much shorter, bounded response: useful when `--max` is
+  tight, since an unbounded reasoning trace can otherwise consume the whole
+  budget before ever reaching an answer (measured: `Qwen3-0.6B` without
+  `--no-think` can still be mid-`<think>` at 400 generated tokens on a
+  prompt this short).
 
 Example:
 

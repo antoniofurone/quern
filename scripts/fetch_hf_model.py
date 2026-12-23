@@ -32,7 +32,10 @@ import urllib.request
 
 # Every file that some supported family might need. Tried in this order;
 # a 404 just means "this repo's family doesn't use this file".
-CANDIDATE_FILES = ["config.json", "vocab.json", "merges.txt", "tokenizer.json", "model.safetensors", "model.safetensors.index.json"]
+# `tokenizer_config.json` carries `chat_template` (issue #54): present on
+# instruct/chat-tuned repos, absent on base ones -- a 404 for the latter is
+# expected, not an error, same as every other optional file here.
+CANDIDATE_FILES = ["config.json", "vocab.json", "merges.txt", "tokenizer.json", "tokenizer_config.json", "model.safetensors", "model.safetensors.index.json"]
 
 
 def read_token(token_file: str) -> str | None:
