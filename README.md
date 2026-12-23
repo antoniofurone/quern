@@ -136,6 +136,14 @@ weights in that same format, HF or not.
 ./target/release/quern --model-dir models/distilgpt2 "Once upon a time"
 ```
 
+Generated text streams to stdout token by token as it's produced, rather than
+all at once at the end — useful for longer generations, and the shape a
+future HTTP API ([#6](https://github.com/antoniofurone/quern/issues/6)) would
+need anyway. A token's raw bytes can land across more than one BPE token when
+decoding multi-byte UTF-8 characters; `quern` holds those bytes back until
+they form a complete character before printing, so streaming never corrupts
+non-ASCII output (see `Bpe::decode_token_streaming` in `src/bpe.rs`).
+
 ### Options
 
 ```bash
