@@ -56,11 +56,12 @@ to more architectures, and the HTTP API server deliberately last.
 ```
 Cargo.toml
 src/
-  main.rs         entry point: dispatches immediately to generate::run
+  main.rs         entry point: dispatches to models::run ("models" subcommand) or generate::run
   json.rs         minimal JSON parser (config.json, vocab.json, safetensors header)
   safetensors.rs  reader for the model.safetensors format (header + f32 blob)
   bpe.rs          GPT-2 byte-level BPE tokenizer (vocab.json + merges.txt)
   model.rs        Gpt2Model struct: weight loading and inference forward pass
+  models.rs       CLI: `quern models list|rm`, local model folder management
   ops.rs          numeric operations: matmul, layernorm, softmax, gelu
   rng.rs          pseudo-random generator (xorshift64*) for sampling
   generate.rs     CLI: arg parsing, autoregressive loop, sampling
@@ -129,6 +130,38 @@ Repos tested: `distilgpt2` (82M parameters, 6 layers — the lightest) and `gpt2
 and a `model.safetensors` file should work the same way, since dimensions are
 read from `config.json` at runtime — and so should any other source of
 weights in that same format, HF or not.
+
+## Managing downloaded models
+
+There's no separate registry file to keep in sync — a downloaded model is
+just a folder under `models/`, so `quern models` reads the filesystem (and
+each model's `config.json`) fresh every time:
+
+```bash
+quern models list [--models-dir DIR]
+quern models rm NAME [--models-dir DIR] [--yes]
+```
+
+```
+$ quern models list
+distilgpt2             337.9 MB   6 layer, d=768, 12 head, vocab=50257, ctx=1024
+```
+
+- `list` shows, per model folder: disk space used, and — if `config.json` is
+  readable — the same architecture summary (layers, embedding size, heads,
+  vocab size, context length) printed at startup when that model is loaded
+  (see "model loaded" in [Logging](#logging)). A folder with no readable
+  `config.json` (e.g. an interrupted download) is flagged as such instead of
+  failing the whole listing.
+- `rm NAME` deletes `models/NAME` entirely. Asks for confirmation unless
+  `--yes` is passed, since it's not reversible.
+- `--models-dir DIR` points both subcommands at a different root than the
+  default `models/` (e.g. if models are kept outside the repo).
+
+Integrity checking / re-downloading a corrupted model is deliberately out of
+scope for now (would need storing expected checksums somewhere quern doesn't
+today) — see [issue #22](https://github.com/antoniofurone/quern/issues/22) if
+that becomes worth doing.
 
 ## Generating text
 
