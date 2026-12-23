@@ -193,18 +193,36 @@ impl Bpe {
         ids
     }
 
-    pub fn decode(&self, ids: &[u32]) -> String {
-        let mut bytes = Vec::new();
-        for &id in ids {
-            if let Some(tok) = self.decoder.get(&id) {
-                for c in tok.chars() {
-                    if let Some(&b) = self.byte_decoder.get(&c) {
-                        bytes.push(b);
-                    }
+    /// Decodes one more token for streaming output: appends its raw bytes
+    /// to `pending` and returns only the prefix that's now valid UTF-8,
+    /// printable immediately. Needed because a single Unicode character's
+    /// bytes can land in two (or more) consecutive BPE tokens -- decoding
+    /// each token in isolation, the way `decode` does for a whole finished
+    /// sequence, would see each fragment as invalid UTF-8 on its own and
+    /// mangle it into disconnected replacement characters.
+    ///
+    /// A trailing incomplete multi-byte sequence is held back in `pending`
+    /// for the next call to complete; bytes that are definitively invalid
+    /// (not just incomplete -- `Utf8Error::error_len` is `Some`, which
+    /// shouldn't normally happen with correct byte-decoder round-tripping,
+    /// but isn't assumed away) are flushed lossily instead of buffered
+    /// forever, since they will never become valid no matter how many more
+    /// bytes arrive.
+    pub fn decode_token_streaming(&self, id: u32, pending: &mut Vec<u8>) -> String {
+        if let Some(tok) = self.decoder.get(&id) {
+            for c in tok.chars() {
+                if let Some(&b) = self.byte_decoder.get(&c) {
+                    pending.push(b);
                 }
             }
         }
-        String::from_utf8_lossy(&bytes).into_owned()
+        let flush_to = match std::str::from_utf8(pending) {
+            Ok(_) => pending.len(),
+            Err(e) => e.valid_up_to() + e.error_len().unwrap_or(0),
+        };
+        let out = String::from_utf8_lossy(&pending[..flush_to]).into_owned();
+        pending.drain(..flush_to);
+        out
     }
 }
 
@@ -236,6 +254,60 @@ mod tests {
     fn encode_matches_known_gpt2_ids() {
         let bpe = Bpe::load("models/distilgpt2/vocab.json", "models/distilgpt2/merges.txt").unwrap();
         assert_eq!(bpe.encode("Hello world"), vec![15496, 995]);
-        assert_eq!(bpe.decode(&[15496, 995]), "Hello world");
+        let mut pending = Vec::new();
+        let decoded: String = [15496u32, 995].iter().map(|&id| bpe.decode_token_streaming(id, &mut pending)).collect();
+        assert_eq!(decoded, "Hello world");
+    }
+
+    /// Builds a minimal `Bpe` by hand (no vocab.json/merges.txt needed):
+    /// `decode_token_streaming` only ever touches `decoder` and
+    /// `byte_decoder`.
+    fn tiny_bpe(decoder: HashMap<u32, String>) -> Bpe {
+        let byte_encoder = byte_to_unicode();
+        let byte_decoder: HashMap<char, u8> = byte_encoder.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
+        Bpe { encoder: HashMap::new(), decoder, merges: HashMap::new(), byte_encoder, byte_decoder }
+    }
+
+    #[test]
+    fn decode_token_streaming_emits_ascii_immediately() {
+        let byte_encoder = byte_to_unicode();
+        let mut decoder = HashMap::new();
+        decoder.insert(1u32, byte_encoder[b'a' as usize].to_string());
+        let bpe = tiny_bpe(decoder);
+
+        let mut pending = Vec::new();
+        assert_eq!(bpe.decode_token_streaming(1, &mut pending), "a");
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn decode_token_streaming_holds_back_a_split_multibyte_char() {
+        let byte_encoder = byte_to_unicode();
+        // "é" is the two UTF-8 bytes 0xC3 0xA9. A real BPE vocab could
+        // easily split these across two consecutive tokens; model that
+        // here with one byte per token id.
+        let mut decoder = HashMap::new();
+        decoder.insert(1u32, byte_encoder[0xC3].to_string());
+        decoder.insert(2u32, byte_encoder[0xA9].to_string());
+        let bpe = tiny_bpe(decoder);
+
+        let mut pending = Vec::new();
+        let first = bpe.decode_token_streaming(1, &mut pending);
+        assert_eq!(first, "", "a lone leading byte of a multi-byte char is incomplete UTF-8, nothing should print yet");
+        assert_eq!(pending, vec![0xC3]);
+
+        let second = bpe.decode_token_streaming(2, &mut pending);
+        assert_eq!(second, "é", "the second token completes the character and it should print now, whole");
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn decode_token_streaming_accumulates_to_the_full_string_on_real_model() {
+        let bpe = Bpe::load("models/distilgpt2/vocab.json", "models/distilgpt2/merges.txt").unwrap();
+        let ids = [15496u32, 995];
+        let mut pending = Vec::new();
+        let streamed: String = ids.iter().map(|&id| bpe.decode_token_streaming(id, &mut pending)).collect();
+        assert!(pending.is_empty());
+        assert_eq!(streamed, "Hello world");
     }
 }

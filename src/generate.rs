@@ -7,6 +7,7 @@ use crate::model::Gpt2Model;
 use crate::ops::softmax;
 use crate::rng::Rng;
 use std::collections::HashMap;
+use std::io::Write;
 use std::process;
 use std::time::Instant;
 
@@ -226,6 +227,16 @@ pub fn run(mut args: impl Iterator<Item = String>) {
     // but it only happens once every ~ctx/2 tokens, so the amortized
     // per-token cost stays low; the trade-off is that the model gradually
     // loses visibility into the oldest half of the discarded context.
+    // Streaming: each token's text is printed (and flushed -- stdout is
+    // line-buffered, and generated text rarely ends a line) as soon as
+    // it's sampled, instead of collecting everything and decoding once at
+    // the end. `pending` holds back the tail of a multi-byte UTF-8
+    // character until the token that completes it arrives (see
+    // `Bpe::decode_token_streaming`). This also means Ctrl-C during a long
+    // generation doesn't lose output that was already produced: whatever
+    // printed before the interrupt stays on the terminal.
+    let mut pending_bytes = Vec::new();
+    let stdout = std::io::stdout();
     let decode_start = Instant::now();
     for i in 0..max_new {
         let next = sample(&logits, &sampling, &counts, &mut rng);
@@ -234,6 +245,8 @@ pub fn run(mut args: impl Iterator<Item = String>) {
         }
         toks.push(next);
         *counts.entry(next).or_insert(0) += 1;
+        print!("{}", bpe.decode_token_streaming(next as u32, &mut pending_bytes));
+        stdout.lock().flush().ok();
         if i + 1 == max_new {
             break;
         }
@@ -248,22 +261,29 @@ pub fn run(mut args: impl Iterator<Item = String>) {
         window.push(next);
         logits = model.forward(&[next], pos, &mut cache);
     }
+    // Whatever's left in `pending_bytes` is a UTF-8 sequence that never
+    // got completed (generation stopped mid-character -- unusual, but
+    // possible right at --max or EOS); flush it lossily rather than drop
+    // it silently.
+    if !pending_bytes.is_empty() {
+        print!("{}", String::from_utf8_lossy(&pending_bytes));
+    }
+    println!();
     // decode_ms also includes any sliding-window cache rebuild that happened
     // during the loop (see above) -- a deliberate approximation, not kept
     // separate, to keep this one metrics log rather than several.
     let decode_ms = (decode_start.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
-    let generated: Vec<u32> = toks[start..].iter().map(|&t| t as u32).collect();
+    let decode_tokens = toks.len() - start;
     tracing::info!(
         prefill_tokens,
         prefill_ms,
         prefill_tokens_per_sec = ((prefill_tokens as f64 / (prefill_ms / 1000.0).max(1e-6)) * 100.0).round() / 100.0,
-        decode_tokens = generated.len(),
+        decode_tokens,
         decode_ms,
-        decode_tokens_per_sec = ((generated.len() as f64 / (decode_ms / 1000.0).max(1e-6)) * 100.0).round() / 100.0,
+        decode_tokens_per_sec = ((decode_tokens as f64 / (decode_ms / 1000.0).max(1e-6)) * 100.0).round() / 100.0,
         context_len = window.len(),
         "generation complete"
     );
-    println!("{}", bpe.decode(&generated));
 }
 
 #[cfg(test)]
