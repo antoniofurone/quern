@@ -174,6 +174,13 @@ Diagnostics (startup banner, RAM-budget/mmap decisions, generation
 throughput) are structured logs via [`tracing`](https://docs.rs/tracing),
 always written to stderr — stdout is reserved for the generated text itself,
 so piping `quern`'s output (e.g. from a container/job) never mixes the two.
+`quern` never writes logs to a file itself: that's deliberate, not a
+missing feature — inside a container, a self-managed log file is lost when
+the container is destroyed and isn't what log aggregators watch anyway;
+they tail the container runtime's own stdout/stderr capture (`docker logs`,
+`kubectl logs`, Cloud Run logging, `journald` for a systemd service). If you
+want logs on disk when running directly in a terminal, redirect stderr
+yourself: `quern ... 2> quern.log`.
 
 - Level: controlled by the standard `RUST_LOG` env var (e.g. `RUST_LOG=warn`
   to silence the informational startup/throughput lines). Default `info`.
