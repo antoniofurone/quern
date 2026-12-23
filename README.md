@@ -151,7 +151,11 @@ quern --model-dir DIR [--seed N] [--temp X] [--max N] [--max-ram-pct N] [--threa
   emits `<|endoftext|>`). Default `64`.
 - `--max-ram-pct N`: percentage (1-100) of the currently available RAM that the
   model weights may use (see `hw.rs`). Above that budget, `model.safetensors` is
-  memory-mapped instead of read whole into memory. Default `50`.
+  memory-mapped instead of read whole into memory. Default `50`. On Linux,
+  "available RAM" accounts for a cgroup memory limit (Docker, Kubernetes,
+  Cloud Run and similar all enforce these) when one is actually set, not just
+  the host's own memory — otherwise `--max-ram-pct` could compute a budget
+  bigger than what a container is really allowed to use.
 - `--threads N`: threads used to parallelize `ops::matmul` (see `hw.rs`). Default
   `0` (auto: `min(detected cores, 4)` — measured on `distilgpt2`, throughput
   peaks around 2-4 threads and then *drops* with more, once per-call dispatch
