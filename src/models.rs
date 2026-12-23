@@ -176,7 +176,6 @@ fn remove(models_dir: &str, name: &str, yes: bool) {
 mod tests {
     use super::*;
     use std::fs::File;
-    use std::io::Write as _;
 
     #[test]
     fn human_size_picks_the_right_unit() {
