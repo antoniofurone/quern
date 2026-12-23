@@ -126,3 +126,43 @@ time, no `<bos>` prepended). `quern` reuses `Bpe::load_qwen2`/
 `pretokenize_qwen2` as-is (see [Qwen2's doc page](qwen2.md) for the full
 explanation of that regex's behavior); nothing new was needed in `bpe.rs`
 for this family.
+
+## Manual verification: reasoning/instruction tasks
+
+`quern` doesn't implement a chat template (ChatML's `<|im_start|>`/
+`<|im_end|>` aren't even in `vocab.json`, so a templated prompt wouldn't
+tokenize correctly today anyway) — every prompt below is plain-text
+completion, not how Qwen3 is meant to be served. Results reflect that
+limitation, not just the model.
+
+**Structured JSON extraction** — worked correctly on the first try:
+
+```bash
+./target/release/quern --model-dir models/Qwen3-0.6B --seed 5 --temp 0.1 --frequency-penalty 0.3 --max 80 'Extract the name, email and amount from the text below and output them as JSON with keys "name", "email", "amount".
+
+Text: Invoice sent to Jane Doe (jane.doe@example.com) for a total of $420.50.
+
+JSON:'
+```
+
+Output: `{"name": "Jane Doe", "email": "jane.doe@example.com", "amount": 420.50}` — right keys, right values, valid JSON, then the model loops repeating itself once `--max` runs out (expected: nothing told it to stop).
+
+**PII substitution** — the model is a genuine "thinking" model (chain-of-
+thought via RL post-training): with a modest `--max` it doesn't reach a
+clean final line at all. Raising it reveals *why*, not a different
+answer:
+
+```bash
+./target/release/quern --model-dir models/Qwen3-0.6B --seed 2 --temp 0.1 --frequency-penalty 0.3 --max 220 'Replace the email address in the sentence below with [EMAIL]. Output only the resulting sentence.
+
+Sentence: Contact Jane Doe at jane.doe@example.com for details.
+
+Result:'
+```
+
+The visible reasoning trace correctly works out `"Contact Jane Doe at
+[EMAIL] for details."` partway through, but keeps elaborating past it
+rather than stopping there — it needs either a much larger `--max` or (not
+implemented here) a chat template with thinking-mode control to get a
+terse final answer efficiently. The underlying reasoning is correct; only
+getting a short, clean answer out of it isn't, without those two pieces.
