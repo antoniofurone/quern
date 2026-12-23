@@ -52,10 +52,11 @@ impl SafeTensors {
         let backing = if file_len <= ram_budget_bytes {
             Backing::Owned(fs::read(path).map_err(|e| format!("{path}: {e}"))?)
         } else {
-            eprintln!(
-                "[quern: {path} ({:.0} MB) is over the RAM budget ({:.0} MB); memory-mapping it instead of reading it whole]",
-                file_len as f64 / 1e6,
-                ram_budget_bytes as f64 / 1e6
+            tracing::info!(
+                path,
+                file_mb = file_len / 1_000_000,
+                budget_mb = ram_budget_bytes / 1_000_000,
+                "file is over the RAM budget; memory-mapping it instead of reading it whole"
             );
             // Safety: we assume the file isn't modified while mapped, the
             // same assumption every other mmap-based model loader makes.

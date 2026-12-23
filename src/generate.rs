@@ -7,6 +7,7 @@ use crate::model::Gpt2Model;
 use crate::ops::softmax;
 use crate::rng::Rng;
 use std::process;
+use std::time::Instant;
 
 /// Samples the next token from the logits. temp <= 0 => greedy (argmax,
 /// deterministic); otherwise softmax with temperature and cumulative-sum sampling.
@@ -76,15 +77,19 @@ pub fn run(mut args: impl Iterator<Item = String>) {
     // models may well benefit from more; override with --threads to try.
     let threads = if threads == 0 { hw::cpu_threads().min(4) } else { threads };
     rayon::ThreadPoolBuilder::new().num_threads(threads).build_global().ok();
-    eprintln!("[quern: using {threads} thread(s) for matmul]");
+    tracing::info!(threads, "using thread(s) for matmul");
 
     let (model, bpe) = Gpt2Model::load(&model_dir, max_ram_pct).unwrap_or_else(|e| {
-        eprintln!("errore caricamento modello: {e}");
+        tracing::error!(error = %e, "errore caricamento modello");
         process::exit(1);
     });
-    eprintln!(
-        "[quern: {} layer, d={}, {} head, vocab={}, ctx={}]",
-        model.cfg.layers, model.cfg.d, model.cfg.heads, model.cfg.vocab, model.cfg.ctx
+    tracing::info!(
+        layers = model.cfg.layers,
+        d = model.cfg.d,
+        heads = model.cfg.heads,
+        vocab = model.cfg.vocab,
+        ctx = model.cfg.ctx,
+        "model loaded"
     );
 
     let mut toks: Vec<usize> = bpe.encode(&prompt).into_iter().map(|id| id as usize).collect();
@@ -102,7 +107,10 @@ pub fn run(mut args: impl Iterator<Item = String>) {
     // K/V of window[i]. `toks` instead is the full output (prompt +
     // generated), never truncated, used only to decode the final text.
     let mut window = toks.clone();
+    let prefill_start = Instant::now();
     let mut logits = model.forward(&window, 0, &mut cache); // prefill
+    let prefill_ms = (prefill_start.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+    let prefill_tokens = window.len();
 
     // Autoregressive generation with a sliding KV cache: most steps run the
     // forward pass on just the token that was just generated, reusing the
@@ -113,6 +121,7 @@ pub fn run(mut args: impl Iterator<Item = String>) {
     // but it only happens once every ~ctx/2 tokens, so the amortized
     // per-token cost stays low; the trade-off is that the model gradually
     // loses visibility into the oldest half of the discarded context.
+    let decode_start = Instant::now();
     for i in 0..max_new {
         let next = sample(&logits, temp, &mut rng);
         if next as u32 == model.cfg.eos_token_id {
@@ -133,6 +142,20 @@ pub fn run(mut args: impl Iterator<Item = String>) {
         window.push(next);
         logits = model.forward(&[next], pos, &mut cache);
     }
+    // decode_ms also includes any sliding-window cache rebuild that happened
+    // during the loop (see above) -- a deliberate approximation, not kept
+    // separate, to keep this one metrics log rather than several.
+    let decode_ms = (decode_start.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
     let generated: Vec<u32> = toks[start..].iter().map(|&t| t as u32).collect();
+    tracing::info!(
+        prefill_tokens,
+        prefill_ms,
+        prefill_tokens_per_sec = ((prefill_tokens as f64 / (prefill_ms / 1000.0).max(1e-6)) * 100.0).round() / 100.0,
+        decode_tokens = generated.len(),
+        decode_ms,
+        decode_tokens_per_sec = ((generated.len() as f64 / (decode_ms / 1000.0).max(1e-6)) * 100.0).round() / 100.0,
+        context_len = window.len(),
+        "generation complete"
+    );
     println!("{}", bpe.decode(&generated));
 }

@@ -1,5 +1,5 @@
-//! quern: a pure inference engine for GPT-2-family models downloaded from
-//! Hugging Face (gpt2, distilgpt2, ...), with no external dependencies.
+//! quern: a pure inference engine for GPT-2-family models (gpt2, distilgpt2,
+//! ...) in `model.safetensors` format.
 //!
 //!   quern --model-dir models/distilgpt2 "hello"
 //!
@@ -17,7 +17,26 @@ mod safetensors;
 
 use std::env;
 
+/// Sets up structured logging, always to stderr (stdout is reserved for the
+/// generated text itself, see `generate::run` -- important when piping
+/// output, e.g. from a container/job). Level is controlled by the standard
+/// `RUST_LOG` env var (default `info`, same as today's always-on startup
+/// messages). Format is human-readable by default; set `QUERN_LOG_FORMAT=json`
+/// for line-delimited JSON, which is what a log aggregator running alongside
+/// a container (Docker/Kubernetes log drivers, Cloud Run logging, etc.)
+/// actually wants to index, instead of ANSI-colored text meant for a human
+/// at a terminal.
+fn init_logging() {
+    let filter = tracing_subscriber::EnvFilter::try_from_env("RUST_LOG").unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    if env::var("QUERN_LOG_FORMAT").as_deref() == Ok("json") {
+        tracing_subscriber::fmt().with_env_filter(filter).json().with_writer(std::io::stderr).init();
+    } else {
+        tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
+    }
+}
+
 fn main() {
+    init_logging();
     let args = env::args().skip(1);
     generate::run(args);
 }
