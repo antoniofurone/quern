@@ -109,15 +109,26 @@ fn dir_size_bytes(dir: &std::path::Path) -> u64 {
 /// same field order/naming as the "model loaded" startup log (see
 /// `generate.rs`) -- `None` if the folder has no readable/parseable
 /// `config.json` (e.g. an incomplete download).
+/// Reads the handful of config.json fields that matter for a one-line
+/// architecture summary. Two naming conventions exist across the families
+/// `quern` supports: GPT-2's own older field names (`n_layer`/`n_embd`/
+/// `n_head`/`n_positions`/`n_ctx`), and the newer convention Gemma, Qwen2
+/// and Llama 3.2 all share (`num_hidden_layers`/`hidden_size`/
+/// `num_attention_heads`/`max_position_embeddings`) -- see each family's
+/// own `load()` in `model.rs`/`gemma.rs`/`qwen2.rs`/`llama.rs`, which this
+/// mirrors rather than duplicates by accident. `vocab_size` happens to be
+/// spelled the same way in both conventions already.
 fn architecture_summary(model_dir: &std::path::Path) -> Option<String> {
     let config_src = fs::read_to_string(model_dir.join("config.json")).ok()?;
     let config = json::parse(&config_src).ok()?;
     let get_usize = |key: &str| config.get(key).and_then(json::Value::as_usize);
-    let layers = get_usize("n_layer")?;
-    let d = get_usize("n_embd")?;
-    let heads = get_usize("n_head")?;
+    let layers = get_usize("n_layer").or_else(|| get_usize("num_hidden_layers"))?;
+    let d = get_usize("n_embd").or_else(|| get_usize("hidden_size"))?;
+    let heads = get_usize("n_head").or_else(|| get_usize("num_attention_heads"))?;
     let vocab = get_usize("vocab_size")?;
-    let ctx = get_usize("n_positions").or_else(|| get_usize("n_ctx"))?;
+    let ctx = get_usize("n_positions")
+        .or_else(|| get_usize("n_ctx"))
+        .or_else(|| get_usize("max_position_embeddings"))?;
     Some(format!("{layers} layer, d={d}, {heads} head, vocab={vocab}, ctx={ctx}"))
 }
 
@@ -207,6 +218,21 @@ mod tests {
             br#"{"n_layer":6,"n_embd":768,"n_head":12,"vocab_size":50257,"n_positions":1024}"#,
         );
         assert_eq!(architecture_summary(&tmp).unwrap(), "6 layer, d=768, 12 head, vocab=50257, ctx=1024");
+        fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn architecture_summary_reads_the_hf_field_names_gemma_qwen2_and_llama_share() {
+        let tmp = std::env::temp_dir().join(format!("quern-test-arch-hf-{}", std::process::id()));
+        write_file(
+            &tmp.join("config.json"),
+            br#"{"num_hidden_layers":24,"hidden_size":896,"num_attention_heads":14,
+                  "vocab_size":151936,"max_position_embeddings":32768}"#,
+        );
+        assert_eq!(
+            architecture_summary(&tmp).unwrap(),
+            "24 layer, d=896, 14 head, vocab=151936, ctx=32768"
+        );
         fs::remove_dir_all(&tmp).ok();
     }
 
