@@ -278,12 +278,29 @@ quern --model-dir DIR [--seed N] [--temp X] [--max N] [--max-ram-pct N] [--quant
   `distilgpt2`, where a single flipped argmax from quantization noise can
   tip it into the same kind of degenerate repetition loop greedy decoding
   is already prone to even unquantized — `--frequency-penalty`/
-  `--presence-penalty` are the fix either way.
+  `--presence-penalty` are the fix either way. Note this is still a RAM
+  optimization, not a speed one: see the SIMD note below for why matmul
+  itself isn't any faster with `--quantize` on.
 - `--threads N`: threads used to parallelize `ops::matmul` (see `hw.rs`). Default
   `0` (auto: `min(detected cores, 4)` — measured on `distilgpt2`, throughput
   peaks around 2-4 threads and then *drops* with more, once per-call dispatch
   overhead outweighs the actual work; bigger models may benefit from a higher
-  value, worth trying explicitly).
+  value, worth trying explicitly). Independently of thread count, `matmul`'s
+  innermost loop (`ops::dot`/`ops::axpy`) dispatches to an AVX2+FMA kernel on
+  `x86_64` (checked at runtime via `is_x86_feature_detected!`, falling back
+  to a plain scalar loop on an older CPU) or a NEON kernel on `aarch64`
+  (always present on that architecture, no runtime check needed) — logged at
+  startup as `simd=avx2+fma|neon|scalar`
+  ([issue #11](https://github.com/antoniofurone/quern/issues/11)). Measured
+  on real checkpoints with `--threads 1` to isolate the effect from thread
+  scheduling: ~1.3x on `distilgpt2` prefill, ~2.8x on the larger
+  `Qwen2.5-0.5B`'s prefill (bigger matmuls, so a larger share of the runtime
+  is the part SIMD actually speeds up). This is a `f32` kernel only — it
+  speeds up every model regardless of `--quantize`, but doesn't by itself
+  make quantized weights multiply any faster (that would need a genuine
+  int8×int8 kernel, not attempted here). A GPU, if present, is detected and
+  logged (`gpu=nvidia (detected, not used: no GPU backend yet)` or
+  `none detected`) but never used: there is no GPU offload path at all yet.
 - `--top-k N`: restricts sampling to the `N` highest-probability tokens.
   Default `0` (disabled). Has no effect with `--temp 0` (greedy already
   picks the single best token, which is always inside any top-k).
@@ -342,10 +359,10 @@ endpoint once there's a server (see
 Tracked as [GitHub issues](https://github.com/antoniofurone/quern/issues) rather
 than here, so they can be prioritized and closed independently: support for
 model families beyond GPT-2/Gemma 1/Qwen2/Llama 3.2 (Gemma 2, 3, 3n and 4
-included), `pytorch_model.bin` support, hardware self-tuning beyond CPU/RAM
-(SIMD, GPU — int8 weight-only quantization landed, see `--quantize` above;
-int8 matmul kernels are part of this one), and (deliberately last) a standard
-OpenAI-compatible HTTP API server.
+included), `pytorch_model.bin` support, a real GPU offload path and an
+int8×int8 matmul kernel (f32 SIMD and int8 weight-only quantization have
+landed, see the `--threads`/`--quantize` notes above), and (deliberately
+last) a standard OpenAI-compatible HTTP API server.
 
 ## License
 
