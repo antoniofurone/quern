@@ -12,6 +12,7 @@ use crate::llama::LlamaModel;
 use crate::model::Gpt2Model;
 use crate::ops::softmax;
 use crate::qwen2::Qwen2Model;
+use crate::qwen3::Qwen3Model;
 use crate::rng::Rng;
 use crate::sp_bpe::SentencePieceBpe;
 use std::collections::HashMap;
@@ -29,6 +30,7 @@ enum LoadedModel {
     Gemma(GemmaModel, SentencePieceBpe),
     Qwen2(Qwen2Model, Bpe),
     Llama(LlamaModel, Bpe),
+    Qwen3(Qwen3Model, Bpe),
 }
 
 /// The KV cache variant matching whichever `LoadedModel` variant created
@@ -39,6 +41,7 @@ enum Cache {
     Gemma(crate::gemma::KvCache),
     Qwen2(crate::qwen2::KvCache),
     Llama(crate::llama::KvCache),
+    Qwen3(crate::qwen3::KvCache),
 }
 
 impl LoadedModel {
@@ -72,6 +75,13 @@ impl LoadedModel {
             }
             "qwen2" => Qwen2Model::load(dir, max_ram_pct, quantize).map(|(m, t)| LoadedModel::Qwen2(m, t)),
             "llama" => LlamaModel::load(dir, max_ram_pct, quantize).map(|(m, t)| LoadedModel::Llama(m, t)),
+            // Dense sizes only (see qwen3.rs's module docs) -- Qwen3's
+            // MoE-sized siblings share this same `model_type`, so a
+            // config.json with routed-expert fields would load here and
+            // fail later with a missing-tensor error from `tensors`
+            // rather than a clear rejection; not worth special-casing
+            // until #50 actually needs it.
+            "qwen3" => Qwen3Model::load(dir, max_ram_pct, quantize).map(|(m, t)| LoadedModel::Qwen3(m, t)),
             _ => Gpt2Model::load(dir, max_ram_pct, quantize).map(|(m, t)| LoadedModel::Gpt2(m, t)),
         }
     }
@@ -82,6 +92,7 @@ impl LoadedModel {
             LoadedModel::Gemma(_, t) => t.encode(text).into_iter().map(|t| t as usize).collect(),
             LoadedModel::Qwen2(_, bpe) => bpe.encode(text).into_iter().map(|t| t as usize).collect(),
             LoadedModel::Llama(_, bpe) => bpe.encode(text).into_iter().map(|t| t as usize).collect(),
+            LoadedModel::Qwen3(_, bpe) => bpe.encode(text).into_iter().map(|t| t as usize).collect(),
         }
     }
 
@@ -91,6 +102,7 @@ impl LoadedModel {
             LoadedModel::Gemma(_, t) => t.decode_token_streaming(id, pending),
             LoadedModel::Qwen2(_, bpe) => bpe.decode_token_streaming(id, pending),
             LoadedModel::Llama(_, bpe) => bpe.decode_token_streaming(id, pending),
+            LoadedModel::Qwen3(_, bpe) => bpe.decode_token_streaming(id, pending),
         }
     }
 
@@ -100,6 +112,7 @@ impl LoadedModel {
             LoadedModel::Gemma(m, _) => m.cfg.ctx,
             LoadedModel::Qwen2(m, _) => m.cfg.ctx,
             LoadedModel::Llama(m, _) => m.cfg.ctx,
+            LoadedModel::Qwen3(m, _) => m.cfg.ctx,
         }
     }
 
@@ -109,6 +122,7 @@ impl LoadedModel {
             LoadedModel::Gemma(m, _) => m.cfg.eos_token_id,
             LoadedModel::Qwen2(m, _) => m.cfg.eos_token_id,
             LoadedModel::Llama(m, _) => m.cfg.eos_token_id,
+            LoadedModel::Qwen3(m, _) => m.cfg.eos_token_id,
         }
     }
 
@@ -118,6 +132,7 @@ impl LoadedModel {
             LoadedModel::Gemma(m, _) => Cache::Gemma(m.new_cache()),
             LoadedModel::Qwen2(m, _) => Cache::Qwen2(m.new_cache()),
             LoadedModel::Llama(m, _) => Cache::Llama(m.new_cache()),
+            LoadedModel::Qwen3(m, _) => Cache::Qwen3(m.new_cache()),
         }
     }
 
@@ -131,6 +146,7 @@ impl LoadedModel {
             (LoadedModel::Gemma(m, _), Cache::Gemma(c)) => m.forward(new_toks, start_pos, c),
             (LoadedModel::Qwen2(m, _), Cache::Qwen2(c)) => m.forward(new_toks, start_pos, c),
             (LoadedModel::Llama(m, _), Cache::Llama(c)) => m.forward(new_toks, start_pos, c),
+            (LoadedModel::Qwen3(m, _), Cache::Qwen3(c)) => m.forward(new_toks, start_pos, c),
             _ => unreachable!("cache/model family mismatch"),
         }
     }
@@ -162,6 +178,16 @@ impl LoadedModel {
             ),
             LoadedModel::Llama(m, _) => tracing::info!(
                 family = "llama",
+                layers = m.cfg.layers,
+                d = m.cfg.d,
+                heads = m.cfg.heads,
+                kv_heads = m.cfg.kv_heads,
+                vocab = m.cfg.vocab,
+                ctx = m.cfg.ctx,
+                "model loaded"
+            ),
+            LoadedModel::Qwen3(m, _) => tracing::info!(
+                family = "qwen3",
                 layers = m.cfg.layers,
                 d = m.cfg.d,
                 heads = m.cfg.heads,

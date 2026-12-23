@@ -1,5 +1,6 @@
 //! quern: a pure inference engine for LLMs in `model.safetensors` format
-//! (GPT-2, Gemma 1, Qwen2, Llama 3.2 today -- see `generate::LoadedModel`).
+//! (GPT-2, Gemma 1, Qwen2, Llama 3.2, Qwen3 today -- see
+//! `generate::LoadedModel`).
 //!
 //!   quern --model-dir models/distilgpt2 "hello"
 //!   quern models list
@@ -17,6 +18,7 @@ mod model;
 mod models;
 mod ops;
 mod qwen2;
+mod qwen3;
 mod rng;
 mod safetensors;
 mod sp_bpe;

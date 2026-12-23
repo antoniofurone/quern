@@ -14,9 +14,10 @@ bundled download script just happens to target Hugging Face today. Designed
 to stay readable and to run even on low-powered machines (CPU, no ML
 framework, no GPU required).
 GPT-2 (`gpt2`, `distilgpt2`, `gpt2-medium`, ...), Gemma (1st generation,
-e.g. `google/gemma-2b`), Qwen2/Qwen2.5 (e.g. `Qwen/Qwen2.5-0.5B`) and
-Llama 3.2 (e.g. `meta-llama/Llama-3.2-1B`) are the model families it
-supports today, not the only ones planned — see
+e.g. `google/gemma-2b`), Qwen2/Qwen2.5 (e.g. `Qwen/Qwen2.5-0.5B`),
+Llama 3.2 (e.g. `meta-llama/Llama-3.2-1B`) and Qwen3's dense sizes (e.g.
+`Qwen/Qwen3-0.6B`) are the model families it supports today, not the only
+ones planned — see
 [issue #2](https://github.com/antoniofurone/quern/issues/2) for extending the
 forward pass to other architectures.
 
@@ -114,6 +115,13 @@ format:
   all reuse the same code), but no bias anywhere (like Gemma 1) and a RoPE
   frequency rescaling (`ops::RopeScaling`) none of the other three families
   need, letting it run at a much longer context than it was pretrained on.
+- [Qwen3](docs/models/qwen3.md) (dense sizes only, e.g. `Qwen/Qwen3-0.6B`,
+  ungated) — closest to Qwen2's architecture; the one real addition is
+  QK-Norm (a per-head RMSNorm on Q and K before RoPE), plus no attention
+  bias and an output head that may be a separate `lm_head.weight` tensor
+  even on a "tied" checkpoint. A reasoning model (chain-of-thought via RL
+  post-training): an architecture-level detail only in how the config is
+  read, not in the forward pass itself.
 
 See [issue #2](https://github.com/antoniofurone/quern/issues/2) for
 extending the forward pass to further architectures.
@@ -142,6 +150,8 @@ same logits as a single pass over the whole sequence:
 - GPT-2's two such tests need `models/distilgpt2` (see below).
 - Qwen2's two such tests need `models/Qwen2.5-0.5B`, ungated, same as
   `distilgpt2` — no token required, just a download.
+- Qwen3's one such test needs `models/Qwen3-0.6B`, ungated, same as
+  `Qwen2.5-0.5B`.
 - Gemma's and Llama 3.2's tests need `models/gemma-2b`/`models/Llama-3.2-1B`,
   which are gated (require an HF account that has accepted the license, and
   a token — see [Downloading a model](#downloading-a-model)) and skip
@@ -184,6 +194,7 @@ python3 scripts/fetch_hf_model.py --repo distilgpt2 --out models/distilgpt2
 python3 scripts/fetch_hf_model.py --repo google/gemma-2b --out models/gemma-2b
 python3 scripts/fetch_hf_model.py --repo Qwen/Qwen2.5-0.5B --out models/Qwen2.5-0.5B
 python3 scripts/fetch_hf_model.py --repo meta-llama/Llama-3.2-1B --out models/Llama-3.2-1B
+python3 scripts/fetch_hf_model.py --repo Qwen/Qwen3-0.6B --out models/Qwen3-0.6B
 ```
 
 It fetches whichever of `config.json`, `vocab.json`, `merges.txt`,
@@ -205,7 +216,8 @@ into shell history and `ps` output.
 Repos tested: `distilgpt2` (82M parameters, 6 layers), `gpt2` (124M, 12
 layers), `google/gemma-2b` (2.5B, 18 layers, gated, ~5GB of sharded BF16
 weights), `Qwen/Qwen2.5-0.5B` (0.5B, 24 layers, ungated, ~1GB BF16),
-`meta-llama/Llama-3.2-1B` (1B, 16 layers, gated, ~2.3GB BF16). Any
+`meta-llama/Llama-3.2-1B` (1B, 16 layers, gated, ~2.3GB BF16),
+`Qwen/Qwen3-0.6B` (0.6B, 28 layers, ungated, ~1.4GB BF16). Any
 Hugging Face repo matching a supported architecture should
 work the same way, since dimensions are read from `config.json` at
 runtime — and so should any other source of weights in that same format,
