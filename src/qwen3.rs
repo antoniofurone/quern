@@ -188,7 +188,7 @@ impl Qwen3Model {
         let cfg = Qwen3Config { vocab, ctx, d, heads, kv_heads, head_dim, layers: layers_n, ff, eps, rope_theta, eos_token_id };
         let model = Qwen3Model { cfg, tensors, layers, lm_head_name };
 
-        let bpe = Bpe::load_qwen2(&join(dir, "vocab.json"), &join(dir, "merges.txt"))?;
+        let bpe = Bpe::load_qwen2(&join(dir, "vocab.json"), &join(dir, "merges.txt"), &join(dir, "tokenizer.json"))?;
         Ok((model, bpe))
     }
 

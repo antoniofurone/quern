@@ -13,7 +13,12 @@
 //! in that one file instead of separate `vocab.json`/`merges.txt`, which
 //! Llama 3 doesn't publish, plus an always-prepended `<|begin_of_text|>`).
 //! Everything else -- the byte<->unicode table, the merge loop, encode/
-//! decode -- is identical between all three and lives here once.
+//! decode -- is identical between all three and lives here once. `encode`
+//! also special-cases any literal "added token" substring (e.g. ChatML's
+//! `<|im_start|>`/`<|im_end|>`, Llama 3's `<|eot_id|>`) before BPE-ing the
+//! text around it, same as every real tokenizer -- needed for #54's chat
+//! templates (`chat.rs`), whose rendered output is built out of exactly
+//! these strings.
 
 use crate::json;
 use std::collections::HashMap;
@@ -33,6 +38,16 @@ pub struct Bpe {
     /// `None` for GPT-2/Qwen2 (verified: both have a plain `ByteLevel`
     /// post-processor, no `TemplateProcessing`).
     bos_id: Option<u32>,
+    /// Every entry from `tokenizer.json`'s top-level `added_tokens` array
+    /// (content string -> id), e.g. ChatML's `<|im_start|>`/`<|im_end|>` for
+    /// Qwen2/Qwen3 or Llama 3's `<|eot_id|>`/`<|start_header_id|>`: `encode`
+    /// scans for these as literal substrings of the input text before
+    /// running BPE on what's left, the same "added token" splitting every
+    /// real tokenizer does -- needed for #54's chat templates, whose
+    /// rendered output is full of these tokens' literal text, but also
+    /// correct for any plain-text prompt that happens to contain one.
+    /// Empty for GPT-2 (`load`), which never reads `tokenizer.json`.
+    added: Vec<(String, u32)>,
 }
 
 /// GPT-2's "classic" byte->unicode map: bytes that are already printable
@@ -68,9 +83,35 @@ impl Bpe {
 
     /// Same `vocab.json` + `merges.txt` scheme, but pre-tokenized the way
     /// Qwen2 actually does it -- see `pretokenize_qwen2`'s doc comment for
-    /// how that differs from GPT-2's own splitting rules.
-    pub fn load_qwen2(vocab_path: &str, merges_path: &str) -> Result<Bpe, String> {
-        Self::load_with(vocab_path, merges_path, Self::pretokenize_qwen2)
+    /// how that differs from GPT-2's own splitting rules. Also reads
+    /// `tokenizer.json` (already downloaded for every Qwen2/Qwen3 repo,
+    /// just unused here before #54) for its `added_tokens` array: ChatML's
+    /// `<|im_start|>`/`<|im_end|>` and friends live only there, not in
+    /// `vocab.json` (confirmed: absent from `Qwen3-0.6B`'s real
+    /// `vocab.json`, which has exactly `vocab_size - added_tokens.len()`
+    /// entries).
+    pub fn load_qwen2(vocab_path: &str, merges_path: &str, tokenizer_json_path: &str) -> Result<Bpe, String> {
+        let mut bpe = Self::load_with(vocab_path, merges_path, Self::pretokenize_qwen2)?;
+        let src = fs::read_to_string(tokenizer_json_path).map_err(|e| format!("{tokenizer_json_path}: {e}"))?;
+        let root = json::parse(&src)?;
+        bpe.merge_added_tokens(&root, tokenizer_json_path)?;
+        Ok(bpe)
+    }
+
+    /// Parses `tokenizer.json`'s top-level `added_tokens` array and merges
+    /// every entry into `encoder`/`decoder` (so `decode` never silently
+    /// drops one if actually generated) and `added` (for `encode`'s
+    /// literal-substring splitting, see its field doc comment).
+    fn merge_added_tokens(&mut self, root: &json::Value, tokenizer_json_path: &str) -> Result<(), String> {
+        let added = root.get("added_tokens").and_then(json::Value::as_arr).ok_or_else(|| format!("{tokenizer_json_path}: 'added_tokens' mancante"))?;
+        for tok in added {
+            let id = tok.get("id").and_then(json::Value::as_usize).ok_or_else(|| format!("{tokenizer_json_path}: 'added_tokens[].id' mancante o non numerico"))? as u32;
+            let content = tok.get("content").and_then(json::Value::as_str).ok_or_else(|| format!("{tokenizer_json_path}: 'added_tokens[].content' mancante"))?;
+            self.encoder.insert(content.to_string(), id);
+            self.decoder.insert(id, content.to_string());
+            self.added.push((content.to_string(), id));
+        }
+        Ok(())
     }
 
     fn load_with(vocab_path: &str, merges_path: &str, pretokenize_fn: fn(&str) -> Vec<String>) -> Result<Bpe, String> {
@@ -103,7 +144,7 @@ impl Bpe {
         let byte_encoder = byte_to_unicode();
         let byte_decoder = byte_encoder.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
 
-        Ok(Bpe { encoder, decoder, merges, byte_encoder, byte_decoder, pretokenize_fn, bos_id: None })
+        Ok(Bpe { encoder, decoder, merges, byte_encoder, byte_decoder, pretokenize_fn, bos_id: None, added: Vec::new() })
     }
 
     /// Llama 3's tokenizer: byte-level BPE like GPT-2/Qwen2, but published
@@ -141,13 +182,15 @@ impl Bpe {
             merges.insert((a.to_string(), b.to_string()), rank);
         }
 
-        let added = root.get("added_tokens").and_then(json::Value::as_arr).ok_or_else(|| format!("{tokenizer_json_path}: 'added_tokens' mancante"))?;
+        let added_arr = root.get("added_tokens").and_then(json::Value::as_arr).ok_or_else(|| format!("{tokenizer_json_path}: 'added_tokens' mancante"))?;
         let mut bos_id = None;
-        for tok in added {
+        let mut added = Vec::new();
+        for tok in added_arr {
             let id = tok.get("id").and_then(json::Value::as_usize).ok_or_else(|| format!("{tokenizer_json_path}: 'added_tokens[].id' mancante o non numerico"))? as u32;
             let content = tok.get("content").and_then(json::Value::as_str).ok_or_else(|| format!("{tokenizer_json_path}: 'added_tokens[].content' mancante"))?;
             encoder.insert(content.to_string(), id);
             decoder.insert(id, content.to_string());
+            added.push((content.to_string(), id));
             if content == "<|begin_of_text|>" {
                 bos_id = Some(id);
             }
@@ -157,7 +200,7 @@ impl Bpe {
         let byte_encoder = byte_to_unicode();
         let byte_decoder = byte_encoder.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
 
-        Ok(Bpe { encoder, decoder, merges, byte_encoder, byte_decoder, pretokenize_fn: Self::pretokenize_llama3, bos_id: Some(bos_id) })
+        Ok(Bpe { encoder, decoder, merges, byte_encoder, byte_decoder, pretokenize_fn: Self::pretokenize_llama3, bos_id: Some(bos_id), added })
     }
 
     /// Splits text into "pre-tokens" equivalent to GPT-2's reference regex
@@ -447,6 +490,71 @@ impl Bpe {
         if let Some(bos) = self.bos_id {
             ids.push(bos);
         }
+        self.encode_pieces(text, &mut ids);
+        ids
+    }
+
+    /// Same as `encode`, but never prepends `bos_id` -- for #54's chat
+    /// templates, whose rendered text already contains the literal bos
+    /// token string where the family's own template puts it (Llama 3's
+    /// does, via `{{- bos_token }}`; ChatML's doesn't use one at all), so
+    /// `encode`'s unconditional prepend would double it for Llama.
+    pub fn encode_no_bos(&self, text: &str) -> Vec<u32> {
+        let mut ids = Vec::new();
+        self.encode_pieces(text, &mut ids);
+        ids
+    }
+
+    /// Looks up a token's id by its exact literal text, e.g. `<|im_end|>`
+    /// or `<|eot_id|>` -- used to resolve a chat template's `eos_token`
+    /// (from `tokenizer_config.json`) to the id the generation loop should
+    /// actually stop on, which isn't always `config.json`'s own
+    /// `eos_token_id` (verified: Qwen3's happens to already match, but
+    /// nothing guarantees that in general, and this is the correct source
+    /// regardless).
+    pub fn token_to_id(&self, text: &str) -> Option<u32> {
+        self.encoder.get(text).copied()
+    }
+
+    /// Splits `text` on any literal occurrence of an `added` token (see its
+    /// field doc comment) before running normal BPE on what's left between
+    /// them -- the leftmost match wins, and the longest one at a tied
+    /// position (irrelevant for the token sets loaded today, none of which
+    /// prefix each other, but a real tokenizer's "added token" splitting
+    /// always disambiguates that way, so this does too rather than depend
+    /// on `added`'s insertion order).
+    fn encode_pieces(&self, text: &str, ids: &mut Vec<u32>) {
+        let mut rest = text;
+        while !rest.is_empty() {
+            let mut earliest: Option<(usize, &str, u32)> = None;
+            for (tok, id) in &self.added {
+                if let Some(pos) = rest.find(tok.as_str()) {
+                    let better = match earliest {
+                        None => true,
+                        Some((epos, etok, _)) => pos < epos || (pos == epos && tok.len() > etok.len()),
+                    };
+                    if better {
+                        earliest = Some((pos, tok.as_str(), *id));
+                    }
+                }
+            }
+            match earliest {
+                Some((pos, tok, id)) => {
+                    if pos > 0 {
+                        self.bpe_encode_chunk(&rest[..pos], ids);
+                    }
+                    ids.push(id);
+                    rest = &rest[pos + tok.len()..];
+                }
+                None => {
+                    self.bpe_encode_chunk(rest, ids);
+                    break;
+                }
+            }
+        }
+    }
+
+    fn bpe_encode_chunk(&self, text: &str, ids: &mut Vec<u32>) {
         for piece in (self.pretokenize_fn)(text) {
             let symbols: Vec<String> =
                 piece.bytes().map(|b| self.byte_encoder[b as usize].to_string()).collect();
@@ -466,7 +574,6 @@ impl Bpe {
                 }
             }
         }
-        ids
     }
 
     /// Decodes one more token for streaming output: appends its raw bytes
@@ -642,7 +749,7 @@ mod tests {
     /// one at a time ("2024"), and mixed whitespace/newlines.
     #[test]
     fn encode_matches_known_qwen2_ids_via_independent_library() {
-        let bpe = Bpe::load_qwen2("models/Qwen2.5-0.5B/vocab.json", "models/Qwen2.5-0.5B/merges.txt").unwrap();
+        let bpe = Bpe::load_qwen2("models/Qwen2.5-0.5B/vocab.json", "models/Qwen2.5-0.5B/merges.txt", "models/Qwen2.5-0.5B/tokenizer.json").unwrap();
         assert_encode_and_roundtrip(&bpe, "Hello world", &[9707, 1879]);
         assert_encode_and_roundtrip(&bpe, "co-worker", &[1015, 65516]);
         assert_encode_and_roundtrip(&bpe, "e-mail", &[68, 11468]);
@@ -655,6 +762,24 @@ mod tests {
         assert_encode_and_roundtrip(&bpe, "  multiple   spaces  ", &[220, 5248, 256, 12621, 256]);
         assert_encode_and_roundtrip(&bpe, "line1\nline2", &[1056, 16, 198, 1056, 17]);
         assert_encode_and_roundtrip(&bpe, "", &[]);
+    }
+
+    /// Expected ids generated the same way as the test above (independent
+    /// `tokenizers` library, same real checkpoint), but for text containing
+    /// literal ChatML special-token strings (`<|im_start|>`/`<|im_end|>`) --
+    /// exactly what #54's chat template rendering produces. These tokens
+    /// live only in `tokenizer.json`'s `added_tokens`, not `vocab.json`
+    /// (see `load_qwen2`'s doc comment): without the `added`-token
+    /// splitting `encode_pieces` does, each would be BPE'd byte-by-byte as
+    /// ordinary punctuation instead of becoming the single real token id.
+    #[test]
+    fn encode_splits_literal_chatml_special_tokens() {
+        let bpe = Bpe::load_qwen2("models/Qwen2.5-0.5B/vocab.json", "models/Qwen2.5-0.5B/merges.txt", "models/Qwen2.5-0.5B/tokenizer.json").unwrap();
+        assert_encode_and_roundtrip(
+            &bpe,
+            "<|im_start|>user\nExtract the name.<|im_end|>\n<|im_start|>assistant\n",
+            &[151644, 872, 198, 28959, 279, 829, 13, 151645, 198, 151644, 77091, 198],
+        );
     }
 
     /// Requires `models/Llama-3.2-1B/tokenizer.json` (gated on Hugging
@@ -712,7 +837,7 @@ mod tests {
     fn tiny_bpe(decoder: HashMap<u32, String>) -> Bpe {
         let byte_encoder = byte_to_unicode();
         let byte_decoder: HashMap<char, u8> = byte_encoder.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
-        Bpe { encoder: HashMap::new(), decoder, merges: HashMap::new(), byte_encoder, byte_decoder, pretokenize_fn: Bpe::pretokenize, bos_id: None }
+        Bpe { encoder: HashMap::new(), decoder, merges: HashMap::new(), byte_encoder, byte_decoder, pretokenize_fn: Bpe::pretokenize, bos_id: None, added: Vec::new() }
     }
 
     #[test]
