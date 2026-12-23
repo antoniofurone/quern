@@ -213,8 +213,8 @@ impl GemmaModel {
             let v_new = matmul_wt(&h, &v_w, tn, d, kv_dim);
             drop(v_w);
 
-            apply_rope(&mut q, tn, heads, hd, start_pos, self.cfg.rope_theta);
-            apply_rope(&mut k_new, tn, kv_heads, hd, start_pos, self.cfg.rope_theta);
+            apply_rope(&mut q, tn, heads, hd, start_pos, self.cfg.rope_theta, None);
+            apply_rope(&mut k_new, tn, kv_heads, hd, start_pos, self.cfg.rope_theta, None);
             lc.k.extend_from_slice(&k_new);
             lc.v.extend_from_slice(&v_new);
 

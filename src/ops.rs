@@ -175,6 +175,43 @@ pub fn rmsnorm(x: &[f32], t: usize, d: usize, weight: &[f32], eps: f32, unit_off
     out
 }
 
+/// "llama3" RoPE frequency rescaling (`rope_scaling.rope_type == "llama3"`
+/// in a real `config.json`, e.g. Llama 3.2's): a one-time adjustment to
+/// each dimension's base frequency, not anything position-dependent --
+/// everything else about RoPE (rotate-half, `position * freq`, sin/cos)
+/// stays identical to plain RoPE once `adjust` has rescaled `freq`.
+/// Verified against `transformers`' `_compute_llama3_parameters`
+/// (`modeling_rope_utils.py`): low frequencies (long wavelength, more than
+/// `original_max_position_embeddings / low_freq_factor`) are divided by
+/// `factor`; high frequencies (short wavelength, less than
+/// `original_max_position_embeddings / high_freq_factor`) are left alone;
+/// frequencies in between are linearly blended between the two. This
+/// lets a model trained with a short context (`original_max_position_
+/// embeddings`) extrapolate to the much longer one it's actually
+/// configured for (`factor`x longer) without retraining.
+pub struct RopeScaling {
+    pub factor: f32,
+    pub low_freq_factor: f32,
+    pub high_freq_factor: f32,
+    pub original_max_position_embeddings: f32,
+}
+
+impl RopeScaling {
+    fn adjust(&self, freq: f32) -> f32 {
+        let wavelen = 2.0 * std::f32::consts::PI / freq;
+        let low_freq_wavelen = self.original_max_position_embeddings / self.low_freq_factor;
+        let high_freq_wavelen = self.original_max_position_embeddings / self.high_freq_factor;
+        if wavelen > low_freq_wavelen {
+            freq / self.factor
+        } else if wavelen < high_freq_wavelen {
+            freq
+        } else {
+            let smooth = (self.original_max_position_embeddings / wavelen - self.low_freq_factor) / (self.high_freq_factor - self.low_freq_factor);
+            (1.0 - smooth) * (freq / self.factor) + smooth * freq
+        }
+    }
+}
+
 /// Applies rotary position embeddings (RoPE) in place to `x`, laid out as
 /// `t` positions x `n_heads` heads x `head_dim` (row-major, that order).
 /// Rotates each head's vector as `head_dim / 2` pairs `(i, i + head_dim/2)`
@@ -184,15 +221,20 @@ pub fn rmsnorm(x: &[f32], t: usize, d: usize, weight: &[f32], eps: f32, unit_off
 /// `start_pos` is the absolute position of `x`'s first row (see
 /// `Gpt2Model::forward`'s identically-named parameter for why: the KV
 /// cache only ever passes the newly-seen tokens here, not the whole
-/// sequence).
-pub fn apply_rope(x: &mut [f32], t: usize, n_heads: usize, head_dim: usize, start_pos: usize, theta: f32) {
+/// sequence). `scaling`, when `Some`, rescales the base frequency table
+/// per `RopeScaling`'s doc comment before it's ever combined with a
+/// position (Gemma/Qwen2 always pass `None`: plain RoPE, no rescaling).
+pub fn apply_rope(x: &mut [f32], t: usize, n_heads: usize, head_dim: usize, start_pos: usize, theta: f32, scaling: Option<&RopeScaling>) {
     let half = head_dim / 2;
     for i in 0..t {
         let pos = (start_pos + i) as f32;
         for h in 0..n_heads {
             let base = (i * n_heads + h) * head_dim;
             for k in 0..half {
-                let freq = theta.powf(-2.0 * k as f32 / head_dim as f32);
+                let mut freq = theta.powf(-2.0 * k as f32 / head_dim as f32);
+                if let Some(s) = scaling {
+                    freq = s.adjust(freq);
+                }
                 let (sin, cos) = (pos * freq).sin_cos();
                 let x1 = x[base + k];
                 let x2 = x[base + k + half];
@@ -347,7 +389,7 @@ mod tests {
         // frequency theta^0=1 (angle=1 rad), pair (1,3) uses a much smaller
         // frequency (angle close to 0, so nearly unrotated).
         let mut x = [1.0, 0.0, 0.0, 1.0]; // [pair0.a, pair1.a, pair0.b, pair1.b]
-        apply_rope(&mut x, 1, 1, 4, 1, 10000.0);
+        apply_rope(&mut x, 1, 1, 4, 1, 10000.0, None);
         let expected = [0.5403023, -0.009999833, 0.8414710, 0.9999500];
         for (actual, exp) in x.iter().zip(expected) {
             assert!((actual - exp).abs() < 1e-5, "{x:?} vs {expected:?}");
@@ -360,8 +402,42 @@ mod tests {
         // rotation is the identity regardless of head_dim/theta.
         let mut x = [1.0, 2.0, 3.0, 4.0];
         let original = x;
-        apply_rope(&mut x, 1, 1, 4, 0, 10000.0);
+        apply_rope(&mut x, 1, 1, 4, 0, 10000.0, None);
         assert_eq!(x, original);
+    }
+
+    #[test]
+    fn rope_scaling_adjust_matches_llama3_reference_values() {
+        // Expected values computed independently in Python from
+        // transformers' real `_compute_llama3_parameters`, using
+        // Llama-3.2-1B's actual rope_scaling config (factor=32,
+        // low_freq_factor=1, high_freq_factor=4,
+        // original_max_position_embeddings=8192) and rope_theta=500000,
+        // head_dim=64 -- i.e. freq = theta^(-2k/head_dim) for k in
+        // {0, 8, 16, 24, 31}, covering all three branches of `adjust`.
+        let scaling = RopeScaling {
+            factor: 32.0,
+            low_freq_factor: 1.0,
+            high_freq_factor: 4.0,
+            original_max_position_embeddings: 8192.0,
+        };
+        let theta = 500000.0_f32;
+        let head_dim = 64.0_f32;
+        let cases: [(f32, f32); 5] = [
+            (0.0, 1.0),            // short wavelength: unchanged
+            (8.0, 3.76060309e-2),  // short wavelength: unchanged
+            (16.0, 4.29556797e-4), // medium wavelength: blended
+            (24.0, 1.66196747e-6), // long wavelength: freq / factor
+            (31.0, 9.41830673e-8), // long wavelength: freq / factor
+        ];
+        for (k, expected) in cases {
+            let freq = theta.powf(-2.0 * k / head_dim);
+            let adjusted = scaling.adjust(freq);
+            assert!(
+                (adjusted - expected).abs() < expected.abs() * 1e-4 + 1e-12,
+                "k={k}: adjust({freq:e}) = {adjusted:e}, expected {expected:e}"
+            );
+        }
     }
 
     #[test]
