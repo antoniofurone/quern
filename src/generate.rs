@@ -236,23 +236,35 @@ fn sample(logits: &[f32], params: &SamplingParams, counts: &HashMap<usize, u32>,
 /// cumulative-sum loop already scales its random draw by the remaining
 /// sum, which is equivalent and avoids a second pass over `p`).
 ///
-/// Does a single descending sort shared by both filters (`top_k == 0` or
-/// `top_p >= 1.0` disables the respective one) rather than sorting twice,
-/// since vocab-sized sorts aren't free (50257 entries for GPT-2) even
-/// though they're still small next to a forward pass's matmul cost.
+/// With `--top-k` set, only the kept `k` indices ever need to end up
+/// ordered (top-p's cumulative-sum scan below needs them sorted
+/// descending, but only among themselves — the eventual cutoff is always
+/// `min(k, p_cutoff)`, so nothing past position `k` could ever matter):
+/// `select_nth_unstable_by` partitions the k highest to the front in
+/// O(n), then only that k-sized prefix gets sorted, instead of sorting
+/// the whole vocabulary just to keep a handful of tokens (measured: 5-8x
+/// faster for `--top-k 40` across GPT-2/Qwen2/Gemma's vocab sizes — see
+/// [issue #44](https://github.com/antoniofurone/quern/issues/44)).
+/// Without `--top-k` (pure `--top-p`), there's no such bound — in the
+/// worst case every token could be needed to reach the cumulative
+/// threshold, so this falls back to a full sort exactly as before.
 fn apply_top_k_top_p(p: &mut [f32], top_k: usize, top_p: f32) {
     if (top_k == 0 || top_k >= p.len()) && top_p >= 1.0 {
         return;
     }
     let mut idx: Vec<usize> = (0..p.len()).collect();
-    idx.sort_unstable_by(|&a, &b| p[b].partial_cmp(&p[a]).unwrap());
+    let by_desc_prob = |&a: &usize, &b: &usize| p[b].partial_cmp(&p[a]).unwrap();
 
     let k_cutoff = if top_k > 0 { top_k.min(p.len()) } else { p.len() };
+    if k_cutoff < idx.len() {
+        idx.select_nth_unstable_by(k_cutoff - 1, by_desc_prob);
+    }
+    idx[..k_cutoff].sort_unstable_by(by_desc_prob);
 
-    let mut p_cutoff = p.len();
+    let mut p_cutoff = k_cutoff;
     if top_p < 1.0 {
         let mut cum = 0.0;
-        for (rank, &i) in idx.iter().enumerate() {
+        for (rank, &i) in idx[..k_cutoff].iter().enumerate() {
             cum += p[i];
             if cum >= top_p {
                 p_cutoff = rank + 1;
@@ -498,6 +510,56 @@ mod tests {
         // An unreasonably small top_p shouldn't zero out everything.
         apply_top_k_top_p(&mut p, 0, 0.01);
         assert_eq!(p, vec![0.6, 0.0]);
+    }
+
+    #[test]
+    fn top_k_top_p_matches_a_naive_full_sort_reference_on_large_random_inputs() {
+        // The naive version `apply_top_k_top_p` used before #44's partial
+        // selection: sort everything, then apply the same two cutoffs.
+        // Kept here only as an independent reference to check the faster
+        // version against, across sizes/top_k/top_p combinations large
+        // random hand-picked examples wouldn't exercise.
+        fn naive_reference(p: &mut [f32], top_k: usize, top_p: f32) {
+            if (top_k == 0 || top_k >= p.len()) && top_p >= 1.0 {
+                return;
+            }
+            let mut idx: Vec<usize> = (0..p.len()).collect();
+            idx.sort_unstable_by(|&a, &b| p[b].partial_cmp(&p[a]).unwrap());
+            let k_cutoff = if top_k > 0 { top_k.min(p.len()) } else { p.len() };
+            let mut p_cutoff = p.len();
+            if top_p < 1.0 {
+                let mut cum = 0.0;
+                for (rank, &i) in idx.iter().enumerate() {
+                    cum += p[i];
+                    if cum >= top_p {
+                        p_cutoff = rank + 1;
+                        break;
+                    }
+                }
+            }
+            let cutoff = k_cutoff.min(p_cutoff).max(1);
+            for &i in &idx[cutoff..] {
+                p[i] = 0.0;
+            }
+        }
+
+        let mut rng = Rng::new(7);
+        for &n in &[1usize, 2, 50, 1000, 50257] {
+            let mut base: Vec<f32> = (0..n).map(|_| rng.uniform()).collect();
+            let sum: f32 = base.iter().sum();
+            for v in &mut base {
+                *v /= sum; // a valid probability distribution, like softmax's output
+            }
+            for &top_k in &[0usize, 1, 2, 40, n / 2] {
+                for &top_p in &[1.0f32, 0.9, 0.5, 0.1] {
+                    let mut got = base.clone();
+                    apply_top_k_top_p(&mut got, top_k, top_p);
+                    let mut want = base.clone();
+                    naive_reference(&mut want, top_k, top_p);
+                    assert_eq!(got, want, "n={n} top_k={top_k} top_p={top_p}");
+                }
+            }
+        }
     }
 
     #[test]
