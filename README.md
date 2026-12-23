@@ -81,6 +81,8 @@ src/
 scripts/
   fetch_hf_model.py   downloads config/tokenizer/weights from a (possibly gated,
                        possibly sharded) Hugging Face repo into a folder
+  bench.py            repeatable prefill/decode throughput benchmark (see
+                       Benchmarking below)
 ```
 
 Modules are split by responsibility: `json.rs`/`safetensors.rs` only know how to read
@@ -145,6 +147,29 @@ same logits as a single pass over the whole sequence:
   a token — see [Downloading a model](#downloading-a-model)) and skip
   themselves with a message rather than failing if the folder isn't
   present, since not every contributor will have gone through that.
+
+## Benchmarking
+
+```bash
+python3 scripts/bench.py
+```
+
+Measures prefill and decode throughput (tokens/sec) across every model
+under `models/`, at a few thread counts, with and without `--quantize` —
+the same measurements behind the numbers quoted elsewhere in this README
+(the thread-count tuning in the `--threads` section, the SIMD speedup in
+the `--quantize` section), now repeatable by anyone instead of one-off
+`time ...` runs in a shell
+([issue #42](https://github.com/antoniofurone/quern/issues/42)). Adds no
+new instrumentation: it runs the already-built binary with
+`QUERN_LOG_FORMAT=json` (see [Logging](#logging)) and reads the
+`prefill_tokens_per_sec`/`decode_tokens_per_sec` fields straight out of
+the existing `"generation complete"` log line, deterministically
+(`--temp 0`, a fixed seed and prompt), so results are comparable run to
+run and commit to commit. Narrow it down with `--models NAME [NAME...]`,
+`--threads N [N...]` or `--quantize on|off`; `--csv PATH` appends a row
+per result for tracking over time. Run `python3 scripts/bench.py --help`
+for the full list of options.
 
 ## Downloading a model
 
