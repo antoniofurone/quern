@@ -14,10 +14,10 @@
 //! 0 — once the window fills up.
 //!
 //! Weights aren't decoded up front into owned `Vec<f32>` fields: `Gpt2Model`
-//! keeps the `SafeTensors` (and, when the model is bigger than the RAM
-//! budget, its memory-mapped file) alive, and `Layer` only stores tensor
+//! keeps the `ModelWeights` (and, when the model is bigger than the RAM
+//! budget, its memory-mapped file(s)) alive, and `Layer` only stores tensor
 //! *names*. `forward` resolves each weight into a `&[f32]` view right
-//! before using it (`SafeTensors::get_f32_view`, zero-copy in the common
+//! before using it (`ModelWeights::get_f32_view`, zero-copy in the common
 //! case). This is what lets a model bigger than RAM run at all: the OS
 //! pages in only the bytes a forward pass actually touches, and can evict
 //! them under memory pressure, instead of this process holding every
@@ -30,7 +30,7 @@ use crate::bpe::Bpe;
 use crate::hw;
 use crate::json;
 use crate::ops::{add_bias, gelu, layernorm, matmul, softmax};
-use crate::safetensors::SafeTensors;
+use crate::safetensors::ModelWeights;
 use std::fs;
 
 pub struct Gpt2Config {
@@ -64,7 +64,7 @@ struct Layer {
 
 pub struct Gpt2Model {
     pub cfg: Gpt2Config,
-    tensors: SafeTensors,
+    tensors: ModelWeights,
     layers: Vec<Layer>,
 }
 
@@ -112,7 +112,7 @@ impl Gpt2Model {
         let eos_token_id = config.get("eos_token_id").and_then(json::Value::as_usize).unwrap_or(50256) as u32;
 
         let ram_budget = hw::ram_budget_bytes(max_ram_pct);
-        let tensors = SafeTensors::load(&join(dir, "model.safetensors"), ram_budget)?;
+        let tensors = ModelWeights::load_dir(dir, ram_budget)?;
 
         let mut layers = Vec::with_capacity(layers_n);
         let mut ff = 4 * d; // overwritten below based on the actual shape of the first layer
@@ -160,7 +160,7 @@ impl Gpt2Model {
     }
 
     /// Resolves a weight tensor by name into a `&[f32]` view, zero-copy in
-    /// the common case (see `SafeTensors::get_f32_view`). Panics if `name`
+    /// the common case (see `ModelWeights::get_f32_view`). Panics if `name`
     /// doesn't exist, which `load` has already ruled out for every name
     /// `forward` ever passes here.
     fn tensor(&self, name: &str) -> std::borrow::Cow<'_, [f32]> {

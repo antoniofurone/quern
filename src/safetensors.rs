@@ -1,15 +1,26 @@
 //! Reader for the `safetensors` format: 8 bytes (LE u64) with the length of
 //! the JSON header, then the header itself (tensor name -> dtype/shape/offset),
-//! then the raw data blob. Only reading is needed here (no writing), dtype F32.
+//! then the raw data blob. Only reading is needed here (no writing). F32 and
+//! BF16 tensors are supported (see `get_f32_view`).
 //!
 //! Loading picks between two backings depending on `ram_budget_bytes` (see
 //! `hw.rs`): if the whole file fits the budget it's read eagerly into a
 //! `Vec<u8>` (one read syscall, fastest); otherwise it's memory-mapped, so
 //! the OS pages the file in on demand instead of reading it whole upfront.
 //! Either way, `get_f32_view` hands out a *view* into whichever backing is
-//! in use, not a decoded copy (see its doc comment): no tensor is ever
-//! permanently materialized as a second, separate `Vec<f32>` alongside the
-//! backing's own bytes.
+//! in use for F32 tensors, not a decoded copy (see its doc comment): no F32
+//! tensor is ever permanently materialized as a second, separate `Vec<f32>`
+//! alongside the backing's own bytes. BF16 tensors are always decoded into
+//! an owned `Vec` (two-byte elements can't be reinterpreted as four-byte
+//! ones), same as the rare F32 misalignment fallback.
+//!
+//! A model's weights may be split across more than one `.safetensors` file,
+//! indexed by a `model.safetensors.index.json` next to them (HF's sharding
+//! convention for larger checkpoints, e.g. Gemma) instead of one
+//! `model.safetensors`. `ModelWeights::load_dir` hides that from callers:
+//! it opens whichever shape the model directory actually has and hands back
+//! one `get_f32_view` that looks up the right shard underneath, whichever
+//! layout the directory actually has.
 
 use crate::json::{self, Value};
 use memmap2::Mmap;
@@ -120,35 +131,111 @@ impl SafeTensors {
     /// under memory pressure.
     pub fn get_f32_view(&self, name: &str) -> Result<Cow<'_, [f32]>, String> {
         let e = self.entries.get(name).ok_or_else(|| format!("tensore mancante: {name}"))?;
-        if e.dtype != "F32" {
-            return Err(format!("tensore '{name}' ha dtype {}, atteso F32", e.dtype));
-        }
         let (start, end) = e.offset;
         let abs_start = self.data_start + start;
         let bytes = self.backing.bytes();
         let slice = bytes.get(abs_start..self.data_start + end).ok_or_else(|| format!("offset fuori range per '{name}'"))?;
-        if slice.len() % 4 != 0 {
-            return Err(format!("tensore '{name}': lunghezza byte non multipla di 4"));
-        }
 
-        // Checking the *runtime pointer's* alignment, not just the
-        // file-relative offset: `Mmap` always starts on a page boundary (so
-        // 4-aligned), but `Vec<u8>` (the `Owned` backing) is only
-        // guaranteed 1-byte alignment by the language, even though common
-        // allocators happen to align it more generously -- so the offset
-        // being a multiple of 4 isn't by itself enough to prove the actual
-        // address is.
-        if cfg!(target_endian = "little") && (slice.as_ptr() as usize) % 4 == 0 {
-            // Safety: the pointer's alignment was just checked directly, so
-            // `slice.as_ptr()` is a validly-aligned `*const f32`.
-            // `slice.len()` is a multiple of 4 (just checked), so
-            // `slice.len() / 4` f32 values fit exactly within it. The host
-            // being little-endian (checked) matches safetensors' fixed
-            // little-endian f32 layout, so no byte-swapping is needed.
-            let f32s = unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const f32, slice.len() / 4) };
-            Ok(Cow::Borrowed(f32s))
-        } else {
-            Ok(Cow::Owned(slice.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()))
+        match e.dtype.as_str() {
+            "F32" => {
+                if slice.len() % 4 != 0 {
+                    return Err(format!("tensore '{name}': lunghezza byte non multipla di 4"));
+                }
+                // Checking the *runtime pointer's* alignment, not just the
+                // file-relative offset: `Mmap` always starts on a page
+                // boundary (so 4-aligned), but `Vec<u8>` (the `Owned`
+                // backing) is only guaranteed 1-byte alignment by the
+                // language, even though common allocators happen to align
+                // it more generously -- so the offset being a multiple of 4
+                // isn't by itself enough to prove the actual address is.
+                if cfg!(target_endian = "little") && (slice.as_ptr() as usize) % 4 == 0 {
+                    // Safety: the pointer's alignment was just checked
+                    // directly, so `slice.as_ptr()` is a validly-aligned
+                    // `*const f32`. `slice.len()` is a multiple of 4 (just
+                    // checked), so `slice.len() / 4` f32 values fit exactly
+                    // within it. The host being little-endian (checked)
+                    // matches safetensors' fixed little-endian f32 layout,
+                    // so no byte-swapping is needed.
+                    let f32s = unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const f32, slice.len() / 4) };
+                    Ok(Cow::Borrowed(f32s))
+                } else {
+                    Ok(Cow::Owned(slice.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()))
+                }
+            }
+            "BF16" => {
+                if slice.len() % 2 != 0 {
+                    return Err(format!("tensore '{name}': lunghezza byte non multipla di 2"));
+                }
+                // bf16 is f32 truncated to its top 16 bits (same sign/exponent
+                // layout, a shorter mantissa): widening it back is a shift
+                // into the upper half of a u32, zero-filling the rest, then
+                // reinterpreting those bits as f32. Two-byte elements can
+                // never be viewed in place as four-byte ones, so this is
+                // always a decode into an owned Vec, never zero-copy.
+                Ok(Cow::Owned(
+                    slice.chunks_exact(2).map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16)).collect(),
+                ))
+            }
+            other => Err(format!("tensore '{name}' ha dtype {other}, atteso F32 o BF16")),
+        }
+    }
+}
+
+/// A model's weights, hiding whether they live in one `.safetensors` file or
+/// are split across several (indexed by `model.safetensors.index.json`, the
+/// convention HF uses for larger checkpoints -- see module docs).
+pub enum ModelWeights {
+    Single(SafeTensors),
+    Sharded { shards: Vec<SafeTensors>, tensor_shard: HashMap<String, usize> },
+}
+
+impl ModelWeights {
+    /// Loads a model's weights from `dir`: if `model.safetensors.index.json`
+    /// is present, loads every shard it names (each shard gets its own
+    /// eager-vs-mmap decision against `ram_budget_bytes`, same as a
+    /// single-file model); otherwise loads the single `model.safetensors`.
+    pub fn load_dir(dir: &str, ram_budget_bytes: u64) -> Result<ModelWeights, String> {
+        let index_path = format!("{}/model.safetensors.index.json", dir.trim_end_matches('/'));
+        match fs::read_to_string(&index_path) {
+            Ok(index_src) => {
+                let index = json::parse(&index_src)?;
+                let weight_map = index
+                    .get("weight_map")
+                    .and_then(Value::as_obj)
+                    .ok_or_else(|| format!("{index_path}: campo 'weight_map' mancante"))?;
+
+                let mut shard_names: Vec<&str> = weight_map.values().filter_map(Value::as_str).collect();
+                shard_names.sort_unstable();
+                shard_names.dedup();
+
+                let mut shard_index_by_name = HashMap::new();
+                let mut shards = Vec::with_capacity(shard_names.len());
+                for (i, &fname) in shard_names.iter().enumerate() {
+                    let path = format!("{}/{fname}", dir.trim_end_matches('/'));
+                    shards.push(SafeTensors::load(&path, ram_budget_bytes)?);
+                    shard_index_by_name.insert(fname, i);
+                }
+
+                let mut tensor_shard = HashMap::with_capacity(weight_map.len());
+                for (tensor_name, fname_v) in weight_map {
+                    let fname = fname_v.as_str().ok_or_else(|| format!("{index_path}: shard non valido per '{tensor_name}'"))?;
+                    let &i = shard_index_by_name.get(fname).ok_or_else(|| format!("{index_path}: shard '{fname}' non caricato"))?;
+                    tensor_shard.insert(tensor_name.clone(), i);
+                }
+
+                Ok(ModelWeights::Sharded { shards, tensor_shard })
+            }
+            Err(_) => Ok(ModelWeights::Single(SafeTensors::load(&format!("{}/model.safetensors", dir.trim_end_matches('/')), ram_budget_bytes)?)),
+        }
+    }
+
+    pub fn get_f32_view(&self, name: &str) -> Result<Cow<'_, [f32]>, String> {
+        match self {
+            ModelWeights::Single(st) => st.get_f32_view(name),
+            ModelWeights::Sharded { shards, tensor_shard } => {
+                let &i = tensor_shard.get(name).ok_or_else(|| format!("tensore mancante: {name}"))?;
+                shards[i].get_f32_view(name)
+            }
         }
     }
 }
@@ -173,6 +260,84 @@ mod tests {
         file.write_all(&(header_bytes.len() as u64).to_le_bytes()).unwrap();
         file.write_all(header_bytes).unwrap();
         file.write_all(&data_bytes).unwrap();
+    }
+
+    /// Writes a minimal valid single-tensor safetensors file: one BF16
+    /// tensor named "w" with the given values. BF16 is just an F32 value's
+    /// top 16 bits (sign + exponent + 7-bit mantissa), so for values whose
+    /// low 16 mantissa bits are already zero (like small integers), the
+    /// round trip through BF16 and back is exact -- no precision loss to
+    /// account for in the test's expected values.
+    fn write_tiny_bf16_safetensors(path: &std::path::Path, data: &[f32]) {
+        let data_bytes: Vec<u8> = data.iter().flat_map(|f| { let b = f.to_le_bytes(); [b[2], b[3]] }).collect();
+        let header = format!(r#"{{"w":{{"dtype":"BF16","shape":[{}],"data_offsets":[0,{}]}}}}"#, data.len(), data_bytes.len());
+        let header_bytes = header.as_bytes();
+        let mut file = fs::File::create(path).unwrap();
+        file.write_all(&(header_bytes.len() as u64).to_le_bytes()).unwrap();
+        file.write_all(header_bytes).unwrap();
+        file.write_all(&data_bytes).unwrap();
+    }
+
+    #[test]
+    fn decodes_bf16_tensors() {
+        let path = std::env::temp_dir().join("quern_test_bf16.safetensors");
+        write_tiny_bf16_safetensors(&path, &[1.0, 2.0, -3.5, 0.0]);
+        let st = SafeTensors::load(path.to_str().unwrap(), u64::MAX).unwrap();
+        assert_eq!(st.get_f32_view("w").unwrap().into_owned(), vec![1.0, 2.0, -3.5, 0.0]);
+        fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn rejects_unknown_dtype() {
+        let path = std::env::temp_dir().join("quern_test_unknown_dtype.safetensors");
+        let header = r#"{"w":{"dtype":"I64","shape":[1],"data_offsets":[0,8]}}"#;
+        let mut file = fs::File::create(&path).unwrap();
+        file.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+        file.write_all(header.as_bytes()).unwrap();
+        file.write_all(&[0u8; 8]).unwrap();
+        let st = SafeTensors::load(path.to_str().unwrap(), u64::MAX).unwrap();
+        assert!(st.get_f32_view("w").is_err());
+        fs::remove_file(&path).ok();
+    }
+
+    /// Writes a two-shard model directory: `a.safetensors` holding tensor
+    /// "x", `b.safetensors` holding tensor "y", plus the
+    /// `model.safetensors.index.json` that maps each tensor name to its
+    /// shard filename (HF's sharding convention -- see module docs).
+    fn write_sharded_model(dir: &std::path::Path) {
+        fs::create_dir_all(dir).unwrap();
+        let data_bytes = |v: f32| v.to_le_bytes().to_vec();
+        for (fname, tensor_name, value) in [("a.safetensors", "x", 1.0f32), ("b.safetensors", "y", 2.0f32)] {
+            let bytes = data_bytes(value);
+            let header = format!(r#"{{"{tensor_name}":{{"dtype":"F32","shape":[1],"data_offsets":[0,{}]}}}}"#, bytes.len());
+            let header_bytes = header.as_bytes();
+            let mut file = fs::File::create(dir.join(fname)).unwrap();
+            file.write_all(&(header_bytes.len() as u64).to_le_bytes()).unwrap();
+            file.write_all(header_bytes).unwrap();
+            file.write_all(&bytes).unwrap();
+        }
+        fs::write(dir.join("model.safetensors.index.json"), r#"{"weight_map":{"x":"a.safetensors","y":"b.safetensors"}}"#).unwrap();
+    }
+
+    #[test]
+    fn model_weights_loads_a_sharded_model_dir() {
+        let dir = std::env::temp_dir().join("quern_test_sharded_model");
+        write_sharded_model(&dir);
+        let w = ModelWeights::load_dir(dir.to_str().unwrap(), u64::MAX).unwrap();
+        assert_eq!(w.get_f32_view("x").unwrap().into_owned(), vec![1.0]);
+        assert_eq!(w.get_f32_view("y").unwrap().into_owned(), vec![2.0]);
+        assert!(w.get_f32_view("z").is_err());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn model_weights_loads_a_single_file_model_dir() {
+        let dir = std::env::temp_dir().join("quern_test_single_model");
+        fs::create_dir_all(&dir).unwrap();
+        write_tiny_safetensors(&dir.join("model.safetensors"), 0);
+        let w = ModelWeights::load_dir(dir.to_str().unwrap(), u64::MAX).unwrap();
+        assert_eq!(w.get_f32_view("w").unwrap().into_owned(), vec![1.0, 2.0, 3.0, 4.0]);
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

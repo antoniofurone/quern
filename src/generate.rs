@@ -1,15 +1,138 @@
-//! The executable's only mode: loads a GPT-2 model downloaded from
-//! Hugging Face (see `scripts/fetch_hf_model.py`) and generates text
-//! autoregressively starting from a prompt.
+//! The executable's only mode: loads a model downloaded from Hugging Face
+//! (see `scripts/fetch_hf_model.py`) and generates text autoregressively
+//! starting from a prompt. Dispatches between model families (see
+//! `LoadedModel`) by `config.json`'s `model_type` field, which every
+//! family's config has.
 
+use crate::bpe::Bpe;
+use crate::gemma::GemmaModel;
 use crate::hw;
+use crate::json;
 use crate::model::Gpt2Model;
 use crate::ops::softmax;
 use crate::rng::Rng;
+use crate::sp_bpe::SentencePieceBpe;
 use std::collections::HashMap;
+use std::fs;
 use std::io::Write;
 use std::process;
 use std::time::Instant;
+
+/// One loaded model + its tokenizer, for whichever family `config.json`
+/// named. Adding a family means adding one variant here and one match arm
+/// per method -- not touching the generation loop in `run`, which only
+/// ever calls through this enum.
+enum LoadedModel {
+    Gpt2(Gpt2Model, Bpe),
+    Gemma(GemmaModel, SentencePieceBpe),
+}
+
+/// The KV cache variant matching whichever `LoadedModel` variant created
+/// it. `LoadedModel::forward` matches the two together; mismatching them
+/// is a logic error in this file, not something a caller could trigger.
+enum Cache {
+    Gpt2(crate::model::KvCache),
+    Gemma(crate::gemma::KvCache),
+}
+
+impl LoadedModel {
+    /// Reads `config.json`'s `model_type` field to pick which family's
+    /// loader to run. Defaults to GPT-2 when absent, matching this
+    /// project's behavior before any other family existed (and GPT-2's
+    /// own HF checkpoints do always set it, so this only matters for a
+    /// hand-written `config.json` missing the field entirely).
+    fn load(dir: &str, max_ram_pct: u8) -> Result<LoadedModel, String> {
+        let config_path = format!("{}/config.json", dir.trim_end_matches('/'));
+        let config_src = fs::read_to_string(&config_path).map_err(|e| format!("{config_path}: {e}"))?;
+        let config = json::parse(&config_src)?;
+        let model_type = config.get("model_type").and_then(json::Value::as_str).unwrap_or("gpt2");
+        match model_type {
+            "gemma" => GemmaModel::load(dir, max_ram_pct).map(|(m, t)| LoadedModel::Gemma(m, t)),
+            // Later Gemma generations each use their own `model_type` and
+            // have a structurally different forward pass (sliding-window
+            // local/global attention, logit soft-capping, extra norms,
+            // multimodal inputs -- see gemma.rs's module docs and issue
+            // #2's notes). Rejecting them explicitly here, rather than
+            // falling through to the GPT-2 loader below, avoids a
+            // confusing "config.json: field 'n_embd' missing" error for
+            // what's actually an unsupported (but valid) Gemma config.
+            // Verified against transformers' own configuration_*.py for
+            // each generation, not guessed -- only the top-level
+            // `model_type` a repo's own config.json would set is listed;
+            // the nested `*_text`/`*_audio`/`*_vision` variants exist only
+            // inside a multimodal config, never as a repo's own type.
+            "gemma2" | "gemma3" | "gemma3_text" | "gemma3n" | "gemma4" | "gemma4_unified" => {
+                Err(format!("model_type '{model_type}' non ancora supportato (solo Gemma 1, model_type 'gemma'; vedi issue #2)"))
+            }
+            _ => Gpt2Model::load(dir, max_ram_pct).map(|(m, t)| LoadedModel::Gpt2(m, t)),
+        }
+    }
+
+    fn encode(&self, text: &str) -> Vec<usize> {
+        match self {
+            LoadedModel::Gpt2(_, bpe) => bpe.encode(text).into_iter().map(|t| t as usize).collect(),
+            LoadedModel::Gemma(_, t) => t.encode(text).into_iter().map(|t| t as usize).collect(),
+        }
+    }
+
+    fn decode_token_streaming(&self, id: u32, pending: &mut Vec<u8>) -> String {
+        match self {
+            LoadedModel::Gpt2(_, bpe) => bpe.decode_token_streaming(id, pending),
+            LoadedModel::Gemma(_, t) => t.decode_token_streaming(id, pending),
+        }
+    }
+
+    fn ctx(&self) -> usize {
+        match self {
+            LoadedModel::Gpt2(m, _) => m.cfg.ctx,
+            LoadedModel::Gemma(m, _) => m.cfg.ctx,
+        }
+    }
+
+    fn eos_token_id(&self) -> u32 {
+        match self {
+            LoadedModel::Gpt2(m, _) => m.cfg.eos_token_id,
+            LoadedModel::Gemma(m, _) => m.cfg.eos_token_id,
+        }
+    }
+
+    fn new_cache(&self) -> Cache {
+        match self {
+            LoadedModel::Gpt2(m, _) => Cache::Gpt2(m.new_cache()),
+            LoadedModel::Gemma(m, _) => Cache::Gemma(m.new_cache()),
+        }
+    }
+
+    /// Panics if `cache` is the wrong variant for this model -- can only
+    /// happen if `run` mixed a cache from one `LoadedModel` with a
+    /// different one, which it never does (one cache, created once per
+    /// generation, reused for every `forward` call in that same run).
+    fn forward(&self, new_toks: &[usize], start_pos: usize, cache: &mut Cache) -> Vec<f32> {
+        match (self, cache) {
+            (LoadedModel::Gpt2(m, _), Cache::Gpt2(c)) => m.forward(new_toks, start_pos, c),
+            (LoadedModel::Gemma(m, _), Cache::Gemma(c)) => m.forward(new_toks, start_pos, c),
+            _ => unreachable!("cache/model family mismatch"),
+        }
+    }
+
+    fn log_loaded(&self) {
+        match self {
+            LoadedModel::Gpt2(m, _) => {
+                tracing::info!(family = "gpt2", layers = m.cfg.layers, d = m.cfg.d, heads = m.cfg.heads, vocab = m.cfg.vocab, ctx = m.cfg.ctx, "model loaded")
+            }
+            LoadedModel::Gemma(m, _) => tracing::info!(
+                family = "gemma",
+                layers = m.cfg.layers,
+                d = m.cfg.d,
+                heads = m.cfg.heads,
+                kv_heads = m.cfg.kv_heads,
+                vocab = m.cfg.vocab,
+                ctx = m.cfg.ctx,
+                "model loaded"
+            ),
+        }
+    }
+}
 
 /// Sampling controls beyond plain temperature, named after their
 /// OpenAI-API counterparts (`frequency_penalty`, `presence_penalty`,
@@ -177,25 +300,18 @@ pub fn run(mut args: impl Iterator<Item = String>) {
     rayon::ThreadPoolBuilder::new().num_threads(threads).build_global().ok();
     tracing::info!(threads, "using thread(s) for matmul");
 
-    let (model, bpe) = Gpt2Model::load(&model_dir, max_ram_pct).unwrap_or_else(|e| {
+    let model = LoadedModel::load(&model_dir, max_ram_pct).unwrap_or_else(|e| {
         tracing::error!(error = %e, "errore caricamento modello");
         process::exit(1);
     });
-    tracing::info!(
-        layers = model.cfg.layers,
-        d = model.cfg.d,
-        heads = model.cfg.heads,
-        vocab = model.cfg.vocab,
-        ctx = model.cfg.ctx,
-        "model loaded"
-    );
+    model.log_loaded();
 
-    let mut toks: Vec<usize> = bpe.encode(&prompt).into_iter().map(|id| id as usize).collect();
+    let mut toks = model.encode(&prompt);
     if toks.is_empty() {
-        toks = bpe.encode(" ").into_iter().map(|id| id as usize).collect();
+        toks = model.encode(" ");
     }
-    if toks.len() > model.cfg.ctx {
-        toks = toks[toks.len() - model.cfg.ctx..].to_vec();
+    if toks.len() > model.ctx() {
+        toks = toks[toks.len() - model.ctx()..].to_vec();
     }
     let start = toks.len(); // from here on these are generated tokens, not the prompt
     let mut rng = Rng::new(seed);
@@ -240,18 +356,18 @@ pub fn run(mut args: impl Iterator<Item = String>) {
     let decode_start = Instant::now();
     for i in 0..max_new {
         let next = sample(&logits, &sampling, &counts, &mut rng);
-        if next as u32 == model.cfg.eos_token_id {
+        if next as u32 == model.eos_token_id() {
             break;
         }
         toks.push(next);
         *counts.entry(next).or_insert(0) += 1;
-        print!("{}", bpe.decode_token_streaming(next as u32, &mut pending_bytes));
+        print!("{}", model.decode_token_streaming(next as u32, &mut pending_bytes));
         stdout.lock().flush().ok();
         if i + 1 == max_new {
             break;
         }
 
-        if window.len() >= model.cfg.ctx {
+        if window.len() >= model.ctx() {
             let drop_n = (window.len() / 2).max(1);
             window.drain(0..drop_n);
             cache = model.new_cache();

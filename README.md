@@ -13,8 +13,9 @@ that matters is that they match a supported architecture and file format; the
 bundled download script just happens to target Hugging Face today. Designed
 to stay readable and to run even on low-powered machines (CPU, no ML
 framework, no GPU required).
-GPT-2 (`gpt2`, `distilgpt2`, `gpt2-medium`, ...) is the first model family it
-supports, not the only one planned — see
+GPT-2 (`gpt2`, `distilgpt2`, `gpt2-medium`, ...) and Gemma (1st generation,
+e.g. `google/gemma-2b`) are the model families it supports today, not the
+only ones planned — see
 [issue #2](https://github.com/antoniofurone/quern/issues/2) for extending the
 forward pass to other architectures.
 
@@ -32,24 +33,28 @@ library — but it means understanding what actually happens for one specific
 model on one specific backend requires tracing through that abstraction's
 dispatch.
 
-`quern` makes the opposite trade: one architecture at a time (GPT-2 today),
-implemented as directly as possible. `ops::matmul`/`layernorm`/`softmax`/`gelu`
-operate on plain `Vec<f32>` with explicit shapes, no generic tensor type, no
-trait dispatch. `model.rs`'s forward pass reads top to bottom as the literal
-sequence of operations on the real weights — nothing is hidden behind an
-abstraction that also has to support every other architecture this engine
-doesn't implement.
+`quern` makes the opposite trade: each architecture gets its own direct
+forward pass (`model.rs` for GPT-2, `gemma.rs` for Gemma) instead of a shared
+generic one. `ops::matmul`/`layernorm`/`softmax`/`gelu` (GPT-2) and
+`ops::matmul_wt`/`rmsnorm`/`apply_rope` (Gemma) operate on plain `Vec<f32>`
+with explicit shapes, no generic tensor type, no trait dispatch. Each
+model's forward pass reads top to bottom as the literal sequence of
+operations on its real weights — nothing is hidden behind an abstraction
+that also has to support every other architecture this engine implements.
 
 This isn't just aesthetics: it's why the CPU-thread dispatch bug (rayon
 re-entered once per row instead of once per call, see the matmul history)
 was easy to find and fix — `matmul` is ~30 literal lines, not a generic
 tensor-ops layer with backend dispatch to unwind first. The cost is real:
 no out-of-the-box support for new architectures (each one is bespoke work,
-tracked in [issue #2](https://github.com/antoniofurone/quern/issues/2)), no
-reuse as a dependency by other projects, no inherited quantization/GGUF
-ecosystem. The roadmap reflects the same priority — maturing the one
-existing path (lazy weight loading, hardware self-tuning) before widening it
-to more architectures, and the HTTP API server deliberately last.
+tracked in [issue #2](https://github.com/antoniofurone/quern/issues/2) —
+Gemma was the first one built this way, reusing `ops::gelu` and the
+weight-loading/KV-cache/sampling infrastructure but with its own forward
+pass), no reuse as a dependency by other projects, no inherited
+quantization/GGUF ecosystem. The roadmap reflects the same priority —
+maturing the one existing path (lazy weight loading, hardware self-tuning)
+before widening it to more architectures, and the HTTP API server
+deliberately last.
 
 ## Project structure
 
@@ -58,21 +63,25 @@ Cargo.toml
 src/
   main.rs         entry point: dispatches to models::run ("models" subcommand) or generate::run
   json.rs         minimal JSON parser (config.json, vocab.json, safetensors header)
-  safetensors.rs  reader for the model.safetensors format (header + f32 blob)
+  safetensors.rs  reader for model.safetensors, single-file or sharded, F32/BF16
   bpe.rs          GPT-2 byte-level BPE tokenizer (vocab.json + merges.txt)
+  sp_bpe.rs       Gemma's SentencePiece-style BPE tokenizer (tokenizer.json, byte-fallback)
   model.rs        Gpt2Model struct: weight loading and inference forward pass
+  gemma.rs        GemmaModel struct: weight loading and inference forward pass
   models.rs       CLI: `quern models list|rm`, local model folder management
-  ops.rs          numeric operations: matmul, layernorm, softmax, gelu
+  ops.rs          numeric operations: matmul, layernorm, softmax, gelu, rmsnorm, RoPE
   rng.rs          pseudo-random generator (xorshift64*) for sampling
-  generate.rs     CLI: arg parsing, autoregressive loop, sampling
+  generate.rs     CLI: arg parsing, autoregressive loop, sampling, LoadedModel dispatch
 scripts/
-  fetch_hf_model.py   downloads config/vocab/merges/weights from a Hugging Face repo into a folder
+  fetch_hf_model.py   downloads config/tokenizer/weights from a (possibly gated,
+                       possibly sharded) Hugging Face repo into a folder
 ```
 
 Modules are split by responsibility: `json.rs`/`safetensors.rs` only know how to read
-bytes and know nothing about the model; `bpe.rs` only knows how to convert text<->id;
-`model.rs` only knows how to run the forward pass; `generate.rs` orchestrates
-everything for the CLI.
+bytes and know nothing about the model; `bpe.rs`/`sp_bpe.rs` only know how to convert
+text<->id for their own family; `model.rs`/`gemma.rs` only know how to run their
+forward pass; `generate.rs` orchestrates everything for the CLI, dispatching to
+whichever family a given `config.json` declares.
 
 ## Supported model families
 
@@ -81,9 +90,14 @@ with its full forward-pass diagram, config parameters, and weight/tokenizer
 format:
 
 - [GPT-2](docs/models/gpt2.md) (`gpt2`, `distilgpt2`, `gpt2-medium`, ...) — the
-  first and, for now, only supported family. See
-  [issue #2](https://github.com/antoniofurone/quern/issues/2) for extending
-  the forward pass to other architectures (e.g. Gemma).
+  first supported family.
+- [Gemma](docs/models/gemma.md) (1st generation, e.g. `google/gemma-2b`) —
+  the first non-GPT-2 architecture: RoPE, RMSNorm, grouped/multi-query
+  attention, GeGLU. Gemma 2, 3, 3n and 4 use different config shapes and are rejected
+  with an explicit error rather than silently mishandled.
+
+See [issue #2](https://github.com/antoniofurone/quern/issues/2) for
+extending the forward pass to further architectures.
 
 ## Build
 
@@ -99,37 +113,54 @@ The binary is created at `target/release/quern`.
 cargo test --release
 ```
 
-Most tests are pure unit tests (parsing, numeric ops, the RNG, the BPE
-pre-tokenizer, safetensors loading in both the eager and memory-mapped
-paths) and need nothing beyond the repo itself. A couple of tests exercise
-real model weights — the BPE encoder against known GPT-2 token ids, and the
+Most tests are pure unit tests (parsing, numeric ops, the RNG, both BPE
+pre-tokenizers, safetensors loading across the eager/memory-mapped/sharded/BF16
+paths) and need nothing beyond the repo itself. A few tests exercise real
+model weights — each tokenizer against known token ids, and each family's
 KV cache by checking that running the forward pass token-by-token gives the
-same logits as a single pass over the whole sequence — and require
-`models/distilgpt2` to already be downloaded (see below); if it's missing,
-those two tests fail with a plain I/O error rather than being silently
-skipped.
+same logits as a single pass over the whole sequence:
+
+- GPT-2's two such tests need `models/distilgpt2` (see below).
+- Gemma's two such tests need `models/gemma-2b`, which is gated (requires an
+  HF account that has accepted the license, and a token — see
+  [Downloading a model](#downloading-a-model)) and skip themselves with a
+  message rather than failing if the folder isn't present, since not every
+  contributor will have gone through that.
 
 ## Downloading a model
 
 `quern` itself doesn't care where a model directory comes from — it only needs
-`config.json`, `vocab.json`, `merges.txt` and `model.safetensors` in a
-supported architecture (see [Supported model families](#supported-model-families)).
-A helper script is included for the common case of pulling one from Hugging
-Face:
+a `config.json` plus a tokenizer and weight files matching a supported
+architecture (see [Supported model families](#supported-model-families) for
+exactly which files each family needs). A helper script is included for the
+common case of pulling one from Hugging Face:
 
 ```bash
 python3 scripts/fetch_hf_model.py --repo distilgpt2 --out models/distilgpt2
+python3 scripts/fetch_hf_model.py --repo google/gemma-2b --out models/gemma-2b
 ```
 
-Downloads `config.json`, `vocab.json`, `merges.txt`, `model.safetensors` (~330MB for
-`distilgpt2`, ~500MB for `gpt2`) using only `urllib` (no Python dependency to
-install). The `models/` folder is not tracked in git (see `.gitignore`).
+It fetches whichever of `config.json`, `vocab.json`, `merges.txt`,
+`tokenizer.json`, `model.safetensors` and `model.safetensors.index.json`
+actually exist in the repo (a 404 for one that doesn't apply to that family
+is not an error), and — if an index file is present — every shard it lists,
+using only `urllib` (no Python dependency to install). The `models/` folder
+is not tracked in git (see `.gitignore`).
 
-Repos tested: `distilgpt2` (82M parameters, 6 layers — the lightest) and `gpt2`
-(124M, 12 layers). Any Hugging Face repo with a `GPT2LMHeadModel` architecture
-and a `model.safetensors` file should work the same way, since dimensions are
-read from `config.json` at runtime — and so should any other source of
-weights in that same format, HF or not.
+**Gated repos** (Gemma's included) require accepting the license on the
+model's Hugging Face page while logged in, then a read-only access token
+([huggingface.co/settings/tokens](https://huggingface.co/settings/tokens)).
+Save it to `~/.cache/huggingface/token` (the script's default, also the path
+the official `huggingface-cli login` uses) or export it as `HF_TOKEN` —
+**never** pass it with `--token` on the command line, since that would leak
+into shell history and `ps` output.
+
+Repos tested: `distilgpt2` (82M parameters, 6 layers), `gpt2` (124M, 12
+layers), `google/gemma-2b` (2.5B, 18 layers, gated, ~5GB of sharded BF16
+weights). Any Hugging Face repo matching a supported architecture should
+work the same way, since dimensions are read from `config.json` at
+runtime — and so should any other source of weights in that same format,
+HF or not.
 
 ## Managing downloaded models
 
@@ -184,8 +215,9 @@ quern --model-dir DIR [--seed N] [--temp X] [--max N] [--max-ram-pct N] [--threa
       [--top-k N] [--top-p X] [--frequency-penalty X] [--presence-penalty X] "prompt"
 ```
 
-- `--model-dir DIR`: folder with `config.json`, `vocab.json`, `merges.txt`,
-  `model.safetensors` (required).
+- `--model-dir DIR`: folder with `config.json`, a tokenizer and weight files
+  for a supported family — see
+  [Supported model families](#supported-model-families) (required).
 - `--seed N`: seed for sampling. Default `42`.
 - `--temp X`: sampling temperature. `0` = greedy (always picks the most likely
   token, deterministic). Default `0.8`.
@@ -260,10 +292,9 @@ endpoint once there's a server (see
 
 Tracked as [GitHub issues](https://github.com/antoniofurone/quern/issues) rather
 than here, so they can be prioritized and closed independently: support for
-model families beyond GPT-2, `pytorch_model.bin` support, weight
-quantization, hardware self-tuning beyond CPU/RAM (SIMD, GPU, container/cloud
-resource limits), and (deliberately last) a standard OpenAI-compatible HTTP
-API server.
+model families beyond GPT-2/Gemma 1 (Gemma 2, 3, 3n and 4 included), `pytorch_model.bin`
+support, weight quantization, hardware self-tuning beyond CPU/RAM (SIMD,
+GPU), and (deliberately last) a standard OpenAI-compatible HTTP API server.
 
 ## License
 
