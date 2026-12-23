@@ -1,8 +1,14 @@
-//! GPT-2 byte-level BPE tokenizer (the same one used by GPT-2/DistilGPT-2/GPT-Neo
-//! on Hugging Face): maps every byte to a printable unicode character, then
-//! applies the learned merges in priority order. No external dependency (no
-//! regex crate: pre-tokenization is hand-written using the unicode
-//! classifications already in std's `char`).
+//! Byte-level BPE tokenizer: maps every byte to a printable unicode
+//! character, then applies the learned merges in priority order. No
+//! external dependency (no regex crate: pre-tokenization is hand-written
+//! using the unicode classifications already in std's `char`). Shared by
+//! two families that publish this same `vocab.json` + `merges.txt` byte-
+//! remapping scheme but split words differently before merging: GPT-2/
+//! DistilGPT-2/GPT-Neo (`load`/`pretokenize`) and Qwen2 (`load_qwen2`/
+//! `pretokenize_qwen2`, verified against Qwen2.5-0.5B's real
+//! `tokenizer.json` pre-tokenizer regex, which is not GPT-2's). Everything
+//! else -- the byte<->unicode table, the merge loop, encode/decode -- is
+//! identical between them and lives here once.
 
 use crate::json;
 use std::collections::HashMap;
@@ -14,6 +20,7 @@ pub struct Bpe {
     merges: HashMap<(String, String), usize>,
     byte_encoder: [char; 256],
     byte_decoder: HashMap<char, u8>,
+    pretokenize_fn: fn(&str) -> Vec<String>,
 }
 
 /// GPT-2's "classic" byte->unicode map: bytes that are already printable
@@ -44,6 +51,17 @@ fn byte_to_unicode() -> [char; 256] {
 
 impl Bpe {
     pub fn load(vocab_path: &str, merges_path: &str) -> Result<Bpe, String> {
+        Self::load_with(vocab_path, merges_path, Self::pretokenize)
+    }
+
+    /// Same `vocab.json` + `merges.txt` scheme, but pre-tokenized the way
+    /// Qwen2 actually does it -- see `pretokenize_qwen2`'s doc comment for
+    /// how that differs from GPT-2's own splitting rules.
+    pub fn load_qwen2(vocab_path: &str, merges_path: &str) -> Result<Bpe, String> {
+        Self::load_with(vocab_path, merges_path, Self::pretokenize_qwen2)
+    }
+
+    fn load_with(vocab_path: &str, merges_path: &str, pretokenize_fn: fn(&str) -> Vec<String>) -> Result<Bpe, String> {
         let vocab_src = fs::read_to_string(vocab_path).map_err(|e| format!("{vocab_path}: {e}"))?;
         let vocab = json::parse(&vocab_src)?;
         let vocab_obj = vocab.as_obj().ok_or_else(|| format!("{vocab_path}: atteso un oggetto JSON"))?;
@@ -73,7 +91,7 @@ impl Bpe {
         let byte_encoder = byte_to_unicode();
         let byte_decoder = byte_encoder.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
 
-        Ok(Bpe { encoder, decoder, merges, byte_encoder, byte_decoder })
+        Ok(Bpe { encoder, decoder, merges, byte_encoder, byte_decoder, pretokenize_fn })
     }
 
     /// Splits text into "pre-tokens" equivalent to GPT-2's reference regex
@@ -127,13 +145,117 @@ impl Bpe {
             }
             // run of whitespace: the last character stays as the "leading"
             // space of the next pre-token (reproduces \s+(?!\S) followed by
-            // " ?\p{L}+"/...).
+            // " ?\p{L}+"/...) -- *unless* the run reaches the end of the
+            // text, in which case the whole run is consumed as one token:
+            // `\s+(?!\S)` at end of input has nothing to violate the
+            // negative lookahead, so it matches greedily in full (verified
+            // against Python's `regex` module on this exact pattern).
             if chars[i].is_whitespace() {
                 let mut j = i;
                 while j < n && chars[j].is_whitespace() {
                     j += 1;
                 }
-                if j > i + 1 {
+                if j > i + 1 && j < n {
+                    out.push(chars[i..j - 1].iter().collect());
+                    i = j - 1;
+                } else {
+                    out.push(chars[i..j].iter().collect());
+                    i = j;
+                }
+                continue;
+            }
+            out.push(chars[i].to_string());
+            i += 1;
+        }
+        out
+    }
+
+    /// Qwen2's pre-tokenizer regex (from its real `tokenizer.json`,
+    /// verified, not assumed equal to GPT-2's): `(?i:'s|'t|'re|'ve|'m|'ll|
+    /// 'd)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|
+    /// \s*[\r\n]+|\s+(?!\S)|\s+`. Differs from GPT-2's `pretokenize` in
+    /// ways that change token boundaries, not just cosmetics: any single
+    /// character (not only a space) can lead into a run of letters, so
+    /// e.g. "-worker" is one pre-token here, "-" + "worker" there; digits
+    /// are split one at a time instead of grouped into a run; and
+    /// newlines get their own explicit handling (`\s*[\r\n]+`) ahead of
+    /// the generic whitespace branches.
+    fn pretokenize_qwen2(text: &str) -> Vec<String> {
+        const SUFFIXES: [&str; 7] = ["'s", "'t", "'re", "'ve", "'m", "'ll", "'d"];
+        let chars: Vec<char> = text.chars().collect();
+        let n = chars.len();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < n {
+            // (?i:'s|'t|'re|'ve|'m|'ll|'d): case-insensitive contraction
+            // suffixes, tried first so they win over the letters-branch
+            // below even though that one would often match the same span.
+            if chars[i] == '\'' {
+                let rest_lower: String = chars[i..].iter().collect::<String>().to_lowercase();
+                if let Some(suf) = SUFFIXES.iter().find(|s| rest_lower.starts_with(*s)) {
+                    let len = suf.chars().count();
+                    out.push(chars[i..i + len].iter().collect());
+                    i += len;
+                    continue;
+                }
+            }
+            // [^\r\n\p{L}\p{N}]?\p{L}+: at most one arbitrary non-letter/
+            // digit/newline char, then one or more letters. Eligibility for
+            // the leading slot excludes letters by construction, so it
+            // never conflicts with matching a letter run directly.
+            let eligible_lead = |c: char| c != '\r' && c != '\n' && !c.is_alphabetic() && !c.is_numeric();
+            let lead_letters = if eligible_lead(chars[i]) { i + 1 } else { i };
+            if lead_letters < n && chars[lead_letters].is_alphabetic() {
+                let mut j = lead_letters + 1;
+                while j < n && chars[j].is_alphabetic() {
+                    j += 1;
+                }
+                out.push(chars[i..j].iter().collect());
+                i = j;
+                continue;
+            }
+            // \p{N}: exactly one digit -- unlike GPT-2, numbers are split
+            // one character at a time, not grouped into a run.
+            if chars[i].is_numeric() {
+                out.push(chars[i].to_string());
+                i += 1;
+                continue;
+            }
+            // " ?[^\s\p{L}\p{N}]+[\r\n]*": at most one literal leading
+            // space, then a run of symbol/punctuation characters, then any
+            // trailing CR/LF run.
+            let lead_punct = if chars[i] == ' ' { i + 1 } else { i };
+            if lead_punct < n && !chars[lead_punct].is_whitespace() && !chars[lead_punct].is_alphabetic() && !chars[lead_punct].is_numeric() {
+                let mut j = lead_punct + 1;
+                while j < n && !chars[j].is_whitespace() && !chars[j].is_alphabetic() && !chars[j].is_numeric() {
+                    j += 1;
+                }
+                while j < n && (chars[j] == '\r' || chars[j] == '\n') {
+                    j += 1;
+                }
+                out.push(chars[i..j].iter().collect());
+                i = j;
+                continue;
+            }
+            if chars[i].is_whitespace() {
+                let mut j = i;
+                while j < n && chars[j].is_whitespace() {
+                    j += 1;
+                }
+                // \s*[\r\n]+: if the run contains a newline, everything
+                // through the last CR/LF in it is one token (any purely
+                // non-newline whitespace trailing that stays for the next
+                // iteration, handled by the branches below).
+                if let Some(last_nl) = (i..j).rev().find(|&k| chars[k] == '\r' || chars[k] == '\n') {
+                    out.push(chars[i..=last_nl].iter().collect());
+                    i = last_nl + 1;
+                    continue;
+                }
+                // \s+(?!\S) / \s+: no newline in the run -- same "last
+                // character reserved as the next token's leading space,
+                // unless the run reaches end of input" rule as GPT-2's own
+                // whitespace handling (see its comment for why).
+                if j > i + 1 && j < n {
                     out.push(chars[i..j - 1].iter().collect());
                     i = j - 1;
                 } else {
@@ -171,7 +293,7 @@ impl Bpe {
 
     pub fn encode(&self, text: &str) -> Vec<u32> {
         let mut ids = Vec::new();
-        for piece in Self::pretokenize(text) {
+        for piece in (self.pretokenize_fn)(text) {
             let symbols: Vec<String> =
                 piece.bytes().map(|b| self.byte_encoder[b as usize].to_string()).collect();
             for sym in self.bpe_merge(symbols) {
@@ -247,6 +369,48 @@ mod tests {
         assert_eq!(Bpe::pretokenize("a  b"), vec!["a", " ", " b"]);
     }
 
+    #[test]
+    fn pretokenize_consumes_a_trailing_whitespace_run_whole_at_end_of_text() {
+        // \s+(?!\S) matches greedily in full when there's nothing after
+        // the run to violate the negative lookahead -- unlike a run
+        // followed by more text, where the last char is reserved as the
+        // next token's leading space. Verified against Python's `regex`
+        // module on GPT-2's exact pattern (`pat.findall("ab  ")` ==
+        // `["ab", "  "]`, not `["ab", " ", " "]`). Found while adding
+        // Qwen2's pretokenizer, which shares this same tail and had the
+        // same bug -- no prior test exercised trailing whitespace.
+        assert_eq!(Bpe::pretokenize("ab  "), vec!["ab", "  "]);
+        assert_eq!(Bpe::pretokenize("ab "), vec!["ab", " "]);
+        assert_eq!(Bpe::pretokenize("ab   cd"), vec!["ab", "  ", " cd"]);
+    }
+
+    #[test]
+    fn pretokenize_qwen2_fuses_leading_punctuation_into_the_next_word() {
+        // Unlike GPT-2's pretokenize, a single punctuation character right
+        // before letters stays fused with them (any one non-letter/digit
+        // char is an eligible "lead", not just a literal space).
+        assert_eq!(Bpe::pretokenize_qwen2("co-worker"), vec!["co", "-worker"]);
+        assert_eq!(Bpe::pretokenize_qwen2("e-mail"), vec!["e", "-mail"]);
+    }
+
+    #[test]
+    fn pretokenize_qwen2_splits_digits_one_at_a_time() {
+        assert_eq!(Bpe::pretokenize_qwen2("2024"), vec!["2", "0", "2", "4"]);
+        assert_eq!(Bpe::pretokenize_qwen2(" 2024"), vec![" ", "2", "0", "2", "4"]);
+    }
+
+    #[test]
+    fn pretokenize_qwen2_handles_contractions_case_insensitively() {
+        assert_eq!(Bpe::pretokenize_qwen2("don't"), vec!["don", "'t"]);
+        assert_eq!(Bpe::pretokenize_qwen2("DON'T"), vec!["DON", "'T"]);
+    }
+
+    #[test]
+    fn pretokenize_qwen2_keeps_newlines_with_preceding_whitespace() {
+        assert_eq!(Bpe::pretokenize_qwen2("a\n\nb"), vec!["a", "\n\n", "b"]);
+        assert_eq!(Bpe::pretokenize_qwen2("a  \nb"), vec!["a", "  \n", "b"]);
+    }
+
     /// Requires `models/distilgpt2/{vocab.json,merges.txt}` (see
     /// `scripts/fetch_hf_model.py`): if the folder doesn't exist the test
     /// fails immediately with an I/O error, not silently.
@@ -315,13 +479,37 @@ mod tests {
         assert_encode_and_roundtrip(&bpe, &long_run, &expected_long_run);
     }
 
+    /// Requires `models/Qwen2.5-0.5B/{vocab.json,merges.txt}`. Expected ids
+    /// generated by the independent `tokenizers` Python library (v0.20.3)
+    /// against the same real vocab/merges, not derived from this file's
+    /// own `encode` -- cases chosen specifically to exercise where
+    /// `pretokenize_qwen2` differs from GPT-2's `pretokenize`: punctuation
+    /// fused into a following word ("co-worker", "e-mail"), digits split
+    /// one at a time ("2024"), and mixed whitespace/newlines.
+    #[test]
+    fn encode_matches_known_qwen2_ids_via_independent_library() {
+        let bpe = Bpe::load_qwen2("models/Qwen2.5-0.5B/vocab.json", "models/Qwen2.5-0.5B/merges.txt").unwrap();
+        assert_encode_and_roundtrip(&bpe, "Hello world", &[9707, 1879]);
+        assert_encode_and_roundtrip(&bpe, "co-worker", &[1015, 65516]);
+        assert_encode_and_roundtrip(&bpe, "e-mail", &[68, 11468]);
+        assert_encode_and_roundtrip(&bpe, "The year 2024 was odd", &[785, 1042, 220, 17, 15, 17, 19, 572, 10322]);
+        assert_encode_and_roundtrip(&bpe, "a, b.\tc\n\nd", &[64, 11, 293, 13, 1444, 271, 67]);
+        assert_encode_and_roundtrip(&bpe, "\u{4f60}\u{597d}\u{4e16}\u{754c}", &[108386, 99489]);
+        assert_encode_and_roundtrip(&bpe, "Hello \u{1F44B} world \u{1F389}", &[9707, 61804, 233, 1879, 11162, 236, 231]);
+        assert_encode_and_roundtrip(&bpe, "don't can't it's", &[15007, 944, 646, 944, 432, 594]);
+        assert_encode_and_roundtrip(&bpe, "DON'T", &[84641, 17323]);
+        assert_encode_and_roundtrip(&bpe, "  multiple   spaces  ", &[220, 5248, 256, 12621, 256]);
+        assert_encode_and_roundtrip(&bpe, "line1\nline2", &[1056, 16, 198, 1056, 17]);
+        assert_encode_and_roundtrip(&bpe, "", &[]);
+    }
+
     /// Builds a minimal `Bpe` by hand (no vocab.json/merges.txt needed):
     /// `decode_token_streaming` only ever touches `decoder` and
     /// `byte_decoder`.
     fn tiny_bpe(decoder: HashMap<u32, String>) -> Bpe {
         let byte_encoder = byte_to_unicode();
         let byte_decoder: HashMap<char, u8> = byte_encoder.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
-        Bpe { encoder: HashMap::new(), decoder, merges: HashMap::new(), byte_encoder, byte_decoder }
+        Bpe { encoder: HashMap::new(), decoder, merges: HashMap::new(), byte_encoder, byte_decoder, pretokenize_fn: Bpe::pretokenize }
     }
 
     #[test]

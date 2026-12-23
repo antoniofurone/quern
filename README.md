@@ -13,9 +13,9 @@ that matters is that they match a supported architecture and file format; the
 bundled download script just happens to target Hugging Face today. Designed
 to stay readable and to run even on low-powered machines (CPU, no ML
 framework, no GPU required).
-GPT-2 (`gpt2`, `distilgpt2`, `gpt2-medium`, ...) and Gemma (1st generation,
-e.g. `google/gemma-2b`) are the model families it supports today, not the
-only ones planned — see
+GPT-2 (`gpt2`, `distilgpt2`, `gpt2-medium`, ...), Gemma (1st generation,
+e.g. `google/gemma-2b`) and Qwen2/Qwen2.5 (e.g. `Qwen/Qwen2.5-0.5B`) are the
+model families it supports today, not the only ones planned — see
 [issue #2](https://github.com/antoniofurone/quern/issues/2) for extending the
 forward pass to other architectures.
 
@@ -64,12 +64,15 @@ src/
   main.rs         entry point: dispatches to models::run ("models" subcommand) or generate::run
   json.rs         minimal JSON parser (config.json, vocab.json, safetensors header)
   safetensors.rs  reader for model.safetensors, single-file or sharded, F32/BF16
-  bpe.rs          GPT-2 byte-level BPE tokenizer (vocab.json + merges.txt)
+  bpe.rs          byte-level BPE tokenizer shared by GPT-2 and Qwen2 (vocab.json +
+                   merges.txt), each with its own pre-tokenizer regex
   sp_bpe.rs       Gemma's SentencePiece-style BPE tokenizer (tokenizer.json, byte-fallback)
   model.rs        Gpt2Model struct: weight loading and inference forward pass
   gemma.rs        GemmaModel struct: weight loading and inference forward pass
+  qwen2.rs        Qwen2Model struct: weight loading and inference forward pass
   models.rs       CLI: `quern models list|rm`, local model folder management
-  ops.rs          numeric operations: matmul, layernorm, softmax, gelu, rmsnorm, RoPE
+  ops.rs          numeric operations: matmul, layernorm, softmax, gelu, rmsnorm, RoPE,
+                   causal_gqa_attention, silu
   rng.rs          pseudo-random generator (xorshift64*) for sampling
   generate.rs     CLI: arg parsing, autoregressive loop, sampling, LoadedModel dispatch
 scripts/
@@ -79,9 +82,12 @@ scripts/
 
 Modules are split by responsibility: `json.rs`/`safetensors.rs` only know how to read
 bytes and know nothing about the model; `bpe.rs`/`sp_bpe.rs` only know how to convert
-text<->id for their own family; `model.rs`/`gemma.rs` only know how to run their
-forward pass; `generate.rs` orchestrates everything for the CLI, dispatching to
-whichever family a given `config.json` declares.
+text<->id for their own family; `model.rs`/`gemma.rs`/`qwen2.rs` only know how to run
+their forward pass; `generate.rs` orchestrates everything for the CLI, dispatching to
+whichever family a given `config.json` declares. A piece of math genuinely
+identical across families (e.g. `ops::causal_gqa_attention`, shared by
+Gemma and Qwen2) lives once in `ops.rs` rather than being copied into each
+model's own file.
 
 ## Supported model families
 
@@ -95,6 +101,9 @@ format:
   the first non-GPT-2 architecture: RoPE, RMSNorm, grouped/multi-query
   attention, GeGLU. Gemma 2, 3, 3n and 4 use different config shapes and are rejected
   with an explicit error rather than silently mishandled.
+- [Qwen2/Qwen2.5](docs/models/qwen2.md) (e.g. `Qwen/Qwen2.5-0.5B`, ungated) —
+  closest to Gemma's architecture (RoPE, GQA reuse the same code), but plain
+  RMSNorm, SwiGLU, and q/k/v projection biases that Gemma 1 doesn't have.
 
 See [issue #2](https://github.com/antoniofurone/quern/issues/2) for
 extending the forward pass to further architectures.
@@ -113,7 +122,7 @@ The binary is created at `target/release/quern`.
 cargo test --release
 ```
 
-Most tests are pure unit tests (parsing, numeric ops, the RNG, both BPE
+Most tests are pure unit tests (parsing, numeric ops, the RNG, all three
 pre-tokenizers, safetensors loading across the eager/memory-mapped/sharded/BF16
 paths) and need nothing beyond the repo itself. A few tests exercise real
 model weights — each tokenizer against known token ids, and each family's
@@ -121,6 +130,8 @@ KV cache by checking that running the forward pass token-by-token gives the
 same logits as a single pass over the whole sequence:
 
 - GPT-2's two such tests need `models/distilgpt2` (see below).
+- Qwen2's two such tests need `models/Qwen2.5-0.5B`, ungated, same as
+  `distilgpt2` — no token required, just a download.
 - Gemma's two such tests need `models/gemma-2b`, which is gated (requires an
   HF account that has accepted the license, and a token — see
   [Downloading a model](#downloading-a-model)) and skip themselves with a
@@ -138,6 +149,7 @@ common case of pulling one from Hugging Face:
 ```bash
 python3 scripts/fetch_hf_model.py --repo distilgpt2 --out models/distilgpt2
 python3 scripts/fetch_hf_model.py --repo google/gemma-2b --out models/gemma-2b
+python3 scripts/fetch_hf_model.py --repo Qwen/Qwen2.5-0.5B --out models/Qwen2.5-0.5B
 ```
 
 It fetches whichever of `config.json`, `vocab.json`, `merges.txt`,
@@ -157,7 +169,8 @@ into shell history and `ps` output.
 
 Repos tested: `distilgpt2` (82M parameters, 6 layers), `gpt2` (124M, 12
 layers), `google/gemma-2b` (2.5B, 18 layers, gated, ~5GB of sharded BF16
-weights). Any Hugging Face repo matching a supported architecture should
+weights), `Qwen/Qwen2.5-0.5B` (0.5B, 24 layers, ungated, ~1GB BF16). Any
+Hugging Face repo matching a supported architecture should
 work the same way, since dimensions are read from `config.json` at
 runtime — and so should any other source of weights in that same format,
 HF or not.

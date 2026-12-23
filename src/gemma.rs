@@ -39,7 +39,7 @@
 
 use crate::hw;
 use crate::json;
-use crate::ops::{apply_rope, gelu, matmul_wt, rmsnorm, softmax};
+use crate::ops::{apply_rope, causal_gqa_attention, gelu, matmul_wt, rmsnorm};
 use crate::safetensors::ModelWeights;
 use crate::sp_bpe::SentencePieceBpe;
 use std::fs;
@@ -185,7 +185,6 @@ impl GemmaModel {
         let heads = self.cfg.heads;
         let kv_heads = self.cfg.kv_heads;
         let hd = self.cfg.head_dim;
-        let queries_per_kv = heads / kv_heads;
         let ff = self.cfg.ff;
         let q_dim = heads * hd;
         let kv_dim = kv_heads * hd;
@@ -219,28 +218,7 @@ impl GemmaModel {
             lc.k.extend_from_slice(&k_new);
             lc.v.extend_from_slice(&v_new);
 
-            // Causal attention: every new query sees all cached K/V up to
-            // its own absolute position. Query head `qh` reads KV head
-            // `qh / queries_per_kv` (GQA/MQA grouping, see module docs).
-            let mut att = vec![0f32; tn * q_dim];
-            let scale = 1.0 / (hd as f32).sqrt();
-            for qh in 0..heads {
-                let kvh = qh / queries_per_kv;
-                let qo = qh * hd;
-                let ko = kvh * hd;
-                for i in 0..tn {
-                    let pos = start_pos + i;
-                    let mut sc: Vec<f32> = (0..=pos)
-                        .map(|j| (0..hd).map(|e| q[i * q_dim + qo + e] * lc.k[j * kv_dim + ko + e]).sum::<f32>() * scale)
-                        .collect();
-                    softmax(&mut sc);
-                    for (j, w) in sc.iter().enumerate() {
-                        for e in 0..hd {
-                            att[i * q_dim + qo + e] += w * lc.v[j * kv_dim + ko + e];
-                        }
-                    }
-                }
-            }
+            let att = causal_gqa_attention(&q, &lc.k, &lc.v, tn, heads, kv_heads, hd, start_pos);
             let o_w = self.tensor(&layer.o_w);
             let proj = matmul_wt(&att, &o_w, tn, q_dim, d);
             for i in 0..tn * d {
