@@ -168,6 +168,26 @@ Example:
 ./target/release/quern --model-dir models/distilgpt2 --seed 7 --temp 0.7 --max 40 "The weather today is"
 ```
 
+## Logging
+
+Diagnostics (startup banner, RAM-budget/mmap decisions, generation
+throughput) are structured logs via [`tracing`](https://docs.rs/tracing),
+always written to stderr — stdout is reserved for the generated text itself,
+so piping `quern`'s output (e.g. from a container/job) never mixes the two.
+
+- Level: controlled by the standard `RUST_LOG` env var (e.g. `RUST_LOG=warn`
+  to silence the informational startup/throughput lines). Default `info`.
+- Format: human-readable by default; set `QUERN_LOG_FORMAT=json` for
+  line-delimited JSON, which is what a log aggregator running alongside a
+  container (Docker/Kubernetes log drivers, Cloud Run logging, etc.) wants to
+  index, instead of text meant for a human at a terminal.
+
+Each generation logs a `generation complete` event with a few throughput
+metrics: `prefill_tokens_per_sec`, `decode_tokens_per_sec`, and
+`context_len` — the groundwork for exposing the same numbers over an HTTP
+endpoint once there's a server (see
+[issue #6](https://github.com/antoniofurone/quern/issues/6)).
+
 ## Known limitations and roadmap
 
 Tracked as [GitHub issues](https://github.com/antoniofurone/quern/issues) rather

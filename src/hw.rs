@@ -24,7 +24,7 @@ pub fn ram_budget_bytes(pct: u8) -> u64 {
     let mut sys = match System::new() {
         Ok(sys) => sys,
         Err(_) => {
-            eprintln!("[quern: unable to inspect system RAM; assuming no budget limit]");
+            tracing::warn!("unable to inspect system RAM; assuming no budget limit");
             return u64::MAX;
         }
     };
@@ -33,10 +33,10 @@ pub fn ram_budget_bytes(pct: u8) -> u64 {
 
     let available = match cgroup_available_bytes() {
         Some(cgroup_available) if cgroup_available < host_available => {
-            eprintln!(
-                "[quern: cgroup memory limit detected ({:.0} MB available), tighter than the host's {:.0} MB -- using the cgroup limit]",
-                cgroup_available as f64 / 1e6,
-                host_available as f64 / 1e6
+            tracing::info!(
+                cgroup_available_mb = cgroup_available / 1_000_000,
+                host_available_mb = host_available / 1_000_000,
+                "cgroup memory limit is tighter than the host's; using the cgroup limit"
             );
             cgroup_available
         }
