@@ -6,18 +6,57 @@ use crate::hw;
 use crate::model::Gpt2Model;
 use crate::ops::softmax;
 use crate::rng::Rng;
+use std::collections::HashMap;
 use std::process;
 use std::time::Instant;
 
-/// Samples the next token from the logits. temp <= 0 => greedy (argmax,
-/// deterministic); otherwise softmax with temperature and cumulative-sum sampling.
-fn sample(logits: &[f32], temp: f32, rng: &mut Rng) -> usize {
-    if temp <= 0.0 {
-        return logits.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0;
+/// Sampling controls beyond plain temperature, named after their
+/// OpenAI-API counterparts (`frequency_penalty`, `presence_penalty`,
+/// `top_p`) since an OpenAI-compatible HTTP server is the eventual goal
+/// (issue #6) -- matching those names now means no parameter translation
+/// layer needed later. Each field's "disabled" value matches what that API
+/// uses as its own default, so passing none of these behaves exactly like
+/// before this feature existed.
+struct SamplingParams {
+    temp: f32,
+    top_k: usize,             // 0 = disabled (no restriction)
+    top_p: f32,                // 1.0 = disabled
+    frequency_penalty: f32,    // 0.0 = disabled
+    presence_penalty: f32,     // 0.0 = disabled
+}
+
+/// Samples the next token from the logits.
+///
+/// `counts` holds how many times each token id has already appeared in the
+/// sequence so far (prompt included): `frequency_penalty` subtracts
+/// `frequency_penalty * count` from a token's logit, `presence_penalty`
+/// subtracts a flat amount for any token that appeared at all (count > 0).
+/// Both are applied *before* temperature/top-k/top-p, and apply even in
+/// greedy mode (`temp <= 0`) -- unlike top-k/top-p, which only affect which
+/// token is *sampled* among several candidates, a penalty changes which
+/// token is the single best one, which is exactly what breaks a
+/// deterministic repetition loop.
+///
+/// temp <= 0 => greedy (argmax, deterministic); otherwise softmax with
+/// temperature, then top-k/top-p filtering (see `apply_top_k_top_p`), then
+/// cumulative-sum sampling.
+fn sample(logits: &[f32], params: &SamplingParams, counts: &HashMap<usize, u32>, rng: &mut Rng) -> usize {
+    let mut adjusted: Vec<f32> = logits.to_vec();
+    if params.frequency_penalty != 0.0 || params.presence_penalty != 0.0 {
+        for (&tok, &count) in counts {
+            adjusted[tok] -= params.presence_penalty + params.frequency_penalty * count as f32;
+        }
     }
-    let mut p: Vec<f32> = logits.iter().map(|l| l / temp).collect();
+
+    if params.temp <= 0.0 {
+        return adjusted.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0;
+    }
+
+    let mut p: Vec<f32> = adjusted.iter().map(|l| l / params.temp).collect();
     softmax(&mut p);
-    let mut r = rng.uniform();
+    apply_top_k_top_p(&mut p, params.top_k, params.top_p);
+
+    let mut r = rng.uniform() * p.iter().sum::<f32>();
     for (i, w) in p.iter().enumerate() {
         r -= w;
         if r <= 0.0 {
@@ -27,10 +66,48 @@ fn sample(logits: &[f32], temp: f32, rng: &mut Rng) -> usize {
     p.len() - 1 // fallback for floating-point rounding
 }
 
+/// Restricts a probability distribution to the top-k highest-probability
+/// tokens and/or the smallest nucleus whose cumulative probability reaches
+/// `top_p`, zeroing everything else out (not renormalized here: `sample`'s
+/// cumulative-sum loop already scales its random draw by the remaining
+/// sum, which is equivalent and avoids a second pass over `p`).
+///
+/// Does a single descending sort shared by both filters (`top_k == 0` or
+/// `top_p >= 1.0` disables the respective one) rather than sorting twice,
+/// since vocab-sized sorts aren't free (50257 entries for GPT-2) even
+/// though they're still small next to a forward pass's matmul cost.
+fn apply_top_k_top_p(p: &mut [f32], top_k: usize, top_p: f32) {
+    if (top_k == 0 || top_k >= p.len()) && top_p >= 1.0 {
+        return;
+    }
+    let mut idx: Vec<usize> = (0..p.len()).collect();
+    idx.sort_unstable_by(|&a, &b| p[b].partial_cmp(&p[a]).unwrap());
+
+    let k_cutoff = if top_k > 0 { top_k.min(p.len()) } else { p.len() };
+
+    let mut p_cutoff = p.len();
+    if top_p < 1.0 {
+        let mut cum = 0.0;
+        for (rank, &i) in idx.iter().enumerate() {
+            cum += p[i];
+            if cum >= top_p {
+                p_cutoff = rank + 1;
+                break;
+            }
+        }
+    }
+
+    let cutoff = k_cutoff.min(p_cutoff).max(1); // always keep at least 1 token
+    for &i in &idx[cutoff..] {
+        p[i] = 0.0;
+    }
+}
+
 fn usage() -> ! {
     eprintln!(
         "uso: quern --model-dir DIR [--seed N] [--temp X] [--max N] [--max-ram-pct N]\n\
-         [--threads N] \"prompt\"\n\n\
+         [--threads N] [--top-k N] [--top-p X] [--frequency-penalty X]\n\
+         [--presence-penalty X] \"prompt\"\n\n\
          DIR deve contenere config.json, vocab.json, merges.txt, model.safetensors\n\
          (vedi scripts/fetch_hf_model.py per scaricarli da Hugging Face).\n\n\
          --max-ram-pct N: percentuale (1-100) della RAM disponibile usabile per i pesi\n\
@@ -39,7 +116,18 @@ fn usage() -> ! {
          --threads N: thread usati per parallelizzare matmul. Default 0 (auto:\n\
          min(core rilevati, 4) -- oltre 4-6 thread le prestazioni peggiorano sui\n\
          modelli piccoli, vedi README; con modelli piu' grandi puo' convenire un\n\
-         valore piu' alto)."
+         valore piu' alto).\n\n\
+         --top-k N: limita il campionamento ai primi N token per probabilita'.\n\
+         Default 0 (disattivato). Ignorato con --temp 0 (greedy).\n\n\
+         --top-p X: nucleus sampling, limita al piu' piccolo insieme di token la\n\
+         cui probabilita' cumulata raggiunge X. Default 1.0 (disattivato).\n\
+         Ignorato con --temp 0.\n\n\
+         --frequency-penalty X: penalizza i token gia' generati proporzionalmente\n\
+         a quante volte sono gia' apparsi. Default 0.0 (disattivato). Si applica\n\
+         anche con --temp 0.\n\n\
+         --presence-penalty X: penalizza i token gia' apparsi almeno una volta,\n\
+         indipendentemente da quante volte. Default 0.0 (disattivato). Si applica\n\
+         anche con --temp 0."
     );
     process::exit(1);
 }
@@ -50,6 +138,10 @@ pub fn run(mut args: impl Iterator<Item = String>) {
     let mut max_new = 64usize;
     let mut max_ram_pct = 50u8;
     let mut threads = 0usize;
+    let mut top_k = 0usize;
+    let mut top_p = 1.0f32;
+    let mut frequency_penalty = 0.0f32;
+    let mut presence_penalty = 0.0f32;
     let mut model_dir: Option<String> = None;
     let mut prompt: Option<String> = None;
 
@@ -60,6 +152,10 @@ pub fn run(mut args: impl Iterator<Item = String>) {
             "--max" => max_new = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
             "--max-ram-pct" => max_ram_pct = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
             "--threads" => threads = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
+            "--top-k" => top_k = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
+            "--top-p" => top_p = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
+            "--frequency-penalty" => frequency_penalty = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
+            "--presence-penalty" => presence_penalty = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
             "--model-dir" => model_dir = args.next(),
             _ => prompt = Some(a),
         }
@@ -69,6 +165,7 @@ pub fn run(mut args: impl Iterator<Item = String>) {
     if max_ram_pct == 0 || max_ram_pct > 100 {
         usage();
     }
+    let sampling = SamplingParams { temp, top_k, top_p, frequency_penalty, presence_penalty };
 
     // Auto default is capped, not simply "use every detected core": measured
     // on distilgpt2, matmul throughput peaks around 2-4 threads and then
@@ -103,6 +200,14 @@ pub fn run(mut args: impl Iterator<Item = String>) {
     let mut rng = Rng::new(seed);
     let mut cache = model.new_cache();
 
+    // Seeded from the prompt, then updated as each token is generated: how
+    // many times each token id has appeared in the sequence so far, for
+    // --frequency-penalty/--presence-penalty (see `sample`).
+    let mut counts: HashMap<usize, u32> = HashMap::new();
+    for &t in &toks {
+        *counts.entry(t).or_insert(0) += 1;
+    }
+
     // `window` mirrors exactly what's in `cache`: cache position i holds the
     // K/V of window[i]. `toks` instead is the full output (prompt +
     // generated), never truncated, used only to decode the final text.
@@ -123,11 +228,12 @@ pub fn run(mut args: impl Iterator<Item = String>) {
     // loses visibility into the oldest half of the discarded context.
     let decode_start = Instant::now();
     for i in 0..max_new {
-        let next = sample(&logits, temp, &mut rng);
+        let next = sample(&logits, &sampling, &counts, &mut rng);
         if next as u32 == model.cfg.eos_token_id {
             break;
         }
         toks.push(next);
+        *counts.entry(next).or_insert(0) += 1;
         if i + 1 == max_new {
             break;
         }
@@ -158,4 +264,95 @@ pub fn run(mut args: impl Iterator<Item = String>) {
         "generation complete"
     );
     println!("{}", bpe.decode(&generated));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn default_params(temp: f32) -> SamplingParams {
+        SamplingParams { temp, top_k: 0, top_p: 1.0, frequency_penalty: 0.0, presence_penalty: 0.0 }
+    }
+
+    #[test]
+    fn top_k_top_p_disabled_is_a_no_op() {
+        let mut p = vec![0.5, 0.3, 0.2];
+        apply_top_k_top_p(&mut p, 0, 1.0);
+        assert_eq!(p, vec![0.5, 0.3, 0.2]);
+    }
+
+    #[test]
+    fn top_k_keeps_only_the_k_highest() {
+        let mut p = vec![0.1, 0.4, 0.2, 0.3];
+        apply_top_k_top_p(&mut p, 2, 1.0);
+        // Indices 1 (0.4) and 3 (0.3) are the two highest; the rest zeroed.
+        assert_eq!(p, vec![0.0, 0.4, 0.0, 0.3]);
+    }
+
+    #[test]
+    fn top_p_keeps_smallest_prefix_reaching_the_cumulative_threshold() {
+        let mut p = vec![0.5, 0.3, 0.15, 0.05];
+        // 0.5 alone is below 0.6; 0.5+0.3=0.8 clears it, so only those two survive.
+        apply_top_k_top_p(&mut p, 0, 0.6);
+        assert_eq!(p, vec![0.5, 0.3, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn top_k_and_top_p_combine_to_the_stricter_cutoff() {
+        let mut p = vec![0.4, 0.3, 0.2, 0.1];
+        // top_k=3 alone would keep 3 entries; top_p=0.5 alone would keep 2
+        // (0.4+0.3=0.7 >= 0.5 already after the first two). The stricter
+        // (smaller) cutoff wins: only the top 2 survive.
+        apply_top_k_top_p(&mut p, 3, 0.5);
+        assert_eq!(p, vec![0.4, 0.3, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn top_k_top_p_always_keeps_at_least_one_token() {
+        let mut p = vec![0.6, 0.4];
+        // An unreasonably small top_p shouldn't zero out everything.
+        apply_top_k_top_p(&mut p, 0, 0.01);
+        assert_eq!(p, vec![0.6, 0.0]);
+    }
+
+    #[test]
+    fn frequency_penalty_can_flip_the_greedy_choice() {
+        // Token 0 has the highest logit, but has already appeared 10 times;
+        // a strong enough frequency_penalty should make token 1 win instead.
+        let logits = vec![10.0, 9.0, 0.0];
+        let mut counts = HashMap::new();
+        counts.insert(0usize, 10u32);
+        let mut params = default_params(0.0);
+        params.frequency_penalty = 0.5; // 10 * 0.5 = 5.0 penalty, enough to flip
+        let mut rng = Rng::new(1);
+        assert_eq!(sample(&logits, &params, &counts, &mut rng), 1);
+    }
+
+    #[test]
+    fn presence_penalty_is_flat_regardless_of_count() {
+        // Token 0 is ahead by only 0.5; presence_penalty is a flat
+        // deduction for having appeared at all, independent of how many
+        // times -- a count of 1 and a count of 100 should flip it the same.
+        let logits = vec![10.0, 9.5];
+        let mut params = default_params(0.0);
+        params.presence_penalty = 1.0;
+        let mut rng = Rng::new(1);
+
+        let mut counts_once = HashMap::new();
+        counts_once.insert(0usize, 1u32);
+        assert_eq!(sample(&logits, &params, &counts_once, &mut rng), 1);
+
+        let mut counts_many = HashMap::new();
+        counts_many.insert(0usize, 100u32);
+        assert_eq!(sample(&logits, &params, &counts_many, &mut rng), 1);
+    }
+
+    #[test]
+    fn no_penalty_configured_does_not_touch_logits() {
+        let logits = vec![1.0, 5.0, 2.0];
+        let counts = HashMap::new();
+        let params = default_params(0.0);
+        let mut rng = Rng::new(1);
+        assert_eq!(sample(&logits, &params, &counts, &mut rng), 1);
+    }
 }

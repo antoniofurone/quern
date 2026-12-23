@@ -139,7 +139,8 @@ weights in that same format, HF or not.
 ### Options
 
 ```bash
-quern --model-dir DIR [--seed N] [--temp X] [--max N] [--max-ram-pct N] [--threads N] "prompt"
+quern --model-dir DIR [--seed N] [--temp X] [--max N] [--max-ram-pct N] [--threads N]
+      [--top-k N] [--top-p X] [--frequency-penalty X] [--presence-penalty X] "prompt"
 ```
 
 - `--model-dir DIR`: folder with `config.json`, `vocab.json`, `merges.txt`,
@@ -161,6 +162,25 @@ quern --model-dir DIR [--seed N] [--temp X] [--max N] [--max-ram-pct N] [--threa
   peaks around 2-4 threads and then *drops* with more, once per-call dispatch
   overhead outweighs the actual work; bigger models may benefit from a higher
   value, worth trying explicitly).
+- `--top-k N`: restricts sampling to the `N` highest-probability tokens.
+  Default `0` (disabled). Has no effect with `--temp 0` (greedy already
+  picks the single best token, which is always inside any top-k).
+- `--top-p X`: nucleus sampling — restricts sampling to the smallest set of
+  tokens whose cumulative probability reaches `X`. Default `1.0` (disabled).
+  Also has no effect with `--temp 0`. Combinable with `--top-k`: whichever
+  of the two ends up stricter (keeps fewer tokens) wins.
+- `--frequency-penalty X`: subtracts `X * (times already generated)` from a
+  token's logit, discouraging tokens proportionally to how often they've
+  already appeared (prompt included). Default `0.0` (disabled). Named after
+  and with the same sign convention as OpenAI's API parameter of the same
+  name, since that's the eventual HTTP API shape (see
+  [issue #6](https://github.com/antoniofurone/quern/issues/6)). Unlike
+  top-k/top-p, this applies even with `--temp 0`, since it can change which
+  token is the single best one — useful to break a deterministic repetition
+  loop.
+- `--presence-penalty X`: subtracts a flat `X` from a token's logit if it
+  has appeared at all (regardless of how many times). Default `0.0`
+  (disabled). Also applies with `--temp 0`, same reasoning as above.
 
 Example:
 
