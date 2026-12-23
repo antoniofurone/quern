@@ -2,6 +2,7 @@
 //! ...) in `model.safetensors` format.
 //!
 //!   quern --model-dir models/distilgpt2 "hello"
+//!   quern models list
 //!
 //! See the README for how to download a model and the full pipeline
 //! (BPE tokenization -> forward -> sampling).
@@ -11,6 +12,7 @@ mod generate;
 mod hw;
 mod json;
 mod model;
+mod models;
 mod ops;
 mod rng;
 mod safetensors;
@@ -37,6 +39,11 @@ fn init_logging() {
 
 fn main() {
     init_logging();
-    let args = env::args().skip(1);
-    generate::run(args);
+    let mut args = env::args().skip(1).peekable();
+    if args.peek().map(|a| a.as_str()) == Some("models") {
+        args.next();
+        models::run(args);
+    } else {
+        generate::run(args);
+    }
 }
