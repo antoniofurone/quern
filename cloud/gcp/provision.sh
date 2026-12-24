@@ -91,7 +91,7 @@ echo "Creating instance $INSTANCE_NAME..." >&2
 gcloud compute instances create "$INSTANCE_NAME" --project "$PROJECT" --zone "$ZONE" \
   --machine-type "$MACHINE_TYPE" \
   --accelerator="$ACCELERATOR" \
-  --maintenance-policy=TERMINATE --restart-on-failure=false \
+  --maintenance-policy=TERMINATE --no-restart-on-failure \
   --image-family "$IMAGE_FAMILY" --image-project "$IMAGE_PROJECT" \
   --boot-disk-size=60GB --boot-disk-type=pd-balanced \
   --tags="$NETWORK_TAG" \

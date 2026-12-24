@@ -46,13 +46,46 @@ along the way are harmless, cost nothing idle, and are reused
 automatically once the quota clears.
 
 Rather than wait on that review with no fixed ETA, `cloud/gcp/` was set
-up as a second, independent path to the same check -- see its own
-"Result" entry below.
+up as a second, independent path to the same check -- see "Blocker (GCP
+path)" below, which hit the same kind of wall.
+
+## Blocker (GCP path)
+
+Same root cause as AWS, surfaced very differently at first: four
+`gcloud compute instances create` attempts across three
+`europe-west1` zones (T4) and `europe-west4-a` (T4) all failed with
+`ZONE_RESOURCE_POOL_EXHAUSTED`, and a fifth attempt with an L4 GPU
+instead (`g2-standard-4` + `nvidia-l4` in `europe-west1-b`) failed the
+same way. That error message reads like a capacity problem, but
+`gcloud compute project-info describe --project aichemy-dev-01` showed
+the real cause: this project's `GPUS_ALL_REGIONS` quota is `0` --
+GCP's generic "zone exhausted" message was masking a project-level
+quota of zero, the same underlying problem AWS reported much more
+plainly. A quota increase request (to 2 GPUs, enough for one) was
+submitted via the Cloud Quotas API on 2026-12-24 (`POST
+.../locations/global/quotaPreferences?quotaPreferenceId=quern-gpus-all-regions-2`,
+quota id `GPUS-ALL-REGIONS-per-project`, service
+`compute.googleapis.com`), status `reconciling` as of this writing.
+Check it with:
+
+```bash
+gcloud alpha quota preferences describe quern-gpus-all-regions-2 \
+  --project aichemy-dev-01 2>/dev/null || \
+curl -s -H "Authorization: Bearer $(gcloud auth print-access-token)" \
+  -H "X-Goog-User-Project: aichemy-dev-01" \
+  "https://cloudquotas.googleapis.com/v1/projects/aichemy-dev-01/locations/global/quotaPreferences/quern-gpus-all-regions-2"
+```
+
+No instance has run and no cost has been incurred on the GCP side
+either -- every `instances create` call failed before anything billable
+existed. The firewall rule it created along the way is harmless, costs
+nothing idle, and is reused automatically once the quota clears.
 
 ## Result (GCP path)
 
-_(to fill in once `cloud/gcp/run_gpu_qualification.sh` actually runs
-against `gpu-offload-cudarc` -- or `main`, if PR #74 has merged by then)_
+_(to fill in once the quota above clears and
+`cloud/gcp/run_gpu_qualification.sh` actually runs against
+`gpu-offload-cudarc` -- or `main`, if PR #74 has merged by then)_
 
 - Date:
 - Instance: `n1-standard-4` + `nvidia-tesla-t4`, `europe-west1`, image family:
