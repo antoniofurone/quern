@@ -10,16 +10,27 @@ A pure inference engine for LLMs in `model.safetensors` format. No training: it
 loads already-trained weights and generates text. The weights can come from
 anywhere (Hugging Face, a private registry, your own fine-tune, ...) — all
 that matters is that they match a supported architecture and file format; the
-bundled download script just happens to target Hugging Face today. Designed
-to stay readable and to run even on low-powered machines (CPU, no ML
-framework, no GPU required).
+bundled download script just happens to target Hugging Face today.
+
+It started as a small, readable, CPU-only engine — no ML framework, no GPU,
+runnable on a low-powered machine — and that's still true today, still the
+right fit for local development and for actually reading and understanding
+how inference works rather than only running it as a black box. The
+direction now (see "Goals and non-goals" below) is to grow that same
+readable engine into a real, internally-hosted alternative to
+vLLM/TGI/llama.cpp-with-CUDA, for larger and more modern models — including
+Mixture-of-Experts ones — on hardware a company actually controls: not a
+rewrite that trades the readability away, an extension of it.
+
 GPT-2 (`gpt2`, `distilgpt2`, `gpt2-medium`, ...), Gemma (1st generation,
 e.g. `google/gemma-2b`), Qwen2/Qwen2.5 (e.g. `Qwen/Qwen2.5-0.5B`),
 Llama 3.2 (e.g. `meta-llama/Llama-3.2-1B`) and Qwen3's dense sizes (e.g.
-`Qwen/Qwen3-0.6B`) are the model families it supports today, not the only
-ones planned — see
-[issue #2](https://github.com/antoniofurone/quern/issues/2) for extending the
-forward pass to other architectures.
+`Qwen/Qwen3-0.6B`) are the model families it supports today — all dense,
+all CPU so far — not the only ones planned: see
+[issue #2](https://github.com/antoniofurone/quern/issues/2) for extending
+the forward pass to other dense architectures and
+[issue #65](https://github.com/antoniofurone/quern/issues/65) for
+Mixture-of-Experts support.
 
 The name comes from the hand quern: a simple mechanism that still grinds the grain
 all the way through.
