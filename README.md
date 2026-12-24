@@ -53,10 +53,51 @@ tracked in [issue #2](https://github.com/antoniofurone/quern/issues/2) —
 Gemma was the first one built this way, reusing `ops::gelu` and the
 weight-loading/KV-cache/sampling infrastructure but with its own forward
 pass), no reuse as a dependency by other projects, no inherited
-quantization/GGUF ecosystem. The roadmap reflects the same priority —
-maturing the one existing path (lazy weight loading, hardware self-tuning)
-before widening it to more architectures, and the HTTP API server
-deliberately last.
+quantization/GGUF ecosystem. The roadmap reflected the same priority at
+first — maturing the one existing path (lazy weight loading, hardware
+self-tuning) before widening it to more architectures, and the HTTP API
+server deliberately last — and that ordering is done: chat templates,
+tool calling, the API server, its multi-turn support and concurrent
+request serving have all landed (see "HTTP API server" below). The same
+readability-first trade now serves the longer-term goal in the next
+section, not just this project's own pace.
+
+## Goals and non-goals
+
+`quern` is not meant to be exposed as a public-facing API. The target
+deployment is internal: a local machine, or hardware a company already
+controls (on-prem, or its own cloud landing zone) — no multi-tenant auth,
+rate limiting, or public-internet hardening is planned, because none of
+that is the problem this project is solving.
+
+Within that boundary, the goal is to become a genuine alternative to
+[vLLM](https://github.com/vllm-project/vllm),
+[TGI](https://github.com/huggingface/text-generation-inference) or
+[llama.cpp](https://github.com/ggml-org/llama.cpp) built with CUDA — for
+hosting modern models, including Mixture-of-Experts ones, on
+capable (GPU-equipped) hardware. Not only for real internal/enterprise
+serving: the same "depth over breadth" design above, where each
+architecture's forward pass reads top to bottom with nothing hidden
+behind a generic tensor abstraction, makes `quern` a deliberately
+didactic engine too — a place to actually read and understand how
+inference works, not only to run it as a black box. Both uses matter
+equally; neither is a fallback for the other.
+
+Concretely, the path there: a real GPU offload path (not just hardware
+*detection*, see [issue #61](https://github.com/antoniofurone/quern/issues/61)),
+MoE architecture support, starting from Qwen3's own MoE variants (see
+[issue #65](https://github.com/antoniofurone/quern/issues/65)), true
+continuous/dynamic batching (see
+[issue #64](https://github.com/antoniofurone/quern/issues/64)), and
+prefix/prompt caching across requests (see
+[issue #21](https://github.com/antoniofurone/quern/issues/21)). None of
+this is testable on the small machine this project is developed on day to
+day — day-to-day development (small models, 0.5B–1B, unit tests, `--chat`
+smoke tests) stays local; qualifying anything bigger moves to rented or
+company cloud hardware, run unattended via a scripted test battery (see
+[issue #66](https://github.com/antoniofurone/quern/issues/66)) rather
+than the one-off manual `curl`/CLI runs used so far, so billed time goes
+to the model actually running, not to deciding the next command.
 
 ## Project structure
 
@@ -558,26 +599,39 @@ endpoint once there's a server (see
 ## Known limitations and roadmap
 
 Tracked as [GitHub issues](https://github.com/antoniofurone/quern/issues) rather
-than here, so they can be prioritized and closed independently: support for
-model families beyond GPT-2/Gemma 1/Qwen2/Llama 3.2/Qwen3 (Gemma 2, 3, 3n and
-4 included), `pytorch_model.bin` support, a real GPU offload path (issue
-#61 — today every matmul runs on CPU regardless of what hardware is
-detected) and an int8×int8 matmul kernel (f32 SIMD and int8 weight-only
-quantization have landed, see the `--threads`/`--quantize` notes above),
-and stateless/horizontal scaling. Chat template execution
-(`--chat`/`--system`/`--no-think`), tool/function-call rendering+detection
-(`--tools`), a minimal OpenAI-compatible HTTP API server (`quern serve`),
-that server's full multi-turn conversation support (issue #60), and
-concurrent request serving (issue #20 — multiple requests now genuinely
-run in parallel, each on its own thread; see "HTTP API server" above for
-the measured throughput/latency tradeoff) have all landed, in that order,
-as the successive prerequisites for actually using `quern` as an
+than here, so they can be prioritized and closed independently. Chat
+template execution (`--chat`/`--system`/`--no-think`),
+tool/function-call rendering+detection (`--tools`), a minimal
+OpenAI-compatible HTTP API server (`quern serve`), that server's full
+multi-turn conversation support (issue #60), and concurrent request
+serving (issue #20 — multiple requests now genuinely run in parallel,
+each on its own thread; see "HTTP API server" above for the measured
+throughput/latency tradeoff) have all landed, in that order, as the
+successive prerequisites for actually using `quern` as an
 agent-framework backend — `quern` itself still never executes a tool on
-its own, only renders/detects one. Still open from #20's own scope: true
-continuous/dynamic batching (merging several sequences into one batched
+its own, only renders/detects one.
+
+What's next is now driven by the "Goals and non-goals" section above
+(becoming a real alternative to vLLM/TGI/llama.cpp-with-CUDA for
+internal/educational use, not a public API): a real GPU offload path
+(issue #61 — today every matmul runs on CPU regardless of what hardware
+is detected), MoE architecture support starting from Qwen3's own MoE
+variants (issue #65), true continuous/dynamic batching (issue #64, split
+off from #20's own "ideally" — merging several sequences into one batched
 matmul, a materially bigger change to `model.rs`/`ops.rs`'s forward pass
-than running existing separate forward passes concurrently was) and
-prefix/prompt caching across requests (issue #21) are next.
+than running existing separate forward passes concurrently was), and
+prefix/prompt caching across requests (issue #21). A scripted
+correctness/behavior test battery for qualifying any of this on real
+checkpoints and rented/company hardware, not just one-off manual runs, is
+tracked separately (issue #66; distinct from issue #42's throughput-only
+benchmark, already done). Also still open, independent of the above:
+support for dense model families beyond GPT-2/Gemma 1/Qwen2/Llama
+3.2/Qwen3 (Gemma 2, 3, 3n and 4 included — see issue #2),
+`pytorch_model.bin` support, an int8×int8 matmul kernel (f32 SIMD and
+int8 weight-only quantization have landed, see the `--threads`/`--quantize`
+notes above), and deploying `quern` itself as a stateless, horizontally
+scalable service (a container image, running behind a load balancer) —
+not yet its own tracked issue, mentioned here so the gap isn't lost.
 
 ## License
 
