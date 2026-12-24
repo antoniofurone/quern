@@ -7,30 +7,25 @@
 </p>
 
 A pure inference engine for LLMs in `model.safetensors` format. No training: it
-loads already-trained weights and generates text. The weights can come from
-anywhere (Hugging Face, a private registry, your own fine-tune, ...) — all
-that matters is that they match a supported architecture and file format; the
-bundled download script just happens to target Hugging Face today.
+loads already-trained weights and generates text, from anywhere the weights
+come from (Hugging Face, a private registry, your own fine-tune) as long as
+they match a supported architecture and file format.
 
-It started as a small, readable, CPU-only engine — no ML framework, no GPU,
-runnable on a low-powered machine — and that's still true today, still the
-right fit for local development and for actually reading and understanding
-how inference works rather than only running it as a black box. The
-direction now (see "Goals and non-goals" below) is to grow that same
-readable engine into a real, internally-hosted alternative to
-vLLM/TGI/llama.cpp-with-CUDA, for larger and more modern models — including
-Mixture-of-Experts ones — on hardware a company actually controls: not a
-rewrite that trades the readability away, an extension of it.
+`quern` started small — a readable, CPU-only engine, no ML framework, no
+GPU, built to run on ordinary hardware. That's still true for the sizes it
+supports today (GPT-2, Gemma 1, Qwen2/Qwen2.5, Llama 3.2, Qwen3's dense
+sizes — see [issue #2](https://github.com/antoniofurone/quern/issues/2)
+for more architectures), and it's still the right way to develop against
+and to actually learn how inference works end to end.
 
-GPT-2 (`gpt2`, `distilgpt2`, `gpt2-medium`, ...), Gemma (1st generation,
-e.g. `google/gemma-2b`), Qwen2/Qwen2.5 (e.g. `Qwen/Qwen2.5-0.5B`),
-Llama 3.2 (e.g. `meta-llama/Llama-3.2-1B`) and Qwen3's dense sizes (e.g.
-`Qwen/Qwen3-0.6B`) are the model families it supports today — all dense,
-all CPU so far — not the only ones planned: see
-[issue #2](https://github.com/antoniofurone/quern/issues/2) for extending
-the forward pass to other dense architectures and
-[issue #65](https://github.com/antoniofurone/quern/issues/65) for
-Mixture-of-Experts support.
+The target now is bigger: an **internally-hosted alternative to vLLM, TGI
+or llama.cpp built with CUDA** — real GPU acceleration, Mixture-of-Experts
+models ([issue #65](https://github.com/antoniofurone/quern/issues/65)),
+continuous batching
+([issue #64](https://github.com/antoniofurone/quern/issues/64)), prefix
+caching ([issue #21](https://github.com/antoniofurone/quern/issues/21)) —
+for hardware a company already controls, never as a public-facing API. See
+"Goals and non-goals" below.
 
 The name comes from the hand quern: a simple mechanism that still grinds the grain
 all the way through.
@@ -39,76 +34,61 @@ all the way through.
 
 Frameworks like [candle](https://github.com/huggingface/candle),
 [burn](https://github.com/tracel-ai/burn) or
-[mistral.rs](https://github.com/EricLBuehler/mistral.rs) aim to run many
-architectures on many backends (CPU/CUDA/Metal/WASM) through a shared
-generic `Tensor` abstraction. That's the right design for a reusable
-library — but it means understanding what actually happens for one specific
-model on one specific backend requires tracing through that abstraction's
-dispatch.
+[mistral.rs](https://github.com/EricLBuehler/mistral.rs) run many
+architectures on many backends through one shared, generic `Tensor`
+abstraction — the right design for a reusable library, but understanding
+one specific model on one specific backend means tracing through that
+abstraction's dispatch first. Production serving engines (vLLM, TGI,
+llama.cpp) solve a different problem — many requests, fast — by optimizing
+the whole system, which buries any one model's forward pass under a
+scheduler, a batching engine, kernel dispatch.
 
-`quern` makes the opposite trade: each architecture gets its own direct
-forward pass (`model.rs` for GPT-2, `gemma.rs` for Gemma) instead of a shared
-generic one. `ops::matmul`/`layernorm`/`softmax`/`gelu` (GPT-2) and
-`ops::matmul_wt`/`rmsnorm`/`apply_rope` (Gemma) operate on plain `Vec<f32>`
-with explicit shapes, no generic tensor type, no trait dispatch. Each
-model's forward pass reads top to bottom as the literal sequence of
-operations on its real weights — nothing is hidden behind an abstraction
-that also has to support every other architecture this engine implements.
-
-This isn't just aesthetics: it's why the CPU-thread dispatch bug (rayon
-re-entered once per row instead of once per call, see the matmul history)
-was easy to find and fix — `matmul` is ~30 literal lines, not a generic
-tensor-ops layer with backend dispatch to unwind first. The cost is real:
-no out-of-the-box support for new architectures (each one is bespoke work,
-tracked in [issue #2](https://github.com/antoniofurone/quern/issues/2) —
-Gemma was the first one built this way, reusing `ops::gelu` and the
-weight-loading/KV-cache/sampling infrastructure but with its own forward
-pass), no reuse as a dependency by other projects, no inherited
-quantization/GGUF ecosystem. The roadmap reflected the same priority at
-first — maturing the one existing path (lazy weight loading, hardware
-self-tuning) before widening it to more architectures, and the HTTP API
-server deliberately last — and that ordering is done: chat templates,
-tool calling, the API server, its multi-turn support and concurrent
-request serving have all landed (see "HTTP API server" below). The same
-readability-first trade now serves the longer-term goal in the next
-section, not just this project's own pace.
+`quern` takes the opposite trade on both fronts: each architecture gets its
+own direct forward pass (`model.rs` for GPT-2, `gemma.rs` for Gemma, ...),
+plain `Vec<f32>` with explicit shapes, no generic tensor type, no trait
+dispatch. Each forward pass reads top to bottom as the literal sequence of
+operations on its real weights. This isn't just aesthetics: it's why the
+CPU-thread dispatch bug (rayon re-entered once per row instead of once per
+call) was easy to find and fix — `matmul` is ~30 literal lines, not a
+generic tensor-ops layer to unwind first. The cost is real — no
+out-of-the-box support for new architectures, no reuse as a library
+dependency, no inherited GGUF/quantization ecosystem — and it's the trade
+`quern` keeps making even while chasing GPU offload, MoE and batching:
+those get built the same way, one readable piece at a time, not by
+dropping someone else's opaque engine underneath.
 
 ## Goals and non-goals
 
-`quern` is not meant to be exposed as a public-facing API. The target
-deployment is internal: a local machine, or hardware a company already
-controls (on-prem, or its own cloud landing zone) — no multi-tenant auth,
-rate limiting, or public-internet hardening is planned, because none of
-that is the problem this project is solving.
+Internal use only, never a public-facing API. The target deployment is
+hardware a company already controls — a workstation, on-prem servers, or
+its own cloud landing zone — so no multi-tenant auth, rate limiting, or
+public-internet hardening is planned: that isn't the problem this project
+solves.
 
-Within that boundary, the goal is to become a genuine alternative to
+Within that boundary: become a real alternative to
 [vLLM](https://github.com/vllm-project/vllm),
 [TGI](https://github.com/huggingface/text-generation-inference) or
-[llama.cpp](https://github.com/ggml-org/llama.cpp) built with CUDA — for
-hosting modern models, including Mixture-of-Experts ones, on
-capable (GPU-equipped) hardware. Not only for real internal/enterprise
-serving: the same "depth over breadth" design above, where each
-architecture's forward pass reads top to bottom with nothing hidden
-behind a generic tensor abstraction, makes `quern` a deliberately
-didactic engine too — a place to actually read and understand how
-inference works, not only to run it as a black box. Both uses matter
-equally; neither is a fallback for the other.
+[llama.cpp](https://github.com/ggml-org/llama.cpp) built with CUDA, able
+to host modern models — Mixture-of-Experts included — on capable hardware.
+For two audiences equally: teams who need to actually run those models
+internally, and anyone who wants to read a serious inference engine end to
+end instead of treating one as a black box.
 
-Concretely, the path there: a real GPU offload path (not just hardware
-*detection*, see [issue #61](https://github.com/antoniofurone/quern/issues/61)),
-MoE architecture support, starting from Qwen3's own MoE variants (see
-[issue #65](https://github.com/antoniofurone/quern/issues/65)), true
-continuous/dynamic batching (see
-[issue #64](https://github.com/antoniofurone/quern/issues/64)), and
-prefix/prompt caching across requests (see
-[issue #21](https://github.com/antoniofurone/quern/issues/21)). None of
-this is testable on the small machine this project is developed on day to
-day — day-to-day development (small models, 0.5B–1B, unit tests, `--chat`
-smoke tests) stays local; qualifying anything bigger moves to rented or
-company cloud hardware, run unattended via a scripted test battery (see
-[issue #66](https://github.com/antoniofurone/quern/issues/66)) rather
-than the one-off manual `curl`/CLI runs used so far, so billed time goes
-to the model actually running, not to deciding the next command.
+The concrete steps: a real GPU offload path, not just hardware *detection*
+([issue #61](https://github.com/antoniofurone/quern/issues/61)), MoE
+support starting from Qwen3's own MoE variants
+([issue #65](https://github.com/antoniofurone/quern/issues/65)), true
+continuous/dynamic batching
+([issue #64](https://github.com/antoniofurone/quern/issues/64)), and
+prefix/prompt caching across requests
+([issue #21](https://github.com/antoniofurone/quern/issues/21)). None of
+it is testable on the small machine `quern` is developed on day to day —
+day-to-day work (small models, 0.5B–1B, unit tests, `--chat` smoke tests)
+stays local; qualifying anything bigger moves to rented or company cloud
+hardware, run unattended via a scripted test battery
+([issue #66](https://github.com/antoniofurone/quern/issues/66)) rather
+than the one-off manual runs used so far, so billed time goes to the model
+actually running, not to deciding the next command.
 
 ## Project structure
 
