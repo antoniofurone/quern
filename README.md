@@ -247,6 +247,12 @@ reasoning models only); `--quantize`/`--threads` are forwarded to
 `quern serve` unchanged. Run `python3 scripts/qualify.py --help` for the
 full list of options.
 
+Provisioning and tearing down that rented hardware itself is scripted
+too, not done by hand against a cloud console under time pressure: see
+`cloud/aws/` (currently just issue #61's GPU correctness check, the first
+thing this project actually needed real cloud hardware for — see
+`docs/benchmarks/` for recorded results).
+
 ## Downloading a model
 
 `quern` itself doesn't care where a model directory comes from — it only needs
