@@ -26,7 +26,7 @@ use std::time::Instant;
 /// named. Adding a family means adding one variant here and one match arm
 /// per method -- not touching the generation loop in `run`, which only
 /// ever calls through this enum.
-enum LoadedModel {
+pub(crate) enum LoadedModel {
     Gpt2(Gpt2Model, Bpe),
     Gemma(GemmaModel, SentencePieceBpe),
     Qwen2(Qwen2Model, Bpe),
@@ -51,7 +51,7 @@ impl LoadedModel {
     /// project's behavior before any other family existed (and GPT-2's
     /// own HF checkpoints do always set it, so this only matters for a
     /// hand-written `config.json` missing the field entirely).
-    fn load(dir: &str, max_ram_pct: u8, quantize: bool) -> Result<LoadedModel, String> {
+    pub(crate) fn load(dir: &str, max_ram_pct: u8, quantize: bool) -> Result<LoadedModel, String> {
         let config_path = format!("{}/config.json", dir.trim_end_matches('/'));
         let config_src = fs::read_to_string(&config_path).map_err(|e| format!("{config_path}: {e}"))?;
         let config = json::parse(&config_src)?;
@@ -104,7 +104,7 @@ impl LoadedModel {
     /// `encode`'s unconditional prepend would double it. Identical to
     /// `encode` for every family that doesn't auto-prepend anything
     /// (Gpt2/Qwen2/Qwen3/Gemma all pass `text` straight through either way).
-    fn encode_chat(&self, text: &str) -> Vec<usize> {
+    pub(crate) fn encode_chat(&self, text: &str) -> Vec<usize> {
         match self {
             LoadedModel::Gpt2(_, bpe) => bpe.encode_no_bos(text).into_iter().map(|t| t as usize).collect(),
             LoadedModel::Gemma(_, t) => t.encode(text).into_iter().map(|t| t as usize).collect(),
@@ -120,7 +120,7 @@ impl LoadedModel {
     /// `SentencePieceBpe` has no equivalent lookup today -- out of scope
     /// for #54, which only covers Qwen2/Qwen3/Llama 3) and whenever the
     /// text isn't a token this model's vocabulary actually has.
-    fn token_id_for(&self, text: &str) -> Option<u32> {
+    pub(crate) fn token_id_for(&self, text: &str) -> Option<u32> {
         match self {
             LoadedModel::Gpt2(_, bpe) => bpe.token_to_id(text),
             LoadedModel::Gemma(_, _) => None,
@@ -150,7 +150,7 @@ impl LoadedModel {
         }
     }
 
-    fn eos_token_id(&self) -> u32 {
+    pub(crate) fn eos_token_id(&self) -> u32 {
         match self {
             LoadedModel::Gpt2(m, _) => m.cfg.eos_token_id,
             LoadedModel::Gemma(m, _) => m.cfg.eos_token_id,
@@ -185,7 +185,7 @@ impl LoadedModel {
         }
     }
 
-    fn log_loaded(&self) {
+    pub(crate) fn log_loaded(&self) {
         match self {
             LoadedModel::Gpt2(m, _) => {
                 tracing::info!(family = "gpt2", layers = m.cfg.layers, d = m.cfg.d, heads = m.cfg.heads, vocab = m.cfg.vocab, ctx = m.cfg.ctx, "model loaded")
@@ -241,12 +241,12 @@ impl LoadedModel {
 /// layer needed later. Each field's "disabled" value matches what that API
 /// uses as its own default, so passing none of these behaves exactly like
 /// before this feature existed.
-struct SamplingParams {
-    temp: f32,
-    top_k: usize,             // 0 = disabled (no restriction)
-    top_p: f32,                // 1.0 = disabled
-    frequency_penalty: f32,    // 0.0 = disabled
-    presence_penalty: f32,     // 0.0 = disabled
+pub(crate) struct SamplingParams {
+    pub(crate) temp: f32,
+    pub(crate) top_k: usize,             // 0 = disabled (no restriction)
+    pub(crate) top_p: f32,                // 1.0 = disabled
+    pub(crate) frequency_penalty: f32,    // 0.0 = disabled
+    pub(crate) presence_penalty: f32,     // 0.0 = disabled
 }
 
 /// Samples the next token from the logits.
@@ -514,6 +514,60 @@ pub fn run(mut args: impl Iterator<Item = String>) {
     if toks.is_empty() {
         toks = model.encode(" ");
     }
+
+    let stdout = std::io::stdout();
+    let req = CompletionRequest { toks, stop_id, tool_stop_id, seed, max_new, sampling: &sampling, detect_tools: tools.is_some() };
+    complete(&model, req, |chunk| {
+        print!("{chunk}");
+        stdout.lock().flush().ok();
+    });
+    println!();
+}
+
+/// The result of one autoregressive run: `text` is the full decoded
+/// generation (not including the prompt), `finish_reason` mirrors the
+/// OpenAI API's own values (`"stop"`: hit the real stop token; `"length"`:
+/// hit `max_new` first; `"tool_calls"`: hit the family's tool-call-turn
+/// stop token, see `tool_stop_id` below) so the HTTP server (issue #6) can
+/// report it without a translation layer, and `tool_call` is whatever
+/// `chat::detect_tool_call` found in `text`, if `detect_tools` was set.
+pub(crate) struct CompletionResult {
+    pub(crate) text: String,
+    pub(crate) finish_reason: &'static str,
+    pub(crate) tool_call: Option<chat::ToolCall>,
+    pub(crate) prompt_tokens: usize,
+    pub(crate) completion_tokens: usize,
+}
+
+/// Everything `complete` needs besides the model itself and the streaming
+/// callback -- bundled into one struct (rather than passed as several
+/// arguments) mainly to keep `complete`'s signature from growing every
+/// time a new control knob is added; the CLI and the HTTP server
+/// (`server.rs`, issue #6) each build one of these from their own input
+/// (argv vs. a JSON request body) and otherwise call `complete` the same
+/// way.
+pub(crate) struct CompletionRequest<'a> {
+    pub(crate) toks: Vec<usize>,
+    pub(crate) stop_id: u32,
+    pub(crate) tool_stop_id: Option<u32>,
+    pub(crate) seed: u64,
+    pub(crate) max_new: usize,
+    pub(crate) sampling: &'a SamplingParams,
+    pub(crate) detect_tools: bool,
+}
+
+/// The shared autoregressive decode loop: both the CLI (`run`, above) and
+/// the HTTP server (`server.rs`, issue #6) call this with an already
+/// tokenized prompt (chat-template-rendered or raw, truncated to `ctx` here
+/// if too long) and get back the generated text plus why it stopped. `seed`
+/// and `sampling` are per-call (not global state) since the server needs a
+/// fresh, independent run per request. `on_text` is called with each
+/// decoded chunk as it's produced -- the CLI prints it immediately
+/// (streaming to the terminal); the server passes a no-op closure and reads
+/// `CompletionResult::text` once generation finishes instead, since its
+/// response is not streamed in this first version.
+pub(crate) fn complete(model: &LoadedModel, req: CompletionRequest, mut on_text: impl FnMut(&str)) -> CompletionResult {
+    let CompletionRequest { mut toks, stop_id, tool_stop_id, seed, max_new, sampling, detect_tools } = req;
     if toks.len() > model.ctx() {
         toks = toks[toks.len() - model.ctx()..].to_vec();
     }
@@ -547,28 +601,32 @@ pub fn run(mut args: impl Iterator<Item = String>) {
     // but it only happens once every ~ctx/2 tokens, so the amortized
     // per-token cost stays low; the trade-off is that the model gradually
     // loses visibility into the oldest half of the discarded context.
-    // Streaming: each token's text is printed (and flushed -- stdout is
-    // line-buffered, and generated text rarely ends a line) as soon as
-    // it's sampled, instead of collecting everything and decoding once at
-    // the end. `pending` holds back the tail of a multi-byte UTF-8
-    // character until the token that completes it arrives (see
-    // `Bpe::decode_token_streaming`). This also means Ctrl-C during a long
-    // generation doesn't lose output that was already produced: whatever
-    // printed before the interrupt stays on the terminal.
+    // `pending_bytes` holds back the tail of a multi-byte UTF-8 character
+    // until the token that completes it arrives (see
+    // `Bpe::decode_token_streaming`); `generated_text` accumulates every
+    // chunk `on_text` also sees, so a caller that only wants the final
+    // string (the server) doesn't have to re-decode the tokens itself.
     let mut pending_bytes = Vec::new();
-    let stdout = std::io::stdout();
+    let mut generated_text = String::new();
+    let mut finish_reason = "length";
     let decode_start = Instant::now();
     for i in 0..max_new {
-        let next = sample(&logits, &sampling, &counts, &mut rng);
-        if next as u32 == stop_id || tool_stop_id == Some(next as u32) {
+        let next = sample(&logits, sampling, &counts, &mut rng);
+        if tool_stop_id == Some(next as u32) {
+            finish_reason = "tool_calls";
+            break;
+        }
+        if next as u32 == stop_id {
+            finish_reason = "stop";
             break;
         }
         toks.push(next);
         *counts.entry(next).or_insert(0) += 1;
-        print!("{}", model.decode_token_streaming(next as u32, &mut pending_bytes));
-        stdout.lock().flush().ok();
+        let chunk = model.decode_token_streaming(next as u32, &mut pending_bytes);
+        on_text(&chunk);
+        generated_text.push_str(&chunk);
         if i + 1 == max_new {
-            break;
+            break; // finish_reason stays "length"
         }
 
         if window.len() >= model.ctx() {
@@ -586,9 +644,10 @@ pub fn run(mut args: impl Iterator<Item = String>) {
     // possible right at --max or EOS); flush it lossily rather than drop
     // it silently.
     if !pending_bytes.is_empty() {
-        print!("{}", String::from_utf8_lossy(&pending_bytes));
+        let tail = String::from_utf8_lossy(&pending_bytes).into_owned();
+        on_text(&tail);
+        generated_text.push_str(&tail);
     }
-    println!();
     // decode_ms also includes any sliding-window cache rebuild that happened
     // during the loop (see above) -- a deliberate approximation, not kept
     // separate, to keep this one metrics log rather than several.
@@ -602,33 +661,23 @@ pub fn run(mut args: impl Iterator<Item = String>) {
         decode_ms,
         decode_tokens_per_sec = ((decode_tokens as f64 / (decode_ms / 1000.0).max(1e-6)) * 100.0).round() / 100.0,
         context_len = window.len(),
+        finish_reason,
         "generation complete"
     );
 
-    // Issue #56: only attempted when --tools was actually passed, since
-    // without it an ordinary JSON-shaped answer (this project's own
-    // JSON-extraction manual-verification prompts, for one) would
-    // otherwise risk being misread as a tool call -- Llama 3's format for
-    // one is a bare JSON object with no delimiter, indistinguishable from
-    // any other on the surface (see `chat::detect_tool_call`'s doc
-    // comment). Re-decodes just the generated tokens into a plain string
-    // for this check; the already-streamed stdout output above is left
-    // untouched either way -- printing the raw model output and reporting
-    // a detected tool call are deliberately separate concerns here, not
-    // routed through one or the other exclusively.
-    if tools.is_some() {
-        let mut detect_pending = Vec::new();
-        let mut generated_text = String::new();
-        for &t in &toks[start..] {
-            generated_text.push_str(&model.decode_token_streaming(t as u32, &mut detect_pending));
-        }
-        if !detect_pending.is_empty() {
-            generated_text.push_str(&String::from_utf8_lossy(&detect_pending));
-        }
-        if let Some(call) = chat::detect_tool_call(&generated_text) {
-            tracing::info!(tool_name = %call.name, tool_arguments = %json::to_string(&call.arguments), "tool call rilevata nella risposta del modello");
-        }
+    // Issue #56: only attempted when the caller actually passed tools
+    // (CLI: --tools; server: a request's "tools" field), since without it
+    // an ordinary JSON-shaped answer (this project's own JSON-extraction
+    // manual-verification prompts, for one) would otherwise risk being
+    // misread as a tool call -- Llama 3's format for one is a bare JSON
+    // object with no delimiter, indistinguishable from any other on the
+    // surface (see `chat::detect_tool_call`'s doc comment).
+    let tool_call = if detect_tools { chat::detect_tool_call(&generated_text) } else { None };
+    if let Some(call) = &tool_call {
+        tracing::info!(tool_name = %call.name, tool_arguments = %json::to_string(&call.arguments), "tool call rilevata nella risposta del modello");
     }
+
+    CompletionResult { text: generated_text, finish_reason, tool_call, prompt_tokens: start, completion_tokens: decode_tokens }
 }
 
 #[cfg(test)]

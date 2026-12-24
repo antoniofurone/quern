@@ -4,6 +4,7 @@
 //!
 //!   quern --model-dir models/distilgpt2 "hello"
 //!   quern models list
+//!   quern serve --model-dir models/Qwen3-0.6B --port 8100
 //!
 //! See the README for how to download a model and the full pipeline
 //! (BPE tokenization -> forward -> sampling).
@@ -22,6 +23,7 @@ mod qwen2;
 mod qwen3;
 mod rng;
 mod safetensors;
+mod server;
 mod sp_bpe;
 
 use std::env;
@@ -50,6 +52,9 @@ fn main() {
     if args.peek().map(|a| a.as_str()) == Some("models") {
         args.next();
         models::run(args);
+    } else if args.peek().map(|a| a.as_str()) == Some("serve") {
+        args.next();
+        server::run(args);
     } else {
         generate::run(args);
     }
