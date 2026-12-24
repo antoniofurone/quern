@@ -1,0 +1,4 @@
+# Per-run state (instance id, security group id) and the private key
+# provision.sh creates -- never commit a private key or a live instance id.
+.state/
+.keys/

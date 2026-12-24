@@ -131,16 +131,23 @@ pub fn simd_tier() -> &'static str {
     }
 }
 
-/// Best-effort GPU presence check, for the startup log only -- `quern` has
-/// no GPU offload path at all today (see issue #11), so this never changes
-/// behavior, only what gets reported. Deliberately minimal: a real "detect
-/// and decide how to use it" GPU story is a much bigger undertaking than
-/// CPU/RAM tuning, tracked separately and not attempted here.
+/// Best-effort GPU presence check, for the startup log only -- this never
+/// changes behavior, only what gets reported, since no model's forward
+/// pass actually dispatches to `gpu::GpuMatmul` yet even when it's compiled
+/// in and a device is available (see `gpu.rs`'s own doc comment for why:
+/// the host<->device transfer cost per call hasn't been measured against
+/// the CPU path yet). `/dev/nvidia0` presence is checked unconditionally
+/// (cheap, no `gpu` feature needed) so a build without the feature still
+/// tells the user a GPU is there, just not usable without rebuilding.
 pub fn gpu_summary() -> &'static str {
-    if cfg!(target_os = "linux") && std::path::Path::new("/dev/nvidia0").exists() {
-        "nvidia (detected, not used: no GPU backend yet)"
-    } else {
+    if !(cfg!(target_os = "linux") && std::path::Path::new("/dev/nvidia0").exists()) {
         "none detected"
+    } else if crate::gpu::available() {
+        "nvidia (gpu feature compiled in, device available -- not yet used by any forward pass)"
+    } else if cfg!(feature = "gpu") {
+        "nvidia (detected, but gpu feature's own device init failed)"
+    } else {
+        "nvidia (detected, no GPU backend compiled in -- build with --features gpu)"
     }
 }
 

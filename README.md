@@ -109,6 +109,8 @@ src/
   models.rs       CLI: `quern models list|rm`, local model folder management
   ops.rs          numeric operations: matmul, layernorm, softmax, gelu, rmsnorm, RoPE
                    (+ llama3 frequency rescaling), causal_gqa_attention, silu
+  gpu.rs          optional `gpu` feature (issue #61): cudarc/cuBLAS matmul,
+                   not called from any forward pass yet -- see "CLI flags" below
   rng.rs          pseudo-random generator (xorshift64*) for sampling
   generate.rs     CLI: arg parsing, autoregressive loop, sampling, LoadedModel dispatch
   server.rs       CLI: `quern serve`, minimal OpenAI-compatible HTTP server (issue #6)
@@ -244,6 +246,17 @@ script starts is always stopped again on exit, success or failure. Pass
 reasoning models only); `--quantize`/`--threads` are forwarded to
 `quern serve` unchanged. Run `python3 scripts/qualify.py --help` for the
 full list of options.
+
+Provisioning and tearing down that rented hardware itself is scripted
+too, not done by hand against a cloud console under time pressure: see
+`cloud/aws/` and `cloud/gcp/` (currently just issue #61's GPU correctness
+check, the first thing this project actually needed real cloud hardware
+for — see `docs/benchmarks/` for recorded results). Both providers exist
+side by side because of how that first run actually went, not by design:
+AWS was tried first, account `719768632770`'s on-demand GPU vCPU quota
+in `eu-north-1` turned out to be `0` and needed an AWS-side manual
+review with no fixed turnaround, so `cloud/gcp/` was added as a second,
+independent path to the same check rather than waiting on it.
 
 ## Downloading a model
 
@@ -427,8 +440,18 @@ quern --model-dir DIR [--seed N] [--temp X] [--max N] [--max-ram-pct N] [--quant
   speeds up every model regardless of `--quantize`, but doesn't by itself
   make quantized weights multiply any faster (that would need a genuine
   int8×int8 kernel, not attempted here). A GPU, if present, is detected and
-  logged (`gpu=nvidia (detected, not used: no GPU backend yet)` or
-  `none detected`) but never used: there is no GPU offload path at all yet.
+  logged (`none detected`, or one of three `nvidia (...)` messages
+  distinguishing "no `gpu` feature compiled in," "compiled in but device
+  init failed" and "compiled in, device available" — see `hw::gpu_summary`)
+  but never used by any forward pass yet, even on the last of those: the
+  optional `gpu` Cargo feature
+  ([issue #61](https://github.com/antoniofurone/quern/issues/61)) adds a
+  `cudarc`/cuBLAS matmul (`src/gpu.rs`), buildable and unit-tested without
+  any CUDA toolkit or driver installed (`cudarc`'s `dynamic-loading`
+  linking mode), but it isn't called from any model's forward pass yet —
+  wiring it in, and learning whether the per-call host↔device transfer
+  cost actually pays for itself, needs a real GPU this project's own
+  development machine doesn't have (see "Qualification" below).
 - `--top-k N`: restricts sampling to the `N` highest-probability tokens.
   Default `0` (disabled). Has no effect with `--temp 0` (greedy already
   picks the single best token, which is always inside any top-k).
