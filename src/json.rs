@@ -1,16 +1,13 @@
 //! Minimal JSON parser (a subset sufficient for `config.json`, `vocab.json`
-//! and the `model.safetensors` header): no external dependency.
+//! and the `model.safetensors` header) plus a serializer (`to_string`,
+//! added for #56: logging a detected tool call's parsed arguments back out
+//! as JSON): no external dependency.
 
 use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
 pub enum Value {
     Null,
-    // The files we read (config.json, vocab.json, safetensors header) have
-    // the occasional boolean value (e.g. "use_cache"), but no field we read
-    // needs it: the parser represents it anyway to stay a complete JSON
-    // parser, not just for the fields we need today.
-    #[allow(dead_code)]
     Bool(bool),
     Num(f64),
     Str(String),
@@ -53,6 +50,68 @@ impl Value {
 
     pub fn get(&self, key: &str) -> Option<&Value> {
         self.as_obj().and_then(|o| o.get(key))
+    }
+}
+
+/// Serializes `v` back to a JSON string. `Value::Obj`'s key order is
+/// whatever `HashMap` iterates in -- not stable across runs, and not
+/// meant to be: this exists to log a parsed tool call's arguments
+/// (#56) in a readable form, not to round-trip byte-for-byte or produce
+/// deterministic output for comparison.
+pub fn to_string(v: &Value) -> String {
+    let mut out = String::new();
+    write_value(v, &mut out);
+    out
+}
+
+fn write_value(v: &Value, out: &mut String) {
+    match v {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Num(n) => out.push_str(&n.to_string()),
+        Value::Str(s) => {
+            out.push('"');
+            write_escaped(s, out);
+            out.push('"');
+        }
+        Value::Arr(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_value(item, out);
+            }
+            out.push(']');
+        }
+        Value::Obj(map) => {
+            out.push('{');
+            for (i, (k, v)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push('"');
+                write_escaped(k, out);
+                out.push('"');
+                out.push(':');
+                write_value(v, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn write_escaped(s: &str, out: &mut String) {
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
     }
 }
 
@@ -287,5 +346,35 @@ mod tests {
         assert!(parse("[1, 2").is_err());
         assert!(parse("\"unterminated").is_err());
         assert!(parse("not json").is_err());
+    }
+
+    #[test]
+    fn to_string_serializes_scalars() {
+        assert_eq!(to_string(&Value::Null), "null");
+        assert_eq!(to_string(&Value::Bool(true)), "true");
+        assert_eq!(to_string(&Value::Num(42.0)), "42");
+        assert_eq!(to_string(&Value::Str("hi\n\"there\"".to_string())), "\"hi\\n\\\"there\\\"\"");
+    }
+
+    #[test]
+    fn to_string_serializes_arrays_and_single_key_objects() {
+        // Only single-key objects here: HashMap iteration order isn't
+        // stable, so a multi-key object's exact string isn't meaningful to
+        // assert on directly (see the round-trip test below for that case).
+        assert_eq!(to_string(&parse("[1, \"a\", null, true]").unwrap()), "[1,\"a\",null,true]");
+        assert_eq!(to_string(&parse(r#"{"name": "get_weather"}"#).unwrap()), r#"{"name":"get_weather"}"#);
+    }
+
+    /// For a multi-key object, parse -> serialize -> parse must reach the
+    /// same value again, even though the serialized key order isn't itself
+    /// asserted (see `to_string`'s own doc comment for why).
+    #[test]
+    fn to_string_round_trips_through_parse_for_multi_key_objects() {
+        let original = parse(r#"{"name": "f", "arguments": {"a": 1, "b": [true, null]}}"#).unwrap();
+        let reparsed = parse(&to_string(&original)).unwrap();
+        assert_eq!(reparsed.get("name").unwrap().as_str(), Some("f"));
+        let args = reparsed.get("arguments").unwrap();
+        assert_eq!(args.get("a").unwrap().as_f64(), Some(1.0));
+        assert_eq!(args.get("b").unwrap().as_arr().unwrap().len(), 2);
     }
 }
