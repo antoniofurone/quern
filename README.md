@@ -79,6 +79,7 @@ src/
                    (+ llama3 frequency rescaling), causal_gqa_attention, silu
   rng.rs          pseudo-random generator (xorshift64*) for sampling
   generate.rs     CLI: arg parsing, autoregressive loop, sampling, LoadedModel dispatch
+  server.rs       CLI: `quern serve`, minimal OpenAI-compatible HTTP server (issue #6)
 scripts/
   fetch_hf_model.py   downloads config/tokenizer/weights from a (possibly gated,
                        possibly sharded) Hugging Face repo into a folder
@@ -458,6 +459,57 @@ Example:
 ./target/release/quern --model-dir models/distilgpt2 --seed 7 --temp 0.7 --max 40 "The weather today is"
 ```
 
+## HTTP API server
+
+```bash
+quern serve --model-dir models/Qwen3-0.6B --port 8100
+```
+
+Starts a minimal OpenAI-compatible HTTP server (issue #6), so agent
+frameworks and SDKs built against that API (the OpenAI SDK pointed at a
+custom `base_url`, LangChain/LangGraph, Google ADK, ...) can use `quern` as
+a drop-in backend without a custom integration. One model is loaded once
+at startup from `--model-dir` (not per-request, not several models in one
+process); `DIR` must publish a real `chat_template` (an instruct/chat
+repo, not a base one — same requirement as `--chat` above), or the server
+refuses to start with a clear error.
+
+- `GET /health` — `200 {"status": "ok"}` once the model is loaded.
+- `POST /v1/chat/completions` — the usual shape: `messages` (at most one
+  `system` message and one `user` message — see the limitation below),
+  `max_tokens`, `temperature`, `top_p`, `top_k` (not an OpenAI field, but
+  accepted the same way `--top-k` is), `frequency_penalty`,
+  `presence_penalty`, `seed`, `enable_thinking` (mirrors `--no-think`:
+  only an explicit `false` disables it), and `tools` (same meaning as
+  `--tools`, issue #56 — accepts either the flat shape Hugging Face's own
+  chat templates expect, or the `{"type": "function", "function": {...}}`
+  wrapper every real OpenAI-style client actually sends; the latter is
+  unwrapped automatically, confirmed necessary by testing against a real
+  agent framework — feeding the wrapped shape straight into the template
+  renders fine but makes the model echo the wrapper back instead of
+  calling the tool). Response: `choices[0].message` (`content`, or `null`
+  content + a `tool_calls` array if a tool call was detected),
+  `finish_reason` (`stop`/`length`/`tool_calls`), and
+  `usage.{prompt,completion,total}_tokens`.
+
+Deliberately minimal, matching this project's own pace (see "Known
+limitations and roadmap" below): requests are handled one at a time, in
+the order received, on a single model — no batching (issue #20) and no
+prefix/prompt caching across requests (issue #21) yet, since both need
+real concurrent load to design against, not just the server's existence.
+No streaming response either (`generate::complete`'s per-chunk callback
+already supports it internally; the HTTP layer doesn't expose it in this
+first version). Most significantly: `chat::ChatTemplate::render` only
+ever builds a single-user-turn prompt today, so a request's `messages`
+may contain at most one `system` and one `user` message — an `assistant`
+turn or a `tool`-result turn is rejected with a clear 400, not silently
+collapsed into the prompt. In practice this means a plain chat request or
+a single tool-call lookup works today (see `examples/agents/` for both,
+tested against real LangChain and Google ADK code, not just curl), but an
+agent framework's own multi-turn tool-*execution* loop (call the tool,
+feed the result back, continue) does not yet — see
+`examples/agents/README.md` for the exact error that produces and why.
+
 ## Logging
 
 Diagnostics (startup banner, RAM-budget/mmap decisions, generation
@@ -492,14 +544,17 @@ than here, so they can be prioritized and closed independently: support for
 model families beyond GPT-2/Gemma 1/Qwen2/Llama 3.2/Qwen3 (Gemma 2, 3, 3n and
 4 included), `pytorch_model.bin` support, a real GPU offload path and an
 int8×int8 matmul kernel (f32 SIMD and int8 weight-only quantization have
-landed, see the `--threads`/`--quantize` notes above), stateless/horizontal
-scaling and batched/concurrent request serving (issues #20/#21), and
-(deliberately last) a standard OpenAI-compatible HTTP API server. Chat
-template execution (`--chat`/`--system`/`--no-think`) and tool/function-call
-rendering+detection (`--tools`) have both landed as prerequisites for that
-API server — see the `--chat`/`--tools` notes above — but `quern` itself
-never executes a tool or runs the multi-turn loop; that belongs with the
-API server.
+landed, see the `--threads`/`--quantize` notes above), and
+stateless/horizontal scaling. Chat template execution
+(`--chat`/`--system`/`--no-think`), tool/function-call rendering+detection
+(`--tools`), and a minimal OpenAI-compatible HTTP API server (`quern
+serve`, see above) have all landed, in that order, as the successive
+prerequisites for actually using `quern` as an agent-framework backend —
+but `quern` itself never executes a tool or runs a multi-turn loop; the
+server's own single-turn-only limitation (see "HTTP API server" above) is
+the current edge of that, and batched/concurrent request serving and
+prefix/prompt caching across requests (issues #20/#21) are next, now that
+a real server exists to design that against.
 
 ## License
 
