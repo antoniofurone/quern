@@ -475,9 +475,13 @@ repo, not a base one — same requirement as `--chat` above), or the server
 refuses to start with a clear error.
 
 - `GET /health` — `200 {"status": "ok"}` once the model is loaded.
-- `POST /v1/chat/completions` — the usual shape: `messages` (at most one
-  `system` message and one `user` message — see the limitation below),
-  `max_tokens`, `temperature`, `top_p`, `top_k` (not an OpenAI field, but
+- `POST /v1/chat/completions` — the usual shape: `messages` (a full
+  multi-turn conversation — `system`/`user`/`assistant`/`tool` turns, in
+  any number and order a real chat template actually supports, issue #60
+  — with one restriction inherited from every template tested: a
+  `system` message is only recognized as the very first message, and at
+  most once, not searched for anywhere in the list), `max_tokens`,
+  `temperature`, `top_p`, `top_k` (not an OpenAI field, but
   accepted the same way `--top-k` is), `frequency_penalty`,
   `presence_penalty`, `seed`, `enable_thinking` (mirrors `--no-think`:
   only an explicit `false` disables it), and `tools` (same meaning as
@@ -499,16 +503,17 @@ prefix/prompt caching across requests (issue #21) yet, since both need
 real concurrent load to design against, not just the server's existence.
 No streaming response either (`generate::complete`'s per-chunk callback
 already supports it internally; the HTTP layer doesn't expose it in this
-first version). Most significantly: `chat::ChatTemplate::render` only
-ever builds a single-user-turn prompt today, so a request's `messages`
-may contain at most one `system` and one `user` message — an `assistant`
-turn or a `tool`-result turn is rejected with a clear 400, not silently
-collapsed into the prompt. In practice this means a plain chat request or
-a single tool-call lookup works today (see `examples/agents/` for both,
-tested against real LangChain and Google ADK code, not just curl), but an
-agent framework's own multi-turn tool-*execution* loop (call the tool,
-feed the result back, continue) does not yet — see
-`examples/agents/README.md` for the exact error that produces and why.
+first version). A real multi-turn tool-execution loop — the model calls
+a tool, the caller runs it, the result is fed back as a new turn, a
+second request asks the model to continue — now works end to end (issue
+#60; see `examples/agents/langchain_tool_loop.py`, actually run against a
+live server, not just curl). One caveat found while testing it: an
+open-ended agent-executor loop (letting a framework decide on its own
+when to stop calling tools, rather than bounding it to one round like
+that example does) can run forever against a small model that never
+settles on a final answer instead of calling the tool again — that's a
+model-quality limit of the specific checkpoint, not something the server
+enforces or needs to guard against.
 
 ## Logging
 
@@ -542,19 +547,20 @@ endpoint once there's a server (see
 Tracked as [GitHub issues](https://github.com/antoniofurone/quern/issues) rather
 than here, so they can be prioritized and closed independently: support for
 model families beyond GPT-2/Gemma 1/Qwen2/Llama 3.2/Qwen3 (Gemma 2, 3, 3n and
-4 included), `pytorch_model.bin` support, a real GPU offload path and an
-int8×int8 matmul kernel (f32 SIMD and int8 weight-only quantization have
-landed, see the `--threads`/`--quantize` notes above), and
-stateless/horizontal scaling. Chat template execution
+4 included), `pytorch_model.bin` support, a real GPU offload path (issue
+#61 — today every matmul runs on CPU regardless of what hardware is
+detected) and an int8×int8 matmul kernel (f32 SIMD and int8 weight-only
+quantization have landed, see the `--threads`/`--quantize` notes above),
+and stateless/horizontal scaling. Chat template execution
 (`--chat`/`--system`/`--no-think`), tool/function-call rendering+detection
-(`--tools`), and a minimal OpenAI-compatible HTTP API server (`quern
-serve`, see above) have all landed, in that order, as the successive
-prerequisites for actually using `quern` as an agent-framework backend —
-but `quern` itself never executes a tool or runs a multi-turn loop; the
-server's own single-turn-only limitation (see "HTTP API server" above) is
-the current edge of that, and batched/concurrent request serving and
-prefix/prompt caching across requests (issues #20/#21) are next, now that
-a real server exists to design that against.
+(`--tools`), a minimal OpenAI-compatible HTTP API server (`quern serve`),
+and that server's full multi-turn conversation support (issue #60) have
+all landed, in that order, as the successive prerequisites for actually
+using `quern` as an agent-framework backend — `quern` itself still never
+executes a tool on its own, only renders/detects one (see "HTTP API
+server" above). Batched/concurrent request serving and prefix/prompt
+caching across requests (issues #20/#21) are next, now that a real server
+with real multi-turn traffic exists to design that against.
 
 ## License
 
