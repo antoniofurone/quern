@@ -635,11 +635,12 @@ prefix/prompt caching across requests (issue #21). A scripted
 correctness/behavior test battery for qualifying any of this on real
 checkpoints and rented/company hardware, not just one-off manual runs, is
 tracked separately (issue #66; distinct from issue #42's throughput-only
-benchmark, already done) — as is actually committing and maintaining
-those throughput numbers over time, across hardware generations and
-`quern` versions, once a benchmark run stops being free/local and starts
-costing real rented-hardware time to reproduce (issue #68). Also still
-open, independent of the above:
+benchmark, already done). Once benchmark runs move to that same
+rented/company hardware, their throughput numbers need to be committed
+and kept over time (hardware, config, result, dated — not just printed to
+a terminal and lost), the same way `docs/models/` already keeps behavior
+notes; no separate issue for this, just a standing habit to apply once
+#61/#65 make it relevant. Also still open, independent of the above:
 support for dense model families beyond GPT-2/Gemma 1/Qwen2/Llama
 3.2/Qwen3 (Gemma 2, 3, 3n and 4 included — see issue #2),
 `pytorch_model.bin` support, an int8×int8 matmul kernel (f32 SIMD and
