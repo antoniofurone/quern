@@ -489,11 +489,17 @@ endpoint once there's a server (see
 
 Tracked as [GitHub issues](https://github.com/antoniofurone/quern/issues) rather
 than here, so they can be prioritized and closed independently: support for
-model families beyond GPT-2/Gemma 1/Qwen2/Llama 3.2 (Gemma 2, 3, 3n and 4
-included), `pytorch_model.bin` support, a real GPU offload path and an
+model families beyond GPT-2/Gemma 1/Qwen2/Llama 3.2/Qwen3 (Gemma 2, 3, 3n and
+4 included), `pytorch_model.bin` support, a real GPU offload path and an
 int8×int8 matmul kernel (f32 SIMD and int8 weight-only quantization have
-landed, see the `--threads`/`--quantize` notes above), and (deliberately
-last) a standard OpenAI-compatible HTTP API server.
+landed, see the `--threads`/`--quantize` notes above), stateless/horizontal
+scaling and batched/concurrent request serving (issues #20/#21), and
+(deliberately last) a standard OpenAI-compatible HTTP API server. Chat
+template execution (`--chat`/`--system`/`--no-think`) and tool/function-call
+rendering+detection (`--tools`) have both landed as prerequisites for that
+API server — see the `--chat`/`--tools` notes above — but `quern` itself
+never executes a tool or runs the multi-turn loop; that belongs with the
+API server.
 
 ## License
 
