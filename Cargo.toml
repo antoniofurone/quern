@@ -5,6 +5,7 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+cudarc = { version = "0.19.10", default-features = false, features = ["driver", "cublas", "dynamic-loading", "cuda-12000"], optional = true }
 memmap2 = "0.9.12"
 minijinja = { version = "3.1.0", features = ["json"] }
 minijinja-contrib = { version = "3.1.0", features = ["pycompat"] }
@@ -16,3 +17,18 @@ tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json"] }
 
 [profile.release]
 opt-level = 3
+
+[features]
+# Opt-in (issue #61). "dynamic-loading" means cudarc loads libcuda.so/
+# libcublas.so at *runtime* via dlopen, not at link time -- no CUDA
+# toolkit or driver needs to be installed just to build this. It still
+# needs to know, at *build* time, which CUDA major.minor symbol set to
+# declare -- cudarc's own build.rs panics without either a toolkit
+# present to detect it from (via "cuda-version-from-build-system", not
+# used here: the build machine for this project has none) or a fixed
+# version feature. "cuda-12000" pins that to CUDA 12.0 as a reasonably
+# low, broadly-compatible floor for CUDA 12.x systems -- the driver API
+# this depends on (`cudarc::driver`) keeps strong backward compatibility
+# across minor versions within a major one, so this isn't expected to
+# need bumping for a 12.x system newer than 12.0 itself.
+gpu = ["dep:cudarc"]

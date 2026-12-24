@@ -13,6 +13,7 @@ mod bpe;
 mod chat;
 mod gemma;
 mod generate;
+mod gpu;
 mod hw;
 mod json;
 mod llama;
