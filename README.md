@@ -497,13 +497,26 @@ refuses to start with a clear error.
   `usage.{prompt,completion,total}_tokens`.
 
 Deliberately minimal, matching this project's own pace (see "Known
-limitations and roadmap" below): requests are handled one at a time, in
-the order received, on a single model — no batching (issue #20) and no
-prefix/prompt caching across requests (issue #21) yet, since both need
-real concurrent load to design against, not just the server's existence.
-No streaming response either (`generate::complete`'s per-chunk callback
-already supports it internally; the HTTP layer doesn't expose it in this
-first version). A real multi-turn tool-execution loop — the model calls
+limitations and roadmap" below). Up to `--max-concurrent` requests (default
+4) run genuinely in parallel, each on its own thread, sharing the one
+loaded model (issue #20) — not per-process RAM-budget-unaware concurrency
+(see the `--threads` flag, orthogonal: that one bounds the rayon threads
+*one* forward pass uses, this one bounds how many forward passes run at
+once). What #20 does *not* add is continuous/dynamic batching: each
+concurrent request still runs its own separate forward pass rather than
+several sequences being merged into one batched matmul, so more concurrent
+requests means each one gets a smaller share of `--threads`' CPU time, not
+that they get the GPU/CPU "for free" the way true batching would. Measured
+directly on `Qwen3-0.6B`/`--threads 2`: 3 requests one at a time
+(`--max-concurrent 1`) took ~14.2s total (~4.3–5.4s each, full CPU share);
+the same 3 requests with `--max-concurrent 3` all finished within ~10.9s
+wall-clock (each individually slower, ~10.7–10.9s, from sharing 2 threads
+three ways) — lower latency per request isn't the win here, *total*
+throughput under concurrent load is. Still no prefix/prompt caching across
+requests (issue #21) — a separate, later concern. No streaming response
+either (`generate::complete`'s per-chunk callback already supports it
+internally; the HTTP layer doesn't expose it in this first version). A
+real multi-turn tool-execution loop — the model calls
 a tool, the caller runs it, the result is fed back as a new turn, a
 second request asks the model to continue — now works end to end (issue
 #60; see `examples/agents/langchain_tool_loop.py`, actually run against a
@@ -554,13 +567,17 @@ quantization have landed, see the `--threads`/`--quantize` notes above),
 and stateless/horizontal scaling. Chat template execution
 (`--chat`/`--system`/`--no-think`), tool/function-call rendering+detection
 (`--tools`), a minimal OpenAI-compatible HTTP API server (`quern serve`),
-and that server's full multi-turn conversation support (issue #60) have
-all landed, in that order, as the successive prerequisites for actually
-using `quern` as an agent-framework backend — `quern` itself still never
-executes a tool on its own, only renders/detects one (see "HTTP API
-server" above). Batched/concurrent request serving and prefix/prompt
-caching across requests (issues #20/#21) are next, now that a real server
-with real multi-turn traffic exists to design that against.
+that server's full multi-turn conversation support (issue #60), and
+concurrent request serving (issue #20 — multiple requests now genuinely
+run in parallel, each on its own thread; see "HTTP API server" above for
+the measured throughput/latency tradeoff) have all landed, in that order,
+as the successive prerequisites for actually using `quern` as an
+agent-framework backend — `quern` itself still never executes a tool on
+its own, only renders/detects one. Still open from #20's own scope: true
+continuous/dynamic batching (merging several sequences into one batched
+matmul, a materially bigger change to `model.rs`/`ops.rs`'s forward pass
+than running existing separate forward passes concurrently was) and
+prefix/prompt caching across requests (issue #21) are next.
 
 ## License
 

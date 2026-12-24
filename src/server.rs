@@ -2,14 +2,29 @@
 //!
 //! Deliberately last on the roadmap (see README) and deliberately minimal
 //! once picked up: one model loaded once at startup from `--model-dir`
-//! (not per-request, not multiple models in one process), requests handled
-//! one at a time on whichever thread `tiny_http` hands them to (no
-//! batching -- issue #20 -- and no prefix/prompt caching across requests --
-//! issue #21 -- both of which only make sense once real concurrent load
-//! exists to measure against), and no streaming response (issue #56-style
-//! `on_text` plumbing already supports it -- see `generate::complete` --
-//! but `POST /v1/chat/completions` always waits for the full generation and
-//! returns one JSON body).
+//! (not per-request, not multiple models in one process), and no streaming
+//! response (issue #56-style `on_text` plumbing already supports it -- see
+//! `generate::complete` -- but `POST /v1/chat/completions` always waits
+//! for the full generation and returns one JSON body).
+//!
+//! Issue #20: up to `--max-concurrent` requests run at once, each on its
+//! own OS thread calling `server.recv()` (the concurrent-server pattern
+//! `tiny_http`'s own docs show -- see `serve_loop` below), sharing one
+//! `Arc<LoadedModel>`/`Arc<ChatTemplate>`. This is safe with no locking at
+//! all: every method either type exposes takes `&self` (model weights are
+//! read-only after `LoadedModel::load`; `ChatTemplate::render` builds a
+//! fresh `minijinja::Environment` on every call, never stores one), and
+//! each request's own mutable state (`KvCache`, RNG, token counts -- see
+//! `generate::complete`) lives on that request's thread's stack, never
+//! shared. What this is *not* is the "ideally continuous/dynamic batching"
+//! the issue also mentions: each concurrent request still runs its own
+//! separate forward pass (they only share CPU time across `--threads`
+//! rayon threads, same as sequential requests always did); merging
+//! several sequences into one batched matmul is a materially bigger change
+//! to `model.rs`/`ops.rs`'s forward pass, deferred to a new issue because
+//! it is not needed to get real concurrent throughput out of multiple
+//! requests, only to make each individual one cheaper under load. No
+//! prefix/prompt caching across requests either (issue #21).
 //!
 //! Only `POST /v1/chat/completions` and `GET /health` exist. The former
 //! mirrors OpenAI's request/response shape closely enough for existing SDKs
@@ -36,15 +51,19 @@ use crate::json;
 use std::collections::HashMap;
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 fn usage() -> ! {
     eprintln!(
-        "uso: quern serve --model-dir DIR [--port N] [--max-ram-pct N] [--quantize] [--threads N]\n\n\
+        "uso: quern serve --model-dir DIR [--port N] [--max-ram-pct N] [--quantize] [--threads N] [--max-concurrent N]\n\n\
          Avvia un server HTTP minimale compatibile con l'endpoint OpenAI\n\
          POST /v1/chat/completions (issue #6): un modello caricato una sola\n\
-         volta all'avvio, richieste gestite in sequenza -- nessun batching\n\
-         (issue #20) ne' prefix caching tra richieste (issue #21) ancora.\n\
+         volta all'avvio, fino a --max-concurrent richieste gestite davvero\n\
+         in parallelo, ciascuna sul proprio thread (issue #20) -- nessun\n\
+         batching delle singole forward pass (restano separate) ne' prefix\n\
+         caching tra richieste (issue #21) ancora.\n\
          DIR deve pubblicare un vero chat_template in tokenizer_config.json\n\
          (una variante instruct/chat, non base -- vedi --chat, issue #54):\n\
          altrimenti il server si rifiuta di avviarsi con un errore chiaro.\n\n\
@@ -53,7 +72,10 @@ fn usage() -> ! {
          --port N: porta di ascolto, su tutte le interfacce. Default 8080.\n\
          --max-ram-pct/--quantize/--threads: stesso significato della CLI\n\
          (vedi 'quern --help' / README), fissati una volta per l'intero\n\
-         processo.\n\n\
+         processo. --threads limita i thread rayon usati per il matmul di\n\
+         *una* forward pass; --max-concurrent limita quante richieste (e\n\
+         quindi quanti KvCache, cioe' quanta RAM aggiuntiva) girano allo\n\
+         stesso tempo -- sono due manopole indipendenti. Default 4.\n\n\
          Corpo di POST /v1/chat/completions (JSON):\n\
          {{\n\
          \x20 \"model\": \"stringa libera, solo informativa -- un solo modello\n\
@@ -88,6 +110,7 @@ pub fn run(mut args: impl Iterator<Item = String>) {
     let mut max_ram_pct = 50u8;
     let mut quantize = false;
     let mut threads = 0usize;
+    let mut max_concurrent = 4usize;
 
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -96,11 +119,15 @@ pub fn run(mut args: impl Iterator<Item = String>) {
             "--max-ram-pct" => max_ram_pct = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
             "--quantize" => quantize = true,
             "--threads" => threads = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
+            "--max-concurrent" => max_concurrent = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
             _ => usage(),
         }
     }
     let model_dir = model_dir.unwrap_or_else(|| usage());
     if max_ram_pct == 0 || max_ram_pct > 100 {
+        usage();
+    }
+    if max_concurrent == 0 {
         usage();
     }
 
@@ -137,13 +164,56 @@ pub fn run(mut args: impl Iterator<Item = String>) {
         tracing::error!(error = %e, port, "impossibile avviare il server HTTP");
         process::exit(1);
     });
-    tracing::info!(port, model_dir, "quern serve in ascolto");
+    tracing::info!(port, model_dir, max_concurrent, "quern serve in ascolto");
 
-    for request in server.incoming_requests() {
+    // `Arc`, not a reference, because each extra worker below is a thread
+    // of its own -- it needs to own a handle that outlives this function's
+    // stack frame, not borrow from it. Cheap to share: nothing behind any
+    // of these three is ever mutated after this point (see this module's
+    // doc comment), so no `Mutex` is needed either.
+    let server = Arc::new(server);
+    let model = Arc::new(model);
+    let template = Arc::new(template);
+    let model_name = Arc::new(model_name);
+
+    // One of the `max_concurrent` workers is this thread itself; the rest
+    // are spawned here and joined at the bottom (which in practice never
+    // returns -- `serve_loop` only exits if `server.recv()` itself starts
+    // erroring, e.g. the listening socket died).
+    let workers: Vec<_> = (1..max_concurrent)
+        .map(|_| {
+            let server = Arc::clone(&server);
+            let model = Arc::clone(&model);
+            let template = Arc::clone(&template);
+            let model_name = Arc::clone(&model_name);
+            thread::spawn(move || serve_loop(&server, &model, &template, stop_id, eom_id, &model_name))
+        })
+        .collect();
+    serve_loop(&server, &model, &template, stop_id, eom_id, &model_name);
+    for w in workers {
+        w.join().ok();
+    }
+}
+
+/// Runs on every one of the `max_concurrent` worker threads `run` starts
+/// (including its own thread, which runs this directly rather than
+/// spawning one more). `server.recv()` is `tiny_http`'s own documented way
+/// to let several threads pull requests off the same listening socket --
+/// each call blocks until a request is ready, and `tiny_http` hands each
+/// one to exactly one caller, so two threads never see the same request.
+fn serve_loop(server: &tiny_http::Server, model: &LoadedModel, template: &ChatTemplate, stop_id: u32, eom_id: Option<u32>, model_name: &str) {
+    loop {
+        let request = match server.recv() {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(error = %e, "errore ricezione richiesta, riprovo");
+                continue;
+            }
+        };
         let method = request.method().to_string();
         let url = request.url().to_string();
         let started = Instant::now();
-        let status = handle_request(request, &model, &template, stop_id, eom_id, &model_name);
+        let status = handle_request(request, model, template, stop_id, eom_id, model_name);
         tracing::info!(method, url, status, elapsed_ms = (started.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0, "richiesta gestita");
     }
 }
