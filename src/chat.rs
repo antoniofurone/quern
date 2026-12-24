@@ -28,11 +28,13 @@
 //! is family-specific, because the real templates disagree on how a tool
 //! call is written back: Qwen wraps it in `<tool_call>...</tool_call>`
 //! tags, Llama 3 writes a bare JSON object as the entire turn with no
-//! delimiter at all. Actually *executing* a tool, and feeding its result
-//! back as a new turn to continue the conversation, is explicitly out of
-//! scope (see issue #56): that's a multi-turn loop that belongs with the
-//! future API server (#6), which is where conversation state across
-//! requests would actually live.
+//! delimiter at all. Actually *executing* a tool is still out of scope --
+//! `quern` never calls one itself -- but *representing* a full multi-turn
+//! conversation (a prior assistant turn, possibly with its own tool call,
+//! and a tool-result turn answering it) is issue #60: `render` takes an
+//! ordered `&[ChatMessage]` instead of a fixed system+user pair, so a
+//! caller (the HTTP server, #6) can replay a whole conversation, not just
+//! its first turn.
 
 use crate::json;
 use minijinja::{context, Environment, Error, ErrorKind, Value};
@@ -71,6 +73,7 @@ fn json_to_minijinja(v: &json::Value) -> Value {
 /// (`"arguments"` for Qwen2/Qwen3, `"parameters"` for Llama 3 -- both
 /// resolved to this one field by `detect_tool_call`) and a caller executing
 /// the tool needs the real structure, not a reformatted guess at it.
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub struct ToolCall {
     pub name: String,
     pub arguments: json::Value,
@@ -120,6 +123,92 @@ pub fn detect_tool_call(text: &str) -> Option<ToolCall> {
     Some(ToolCall { name, arguments })
 }
 
+/// One turn of a conversation, in the shape `render` needs to feed the
+/// real templates (issue #60) -- a deliberately small set, matching what
+/// Qwen2/Qwen3's and Llama 3's actual templates branch on (confirmed by
+/// reading their real `chat_template` source, not guessed from OpenAI's
+/// own docs): `role` plus either plain `content`, or -- for `Assistant`
+/// -- optionally one or more tool calls instead of (or alongside) text.
+/// There is no `tool_call_id` field anywhere: none of the templates this
+/// project has actually tested correlate a `Tool` turn back to a specific
+/// call by id -- they rely purely on message order (Llama 3 only ever
+/// supports one call at a time anyway; Qwen2/Qwen3 just group however many
+/// consecutive `Tool` turns follow one `Assistant` turn). A caller
+/// bridging from OpenAI's wire format (which does require `tool_call_id`
+/// on a tool message) can and should still validate it against the
+/// matching call -- that's a request-shape concern for the caller, not
+/// something the template rendering itself needs.
+#[cfg_attr(test, derive(Debug, PartialEq))]
+pub enum ChatMessage {
+    /// At most one, and only as the very first message -- both families'
+    /// real templates read `messages[0]['role'] == 'system'` directly, not
+    /// a search for a system role anywhere in the list.
+    System(String),
+    User(String),
+    /// `content` is `None` when the turn is a tool call with no text
+    /// alongside it (the common case); `tool_calls` is empty for an
+    /// ordinary text answer. At least one of the two must be set --
+    /// `render`'s caller is expected to have validated that already (see
+    /// `server.rs`'s `parse_messages`), not re-checked here.
+    Assistant { content: Option<String>, tool_calls: Vec<ToolCall> },
+    /// A tool's result, fed back as a new turn. No `name`/`tool_call_id`
+    /// (see the enum's own doc comment above).
+    Tool(String),
+}
+
+/// Builds the Jinja `Value` for one `ChatMessage`, as a real HF chat
+/// template actually expects to read it -- confirmed against Llama 3's,
+/// Qwen2.5's and Qwen3's real `chat_template` source, not assumed from
+/// OpenAI's docs. Built as an explicit `BTreeMap` (not the `context!`
+/// macro used elsewhere in this file) specifically so an `Assistant` turn
+/// with no tool calls omits the `tool_calls` key *entirely* rather than
+/// setting it to an empty list: Llama 3's template tests `'tool_calls' in
+/// message`, a Python-style dict-key-membership check -- if the key
+/// existed with an empty list, that check would still be true, routing an
+/// ordinary text-only assistant turn into the tool-call branch and
+/// raising "This model only supports single tool-calls at once!" instead
+/// of rendering it as plain text. Qwen2.5/Qwen3's own `{% if
+/// message.tool_calls %}` is a truthiness test instead, so it would have
+/// worked either way there -- but matching Llama 3's stricter semantics
+/// here means one code path is correct for every family tested, not one
+/// that happens to work for two of three.
+fn message_to_minijinja(m: &ChatMessage) -> Value {
+    let mut map: BTreeMap<String, Value> = BTreeMap::new();
+    match m {
+        ChatMessage::System(s) => {
+            map.insert("role".to_string(), Value::from("system"));
+            map.insert("content".to_string(), Value::from(s.as_str()));
+        }
+        ChatMessage::User(s) => {
+            map.insert("role".to_string(), Value::from("user"));
+            map.insert("content".to_string(), Value::from(s.as_str()));
+        }
+        ChatMessage::Assistant { content, tool_calls } => {
+            map.insert("role".to_string(), Value::from("assistant"));
+            map.insert("content".to_string(), Value::from(content.as_deref()));
+            if !tool_calls.is_empty() {
+                let values: Vec<Value> = tool_calls
+                    .iter()
+                    .map(|tc| {
+                        let mut function = BTreeMap::new();
+                        function.insert("name".to_string(), Value::from(tc.name.as_str()));
+                        function.insert("arguments".to_string(), json_to_minijinja(&tc.arguments));
+                        let mut call = BTreeMap::new();
+                        call.insert("function".to_string(), Value::from(function));
+                        Value::from(call)
+                    })
+                    .collect();
+                map.insert("tool_calls".to_string(), Value::from(values));
+            }
+        }
+        ChatMessage::Tool(s) => {
+            map.insert("role".to_string(), Value::from("tool"));
+            map.insert("content".to_string(), Value::from(s.as_str()));
+        }
+    }
+    Value::from(map)
+}
+
 pub struct ChatTemplate {
     source: String,
     bos_token: String,
@@ -158,12 +247,19 @@ impl ChatTemplate {
         &self.eos_token
     }
 
-    /// Renders one user turn (plus an optional system turn ahead of it)
-    /// with `add_generation_prompt` set -- the same text
+    /// Renders a full conversation (issue #60: any ordered mix of
+    /// `ChatMessage` turns, not just one system+user pair) with
+    /// `add_generation_prompt` set -- the same text
     /// `tokenizer.apply_chat_template(messages, add_generation_prompt=True)`
     /// would produce on the Python side, ready to tokenize as-is (see
     /// `Bpe::encode_no_bos`: the template itself is responsible for any
     /// leading bos token a family needs, e.g. Llama 3's `{{- bos_token }}`).
+    /// `messages` is expected to already be validated by the caller (a
+    /// `System` turn only first and at most once, an `Assistant` turn with
+    /// `content` or `tool_calls` or both -- see `server.rs`'s
+    /// `parse_messages`): a malformed list is passed straight to the real
+    /// template, which may render something nonsensical or raise its own
+    /// `raise_exception` rather than being caught here.
     ///
     /// `disable_thinking` maps to the real `enable_thinking=False` kwarg
     /// `apply_chat_template` takes for reasoning models: Qwen3's template
@@ -185,7 +281,7 @@ impl ChatTemplate {
     /// tools %}`); `None` leaves it genuinely undefined, same reasoning as
     /// `enable_thinking` above, so a repo whose template never checks
     /// `tools` at all is unaffected either way.
-    pub fn render(&self, system: Option<&str>, user: &str, disable_thinking: bool, tools: Option<&json::Value>) -> Result<String, String> {
+    pub fn render(&self, messages: &[ChatMessage], disable_thinking: bool, tools: Option<&json::Value>) -> Result<String, String> {
         let mut env = Environment::new();
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
         // HF chat templates commonly call this helper (e.g. Llama 3's, when
@@ -197,12 +293,7 @@ impl ChatTemplate {
         env.add_template("chat", &self.source).map_err(|e| format!("template chat non valido: {e}"))?;
         let tmpl = env.get_template("chat").map_err(|e| e.to_string())?;
 
-        let mut messages = Vec::new();
-        if let Some(s) = system {
-            messages.push(context! { role => "system", content => s });
-        }
-        messages.push(context! { role => "user", content => user });
-
+        let messages: Vec<Value> = messages.iter().map(message_to_minijinja).collect();
         let enable_thinking = if disable_thinking { Value::from(false) } else { Value::UNDEFINED };
         let tools_value = tools.map(json_to_minijinja).unwrap_or(Value::UNDEFINED);
         tmpl.render(context! {
@@ -220,6 +311,18 @@ impl ChatTemplate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Builds the same single-turn conversation the pre-#60 tests used
+    /// (optional system + one user turn), so those tests stay unchanged
+    /// in substance, only in how they build the `messages` argument.
+    fn single_turn(system: Option<&str>, user: &str) -> Vec<ChatMessage> {
+        let mut messages = Vec::new();
+        if let Some(s) = system {
+            messages.push(ChatMessage::System(s.to_string()));
+        }
+        messages.push(ChatMessage::User(user.to_string()));
+        messages
+    }
 
     #[test]
     fn load_returns_none_without_tokenizer_config() {
@@ -250,7 +353,7 @@ mod tests {
             bos_token: String::new(),
             eos_token: "<|im_end|>".to_string(),
         };
-        let out = tmpl.render(Some("be terse"), "hello", false, None).unwrap();
+        let out = tmpl.render(&single_turn(Some("be terse"), "hello"), false, None).unwrap();
         assert_eq!(out, "<|im_start|>system\nbe terse<|im_end|>\n<|im_start|>user\nhello<|im_end|>\n<|im_start|>assistant\n");
     }
 
@@ -261,7 +364,7 @@ mod tests {
             bos_token: String::new(),
             eos_token: String::new(),
         };
-        assert_eq!(tmpl.render(None, "hi", false, None).unwrap(), "[user:hi]");
+        assert_eq!(tmpl.render(&single_turn(None, "hi"), false, None).unwrap(), "[user:hi]");
     }
 
     /// Exercises the Python-string-method (`pycompat`) and `raise_exception`
@@ -274,7 +377,7 @@ mod tests {
             bos_token: String::new(),
             eos_token: String::new(),
         };
-        assert_eq!(tmpl.render(None, "  role:payload  ", false, None).unwrap(), "payload");
+        assert_eq!(tmpl.render(&single_turn(None, "  role:payload  "), false, None).unwrap(), "payload");
     }
 
     /// The exact construct Qwen3's real template uses (see its doc comment
@@ -289,8 +392,8 @@ mod tests {
             bos_token: String::new(),
             eos_token: String::new(),
         };
-        assert_eq!(tmpl.render(None, "hi", true, None).unwrap(), "assistant<think></think>");
-        assert_eq!(tmpl.render(None, "hi", false, None).unwrap(), "assistant");
+        assert_eq!(tmpl.render(&single_turn(None, "hi"), true, None).unwrap(), "assistant<think></think>");
+        assert_eq!(tmpl.render(&single_turn(None, "hi"), false, None).unwrap(), "assistant");
     }
 
     #[test]
@@ -313,8 +416,8 @@ mod tests {
             eos_token: String::new(),
         };
         let tools = json::parse(r#"[{"name": "get_weather", "parameters": {"type": "object", "count": 1}}]"#).unwrap();
-        assert_eq!(tmpl.render(None, "hi", false, Some(&tools)).unwrap(), "get_weather:object:1;");
-        assert_eq!(tmpl.render(None, "hi", false, None).unwrap(), "NONE");
+        assert_eq!(tmpl.render(&single_turn(None, "hi"), false, Some(&tools)).unwrap(), "get_weather:object:1;");
+        assert_eq!(tmpl.render(&single_turn(None, "hi"), false, None).unwrap(), "NONE");
     }
 
     #[test]
@@ -357,5 +460,61 @@ mod tests {
         // verification prompts, see docs/models/qwen3.md) that happens to
         // also be a bare JSON object but was never meant as a tool call.
         assert!(detect_tool_call(r#"{"email": "jane@example.com", "amount": 420.50}"#).is_none());
+    }
+
+    #[test]
+    fn renders_an_assistant_turn_and_a_tool_turn_in_order() {
+        let tmpl = ChatTemplate {
+            source: "{% for m in messages %}[{{ m.role }}:{{ m.content }}]{% endfor %}".to_string(),
+            bos_token: String::new(),
+            eos_token: String::new(),
+        };
+        let messages = vec![
+            ChatMessage::User("what's the weather in Paris?".to_string()),
+            ChatMessage::Assistant { content: Some("checking now".to_string()), tool_calls: Vec::new() },
+            ChatMessage::Tool("sunny".to_string()),
+            ChatMessage::User("thanks".to_string()),
+        ];
+        assert_eq!(
+            tmpl.render(&messages, false, None).unwrap(),
+            "[user:what's the weather in Paris?][assistant:checking now][tool:sunny][user:thanks]"
+        );
+    }
+
+    /// An `Assistant` turn with no text, only a tool call. Mirrors how the
+    /// real templates actually read it: guarded with `{% if
+    /// message.content %}` before printing (never printed unconditionally
+    /// -- real Jinja2 prints a `none` value as the literal string "None",
+    /// which is exactly why every template tested guards it first rather
+    /// than relying on it being blank), and `tool_calls[0].function.name`/
+    /// `.arguments` reached through a nested `function` object, matching
+    /// Qwen2.5/Qwen3's and Llama 3's real `chat_template` source.
+    #[test]
+    fn renders_an_assistant_tool_call_turn_with_no_text_content() {
+        let tmpl = ChatTemplate {
+            source: "[{% if messages[0].content %}{{ messages[0].content }}{% endif %}|{% for tc in messages[0].tool_calls %}{{ tc.function.name }}:{{ tc.function.arguments.city }}{% endfor %}]".to_string(),
+            bos_token: String::new(),
+            eos_token: String::new(),
+        };
+        let arguments = json::parse(r#"{"city": "Paris"}"#).unwrap();
+        let messages = vec![ChatMessage::Assistant { content: None, tool_calls: vec![ToolCall { name: "get_weather".to_string(), arguments }] }];
+        assert_eq!(tmpl.render(&messages, false, None).unwrap(), "[|get_weather:Paris]");
+    }
+
+    /// The real reason `message_to_minijinja` builds an explicit map
+    /// instead of using `context!` for every field unconditionally: Llama
+    /// 3's actual template tests `'tool_calls' in message` (a dict-key
+    /// membership check), not truthiness. A text-only assistant turn must
+    /// render as plain text, not get misrouted into the "has tool_calls"
+    /// branch just because the key happens to exist with an empty value.
+    #[test]
+    fn a_text_only_assistant_turn_does_not_trigger_the_tool_calls_in_message_branch() {
+        let tmpl = ChatTemplate {
+            source: "{% for m in messages %}{% if 'tool_calls' in m %}HAS_KEY{% else %}{{ m.content }}{% endif %}{% endfor %}".to_string(),
+            bos_token: String::new(),
+            eos_token: String::new(),
+        };
+        let messages = vec![ChatMessage::Assistant { content: Some("plain answer".to_string()), tool_calls: Vec::new() }];
+        assert_eq!(tmpl.render(&messages, false, None).unwrap(), "plain answer");
     }
 }

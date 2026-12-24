@@ -14,16 +14,22 @@
 //! Only `POST /v1/chat/completions` and `GET /health` exist. The former
 //! mirrors OpenAI's request/response shape closely enough for existing SDKs
 //! and agent frameworks (Google ADK, LangChain/LangGraph, the raw OpenAI
-//! SDK pointed at a custom `base_url`) to talk to it, with one deliberate
-//! restriction: at most one `system` message and one `user` message --
-//! `chat::ChatTemplate::render` itself only supports a single user turn
-//! (see chat.rs), and multi-turn conversation state belongs with this same
-//! issue's eventual follow-up (tracked against #20, since serving a real
-//! conversation across requests is itself a concurrency/state question).
-//! A request with any other shape (assistant turns, several user turns) is
-//! rejected with a clear 400, not silently truncated to the last message.
+//! SDK pointed at a custom `base_url`) to talk to it. Issue #60 extended
+//! `chat::ChatTemplate::render` to take a full ordered conversation
+//! (`&[ChatMessage]`), so `parse_messages` below walks a request's whole
+//! `messages` array -- `system`/`user`/`assistant`/`tool` turns, in any
+//! number and order a real template actually supports -- rather than
+//! accepting only one system+user turn as the first version of this
+//! server did. One restriction remains, inherited from every real
+//! template tested (Llama 3's, Qwen2.5's, Qwen3's): a `system` message is
+//! only recognized as the very first message, and at most once -- not
+//! searched for anywhere in the list.
+//!
+//! `quern` still never executes a tool itself: a `tool`-role message's
+//! `content` is whatever the caller already obtained by running it,
+//! fed back as-is.
 
-use crate::chat::ChatTemplate;
+use crate::chat::{ChatMessage, ChatTemplate, ToolCall};
 use crate::generate::{self, CompletionRequest, LoadedModel, SamplingParams};
 use crate::hw;
 use crate::json;
@@ -53,15 +59,23 @@ fn usage() -> ! {
          \x20 \"model\": \"stringa libera, solo informativa -- un solo modello\n\
          \x20            per processo, quello di --model-dir\",\n\
          \x20 \"messages\": [ {{\"role\": \"system\", \"content\": \"...\"}},\n\
-         \x20                {{\"role\": \"user\", \"content\": \"...\"}} ],\n\
+         \x20                {{\"role\": \"user\", \"content\": \"...\"}},\n\
+         \x20                {{\"role\": \"assistant\", \"content\": null,\n\
+         \x20                 \"tool_calls\": [ {{\"id\": \"...\", \"type\": \"function\",\n\
+         \x20                   \"function\": {{\"name\": \"...\", \"arguments\": \"{{...}}\"}} }} ] }},\n\
+         \x20                {{\"role\": \"tool\", \"content\": \"...\"}},\n\
+         \x20                {{\"role\": \"user\", \"content\": \"...\"}} ] (issue #60: any\n\
+         \x20                ordering/number of turns a real template supports --\n\
+         \x20                see below for the one restriction),\n\
          \x20 \"max_tokens\": 64, \"temperature\": 0.8, \"top_p\": 1.0, \"top_k\": 0,\n\
          \x20 \"frequency_penalty\": 0.0, \"presence_penalty\": 0.0, \"seed\": 42,\n\
          \x20 \"enable_thinking\": true,\n\
          \x20 \"tools\": [ ... stessa forma di --tools, issue #56 ... ]\n\
          }}\n\n\
-         Al massimo un messaggio 'system' e un messaggio 'user' -- nessuna\n\
-         cronologia multi-turno in questa versione (vedi sopra). Risponde con\n\
-         la forma di OpenAI's chat.completion: choices[0].message (content, o\n\
+         Un messaggio 'system' e' riconosciuto solo se e' il primo della\n\
+         lista, e al massimo una volta -- non cercato altrove (stesso\n\
+         comportamento dei chat template reali testati). Risponde con la\n\
+         forma di OpenAI's chat.completion: choices[0].message (content, o\n\
          tool_calls se e' stata rilevata una tool call), finish_reason\n\
          ('stop'/'length'/'tool_calls'), usage.{{prompt,completion,total}}_tokens."
     );
@@ -167,7 +181,7 @@ fn handle_chat_completions(mut request: tiny_http::Request, model: &LoadedModel,
         Err(e) => return respond_error(request, 400, &e),
     };
 
-    let rendered = match template.render(chat_req.system.as_deref(), &chat_req.user, chat_req.disable_thinking, chat_req.tools.as_ref()) {
+    let rendered = match template.render(&chat_req.messages, chat_req.disable_thinking, chat_req.tools.as_ref()) {
         Ok(r) => r,
         Err(e) => return respond_error(request, 400, &format!("rendering del chat template fallito: {e}")),
     };
@@ -192,8 +206,7 @@ fn handle_chat_completions(mut request: tiny_http::Request, model: &LoadedModel,
 /// needed) apart from the HTTP/model-calling plumbing around it.
 struct ChatRequest {
     model: Option<String>,
-    system: Option<String>,
-    user: String,
+    messages: Vec<ChatMessage>,
     max_tokens: usize,
     seed: u64,
     sampling: SamplingParams,
@@ -201,32 +214,80 @@ struct ChatRequest {
     tools: Option<json::Value>,
 }
 
-/// At most one `system` message and one `user` message; anything else
-/// (an `assistant` turn, a second `user` turn, an unknown role) is
-/// rejected rather than silently dropped or collapsed, since this
-/// version's `ChatTemplate::render` only ever builds a single-user-turn
-/// prompt (see chat.rs) -- accepting a longer `messages` array here would
-/// quietly throw away conversation history instead of erroring loudly.
-fn parse_chat_request(body: &json::Value) -> Result<ChatRequest, String> {
-    let messages = body.get("messages").and_then(json::Value::as_arr).ok_or("'messages' mancante o non e' un array")?;
-    if messages.is_empty() {
+/// Walks a request's `messages` array into the ordered `Vec<ChatMessage>`
+/// `ChatTemplate::render` needs (issue #60). A `system` message is only
+/// accepted as the very first element, and at most once -- the same
+/// restriction every real template tested (Llama 3's, Qwen2.5's, Qwen3's)
+/// already imposes by reading `messages[0]['role']` directly rather than
+/// searching for a system role anywhere in the list; rejecting it here
+/// with a clear message is more useful than letting a misplaced system
+/// turn render as a stray `user`/`assistant` turn instead. An unknown role
+/// is rejected the same way, rather than silently dropped.
+fn parse_messages(raw: &[json::Value]) -> Result<Vec<ChatMessage>, String> {
+    if raw.is_empty() {
         return Err("'messages' e' vuoto".to_string());
     }
-
-    let mut system: Option<String> = None;
-    let mut user: Option<String> = None;
-    for m in messages {
+    let mut messages = Vec::with_capacity(raw.len());
+    for (i, m) in raw.iter().enumerate() {
         let role = m.get("role").and_then(json::Value::as_str).ok_or("ogni messaggio deve avere un campo 'role' stringa")?;
-        let content = m.get("content").and_then(json::Value::as_str).ok_or("ogni messaggio deve avere un campo 'content' stringa")?;
         match role {
-            "system" if system.is_none() => system = Some(content.to_string()),
-            "system" => return Err("al massimo un messaggio 'system' e' supportato in questa versione".to_string()),
-            "user" if user.is_none() => user = Some(content.to_string()),
-            "user" => return Err("al massimo un messaggio 'user' e' supportato in questa versione -- nessuna cronologia multi-turno (vedi issue #6/#20)".to_string()),
-            other => return Err(format!("role '{other}' non supportato in questa versione (solo 'system'/'user')")),
+            "system" if i == 0 => {
+                let content = m.get("content").and_then(json::Value::as_str).ok_or("il messaggio 'system' deve avere un campo 'content' stringa")?;
+                messages.push(ChatMessage::System(content.to_string()));
+            }
+            "system" => return Err("un messaggio 'system' e' accettato solo come primo messaggio, e al massimo una volta".to_string()),
+            "user" => {
+                let content = m.get("content").and_then(json::Value::as_str).ok_or("ogni messaggio 'user' deve avere un campo 'content' stringa")?;
+                messages.push(ChatMessage::User(content.to_string()));
+            }
+            "assistant" => {
+                let content = m.get("content").and_then(json::Value::as_str).map(str::to_string);
+                let tool_calls = match m.get("tool_calls") {
+                    None => Vec::new(),
+                    Some(v) => {
+                        let items = v.as_arr().ok_or("'tool_calls' deve essere un array")?;
+                        items.iter().map(parse_tool_call_from_request).collect::<Result<Vec<_>, _>>()?
+                    }
+                };
+                if content.is_none() && tool_calls.is_empty() {
+                    return Err("un messaggio 'assistant' deve avere 'content' o 'tool_calls'".to_string());
+                }
+                messages.push(ChatMessage::Assistant { content, tool_calls });
+            }
+            "tool" => {
+                let content = m.get("content").and_then(json::Value::as_str).ok_or("ogni messaggio 'tool' deve avere un campo 'content' stringa")?;
+                messages.push(ChatMessage::Tool(content.to_string()));
+            }
+            other => return Err(format!("role '{other}' non supportato (usare 'system'/'user'/'assistant'/'tool')")),
         }
     }
-    let user = user.ok_or("almeno un messaggio con role 'user' e' richiesto")?;
+    Ok(messages)
+}
+
+/// Reads one element of an `assistant` message's `tool_calls` array back
+/// into a `chat::ToolCall` -- the same type `detect_tool_call` produces
+/// from a model's own output, reused here so both directions (parsing a
+/// tool call out of a response, and replaying one back into a later
+/// request) agree on one representation. `function.arguments` is read
+/// either as a JSON-encoded string (OpenAI's real wire format) or, more
+/// leniently, as an already-parsed object (some callers might not bother
+/// re-encoding it) -- `id`/`type` are accepted and ignored: neither real
+/// template tested correlates a tool call back to a specific `tool`
+/// response by id (see this module's own doc comment).
+fn parse_tool_call_from_request(v: &json::Value) -> Result<ToolCall, String> {
+    let function = v.get("function").ok_or("ogni elemento di 'tool_calls' deve avere un campo 'function'")?;
+    let name = function.get("name").and_then(json::Value::as_str).ok_or("'function.name' mancante o non e' una stringa")?.to_string();
+    let arguments = match function.get("arguments") {
+        Some(json::Value::Str(s)) => json::parse(s).map_err(|e| format!("'function.arguments' non e' JSON valido: {e}"))?,
+        Some(other) => other.clone(),
+        None => json::Value::Obj(Default::default()),
+    };
+    Ok(ToolCall { name, arguments })
+}
+
+fn parse_chat_request(body: &json::Value) -> Result<ChatRequest, String> {
+    let raw_messages = body.get("messages").and_then(json::Value::as_arr).ok_or("'messages' mancante o non e' un array")?;
+    let messages = parse_messages(raw_messages)?;
 
     let tools = match body.get("tools") {
         None => None,
@@ -238,8 +299,7 @@ fn parse_chat_request(body: &json::Value) -> Result<ChatRequest, String> {
 
     Ok(ChatRequest {
         model: body.get("model").and_then(json::Value::as_str).map(str::to_string),
-        system,
-        user,
+        messages,
         max_tokens: body.get("max_tokens").and_then(json::Value::as_usize).unwrap_or(64),
         seed: body.get("seed").and_then(json::Value::as_f64).map(|n| n as u64).unwrap_or(42),
         sampling: SamplingParams {
@@ -373,8 +433,7 @@ mod tests {
     fn parses_system_and_user_with_defaults() {
         let body = obj(vec![("messages", json::Value::Arr(vec![msg("system", "be terse"), msg("user", "hi")]))]);
         let req = parse_chat_request(&body).unwrap();
-        assert_eq!(req.system.as_deref(), Some("be terse"));
-        assert_eq!(req.user, "hi");
+        assert_eq!(req.messages, vec![ChatMessage::System("be terse".to_string()), ChatMessage::User("hi".to_string())]);
         assert_eq!(req.max_tokens, 64);
         assert_eq!(req.seed, 42);
         assert_eq!(req.sampling.temp, 0.8);
@@ -387,8 +446,7 @@ mod tests {
     fn parses_user_only_without_a_system_message() {
         let body = obj(vec![("messages", json::Value::Arr(vec![msg("user", "hi")]))]);
         let req = parse_chat_request(&body).unwrap();
-        assert!(req.system.is_none());
-        assert_eq!(req.user, "hi");
+        assert_eq!(req.messages, vec![ChatMessage::User("hi".to_string())]);
     }
 
     #[test]
@@ -403,25 +461,89 @@ mod tests {
         assert!(parse_chat_request(&body).is_err());
     }
 
+    /// Issue #60: a second `user` turn is no longer rejected -- it's an
+    /// ordinary multi-turn conversation now that `ChatTemplate::render`
+    /// takes the whole ordered list.
     #[test]
-    fn rejects_a_second_user_turn_instead_of_silently_dropping_history() {
-        let body = obj(vec![("messages", json::Value::Arr(vec![msg("user", "first"), msg("user", "second")]))]);
-        match parse_chat_request(&body) {
-            Err(e) => assert!(e.contains("nessuna cronologia multi-turno") || e.contains("al massimo un messaggio 'user'")),
-            Ok(_) => panic!("a second user turn should have been rejected"),
+    fn accepts_a_full_multi_turn_conversation_in_order() {
+        let body = obj(vec![(
+            "messages",
+            json::Value::Arr(vec![
+                msg("system", "be terse"),
+                msg("user", "what's the weather in Paris?"),
+                msg("assistant", "checking now"),
+                msg("tool", "sunny"),
+                msg("user", "thanks"),
+            ]),
+        )]);
+        let req = parse_chat_request(&body).unwrap();
+        assert_eq!(
+            req.messages,
+            vec![
+                ChatMessage::System("be terse".to_string()),
+                ChatMessage::User("what's the weather in Paris?".to_string()),
+                ChatMessage::Assistant { content: Some("checking now".to_string()), tool_calls: Vec::new() },
+                ChatMessage::Tool("sunny".to_string()),
+                ChatMessage::User("thanks".to_string()),
+            ]
+        );
+    }
+
+    /// A `system` message anywhere but first is rejected, matching every
+    /// real template tested (`messages[0]['role'] == 'system'`, not a
+    /// search for a system role anywhere in the list).
+    #[test]
+    fn rejects_a_system_message_that_is_not_first() {
+        let body = obj(vec![("messages", json::Value::Arr(vec![msg("user", "hi"), msg("system", "be terse")]))]);
+        assert!(parse_chat_request(&body).is_err());
+    }
+
+    #[test]
+    fn rejects_a_second_system_message() {
+        let body = obj(vec![("messages", json::Value::Arr(vec![msg("system", "a"), msg("system", "b"), msg("user", "hi")]))]);
+        assert!(parse_chat_request(&body).is_err());
+    }
+
+    #[test]
+    fn rejects_an_unknown_role() {
+        let body = obj(vec![("messages", json::Value::Arr(vec![msg("user", "hi"), msg("narrator", "once upon a time")]))]);
+        assert!(parse_chat_request(&body).is_err());
+    }
+
+    #[test]
+    fn rejects_an_assistant_turn_with_neither_content_nor_tool_calls() {
+        let empty_assistant = obj(vec![("role", json::Value::Str("assistant".to_string()))]);
+        let body = obj(vec![("messages", json::Value::Arr(vec![msg("user", "hi"), empty_assistant]))]);
+        assert!(parse_chat_request(&body).is_err());
+    }
+
+    /// `function.arguments` as a JSON-encoded string -- OpenAI's actual
+    /// wire format, and what every real client (the OpenAI SDK, LangChain,
+    /// litellm/ADK) sends -- must come back as a parsed `json::Value`, not
+    /// stay a string, so it round-trips the same way `detect_tool_call`'s
+    /// own output does.
+    #[test]
+    fn parses_an_assistant_tool_calls_turn_with_json_encoded_string_arguments() {
+        let tool_call = obj(vec![
+            ("id", json::Value::Str("call_1".to_string())),
+            ("type", json::Value::Str("function".to_string())),
+            (
+                "function",
+                obj(vec![("name", json::Value::Str("get_weather".to_string())), ("arguments", json::Value::Str(r#"{"city":"Paris"}"#.to_string()))]),
+            ),
+        ]);
+        let assistant = obj(vec![("role", json::Value::Str("assistant".to_string())), ("content", json::Value::Null), ("tool_calls", json::Value::Arr(vec![tool_call]))]);
+        let body = obj(vec![("messages", json::Value::Arr(vec![msg("user", "weather in Paris?"), assistant]))]);
+        let req = parse_chat_request(&body).unwrap();
+        match &req.messages[1] {
+            ChatMessage::Assistant { content, tool_calls } => {
+                assert!(content.is_none());
+                assert_eq!(tool_calls.len(), 1);
+                assert_eq!(tool_calls[0].name, "get_weather");
+                assert_eq!(tool_calls[0].arguments.get("city").and_then(json::Value::as_str), Some("Paris"));
+            }
+            other => panic!("expected an Assistant message, got something else: {other:?}"),
         }
-    }
-
-    #[test]
-    fn rejects_an_assistant_turn() {
-        let body = obj(vec![("messages", json::Value::Arr(vec![msg("user", "hi"), msg("assistant", "hello")]))]);
-        assert!(parse_chat_request(&body).is_err());
-    }
-
-    #[test]
-    fn rejects_messages_without_a_user_turn() {
-        let body = obj(vec![("messages", json::Value::Arr(vec![msg("system", "be terse")]))]);
-        assert!(parse_chat_request(&body).is_err());
     }
 
     #[test]

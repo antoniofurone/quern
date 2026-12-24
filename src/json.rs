@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
+#[cfg_attr(test, derive(PartialEq))]
 pub enum Value {
     Null,
     Bool(bool),

@@ -491,7 +491,12 @@ pub fn run(mut args: impl Iterator<Item = String>) {
             tracing::error!(model_dir, "--chat richiesto ma nessun 'chat_template' in tokenizer_config.json per questo repo (serve una variante instruct/chat, non base)");
             process::exit(1);
         });
-        let rendered = template.render(system.as_deref(), &prompt, no_think, tools.as_ref()).unwrap_or_else(|e| {
+        let mut messages = Vec::new();
+        if let Some(s) = &system {
+            messages.push(chat::ChatMessage::System(s.clone()));
+        }
+        messages.push(chat::ChatMessage::User(prompt.clone()));
+        let rendered = template.render(&messages, no_think, tools.as_ref()).unwrap_or_else(|e| {
             tracing::error!(error = %e, "rendering del chat template fallito");
             process::exit(1);
         });
