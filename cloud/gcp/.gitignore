@@ -1,0 +1,5 @@
+# Per-run state (instance name, zone) provision.sh writes -- not secret
+# the way AWS's .keys/ is (gcloud manages its own SSH keys, no local
+# private key file to protect here), but still ephemeral run state that
+# doesn't belong committed.
+.state/
