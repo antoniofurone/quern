@@ -117,6 +117,8 @@ scripts/
                        possibly sharded) Hugging Face repo into a folder
   bench.py            repeatable prefill/decode throughput benchmark (see
                        Benchmarking below)
+  qualify.py          scripted correctness/behavior battery against `quern serve`
+                       (see Qualification below)
 ```
 
 Modules are split by responsibility: `json.rs`/`safetensors.rs` only know how to read
@@ -213,6 +215,35 @@ run and commit to commit. Narrow it down with `--models NAME [NAME...]`,
 `--threads N [N...]` or `--quantize on|off`; `--csv PATH` appends a row
 per result for tracking over time. Run `python3 scripts/bench.py --help`
 for the full list of options.
+
+## Qualification
+
+```bash
+python3 scripts/qualify.py --model-dir models/Qwen3-0.6B
+```
+
+Distinct from benchmarking above: this measures *behavior*, not
+throughput ([issue #66](https://github.com/antoniofurone/quern/issues/66)).
+Starts its own `quern serve` against `--model-dir`, then sends it the same
+five prompts used by hand, repeatedly, to compare model behavior across
+`docs/models/` (JSON extraction, PII substitution, a multi-item JSON
+array, a logic riddle, a multi-type PII listing), plus a full tool-call
+round trip (the model calls a stub `get_weather` tool, the result is fed
+back, a second request asks it to continue — issue #60's multi-turn
+support). Every raw response is saved to a JSON report file, not graded
+pass/fail: these are open-ended generations a human still has to read,
+the same way every manual model comparison in this project has been read
+so far. Exists so that qualifying a model on rented or company cloud
+hardware (issue #61's GPU work, issue #65's MoE models) is one command
+producing one file to read afterward, not a string of one-off manual
+`curl`/CLI calls that waste billed time deciding what to run next. Each
+request has its own timeout (`--timeout`, default 180s) so one stuck
+generation can't strand the server running forever; the server this
+script starts is always stopped again on exit, success or failure. Pass
+`--no-think` to send `enable_thinking: false` on every request (Qwen3-style
+reasoning models only); `--quantize`/`--threads` are forwarded to
+`quern serve` unchanged. Run `python3 scripts/qualify.py --help` for the
+full list of options.
 
 ## Downloading a model
 
