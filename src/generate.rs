@@ -5,7 +5,7 @@
 //! family's config has.
 
 use crate::bpe::Bpe;
-use crate::chat::ChatTemplate;
+use crate::chat::{self, ChatTemplate};
 use crate::gemma::GemmaModel;
 use crate::hw;
 use crate::json;
@@ -343,7 +343,8 @@ fn usage() -> ! {
     eprintln!(
         "uso: quern --model-dir DIR [--seed N] [--temp X] [--max N] [--max-ram-pct N]\n\
          [--quantize] [--threads N] [--top-k N] [--top-p X] [--frequency-penalty X]\n\
-         [--presence-penalty X] [--chat [--system TEXT]] \"prompt\"\n\n\
+         [--presence-penalty X] [--chat [--system TEXT] [--no-think] [--tools FILE]]\n\
+         \"prompt\"\n\n\
          DIR deve contenere config.json, vocab.json, merges.txt, model.safetensors\n\
          (vedi scripts/fetch_hf_model.py per scaricarli da Hugging Face).\n\n\
          --chat: applica il chat template reale del repo (letto da\n\
@@ -360,6 +361,13 @@ fn usage() -> ! {
          ragionamento <think>...</think> e va dritto alla risposta finale. Solo\n\
          insieme a --chat; nessun effetto su un template che non controlla\n\
          'enable_thinking' (es. Llama 3).\n\n\
+         --tools FILE: array JSON di definizioni di tool (name/description/\n\
+         parameters) iniettato come variabile 'tools' nel chat template --\n\
+         issue #56. Solo insieme a --chat. Se il modello genera una chiamata\n\
+         a tool riconoscibile (ChatML: <tool_call>...</tool_call>; Llama 3:\n\
+         l'intero turno e' un oggetto JSON nudo), nome e argomenti vengono\n\
+         loggati come evento 'tool call rilevata...' -- quern non esegue il\n\
+         tool ne' prosegue la conversazione da solo, vedi issue #56.\n\n\
          --max-ram-pct N: percentuale (1-100) della RAM disponibile usabile per i pesi\n\
          del modello; oltre quella soglia model.safetensors viene mappato in memoria\n\
          (mmap) invece che letto per intero. Default 50.\n\n\
@@ -404,6 +412,7 @@ pub fn run(mut args: impl Iterator<Item = String>) {
     let mut chat = false;
     let mut system: Option<String> = None;
     let mut no_think = false;
+    let mut tools_path: Option<String> = None;
 
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -421,14 +430,32 @@ pub fn run(mut args: impl Iterator<Item = String>) {
             "--chat" => chat = true,
             "--system" => system = Some(args.next().unwrap_or_else(|| usage())),
             "--no-think" => no_think = true,
+            "--tools" => tools_path = Some(args.next().unwrap_or_else(|| usage())),
             _ => prompt = Some(a),
         }
     }
     let model_dir = model_dir.unwrap_or_else(|| usage());
     let prompt = prompt.unwrap_or_else(|| usage());
-    if (system.is_some() || no_think) && !chat {
+    if (system.is_some() || no_think || tools_path.is_some()) && !chat {
         usage();
     }
+    // Parsed once here (not inside the `chat` branch below) so a malformed
+    // --tools file fails fast, before paying for a model load.
+    let tools: Option<json::Value> = tools_path.map(|path| {
+        let src = fs::read_to_string(&path).unwrap_or_else(|e| {
+            tracing::error!(path, error = %e, "lettura --tools fallita");
+            process::exit(1);
+        });
+        let parsed = json::parse(&src).unwrap_or_else(|e| {
+            tracing::error!(path, error = %e, "--tools non e' JSON valido");
+            process::exit(1);
+        });
+        if parsed.as_arr().is_none() {
+            tracing::error!(path, "--tools deve essere un array JSON di definizioni di tool");
+            process::exit(1);
+        }
+        parsed
+    });
     if max_ram_pct == 0 || max_ram_pct > 100 {
         usage();
     }
@@ -459,19 +486,28 @@ pub fn run(mut args: impl Iterator<Item = String>) {
     // not necessarily the same token (see chat.rs's `eos_token` doc
     // comment), and falls back to `model.eos_token_id()` if that string
     // isn't resolvable (no `eos_token` set, or not in this vocabulary).
-    let (toks_text, stop_id) = if chat {
+    let (toks_text, stop_id, tool_stop_id) = if chat {
         let template = ChatTemplate::load(&model_dir).unwrap_or_else(|| {
             tracing::error!(model_dir, "--chat richiesto ma nessun 'chat_template' in tokenizer_config.json per questo repo (serve una variante instruct/chat, non base)");
             process::exit(1);
         });
-        let rendered = template.render(system.as_deref(), &prompt, no_think).unwrap_or_else(|e| {
+        let rendered = template.render(system.as_deref(), &prompt, no_think, tools.as_ref()).unwrap_or_else(|e| {
             tracing::error!(error = %e, "rendering del chat template fallito");
             process::exit(1);
         });
         let stop_id = model.token_id_for(template.eos_token()).unwrap_or_else(|| model.eos_token_id());
-        (rendered, stop_id)
+        // Llama 3's real "builtin tool calling" ends a tool-call turn with
+        // `<|eom_id|>` ("end of message") instead of `eos_token`'s own
+        // `<|eot_id|>` ("end of turn") -- confirmed directly from a real
+        // `--chat --tools` generation against `Llama-3.2-1B-Instruct`,
+        // which otherwise never stops on its own and degenerates into
+        // repeating/hallucinating further tool calls (see issue #56).
+        // `token_id_for` resolves to `None` for a family without this
+        // literal token (Qwen2/Qwen3), making this a no-op there.
+        let tool_stop_id = if tools.is_some() { model.token_id_for("<|eom_id|>") } else { None };
+        (rendered, stop_id, tool_stop_id)
     } else {
-        (prompt.clone(), model.eos_token_id())
+        (prompt.clone(), model.eos_token_id(), None)
     };
 
     let mut toks = if chat { model.encode_chat(&toks_text) } else { model.encode(&toks_text) };
@@ -524,7 +560,7 @@ pub fn run(mut args: impl Iterator<Item = String>) {
     let decode_start = Instant::now();
     for i in 0..max_new {
         let next = sample(&logits, &sampling, &counts, &mut rng);
-        if next as u32 == stop_id {
+        if next as u32 == stop_id || tool_stop_id == Some(next as u32) {
             break;
         }
         toks.push(next);
@@ -568,6 +604,31 @@ pub fn run(mut args: impl Iterator<Item = String>) {
         context_len = window.len(),
         "generation complete"
     );
+
+    // Issue #56: only attempted when --tools was actually passed, since
+    // without it an ordinary JSON-shaped answer (this project's own
+    // JSON-extraction manual-verification prompts, for one) would
+    // otherwise risk being misread as a tool call -- Llama 3's format for
+    // one is a bare JSON object with no delimiter, indistinguishable from
+    // any other on the surface (see `chat::detect_tool_call`'s doc
+    // comment). Re-decodes just the generated tokens into a plain string
+    // for this check; the already-streamed stdout output above is left
+    // untouched either way -- printing the raw model output and reporting
+    // a detected tool call are deliberately separate concerns here, not
+    // routed through one or the other exclusively.
+    if tools.is_some() {
+        let mut detect_pending = Vec::new();
+        let mut generated_text = String::new();
+        for &t in &toks[start..] {
+            generated_text.push_str(&model.decode_token_streaming(t as u32, &mut detect_pending));
+        }
+        if !detect_pending.is_empty() {
+            generated_text.push_str(&String::from_utf8_lossy(&detect_pending));
+        }
+        if let Some(call) = chat::detect_tool_call(&generated_text) {
+            tracing::info!(tool_name = %call.name, tool_arguments = %json::to_string(&call.arguments), "tool call rilevata nella risposta del modello");
+        }
+    }
 }
 
 #[cfg(test)]

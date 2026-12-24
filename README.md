@@ -280,7 +280,8 @@ non-ASCII output (see `Bpe::decode_token_streaming` in `src/bpe.rs`).
 ```bash
 quern --model-dir DIR [--seed N] [--temp X] [--max N] [--max-ram-pct N] [--quantize]
       [--threads N] [--top-k N] [--top-p X] [--frequency-penalty X]
-      [--presence-penalty X] [--chat [--system TEXT] [--no-think]] "prompt"
+      [--presence-penalty X]
+      [--chat [--system TEXT] [--no-think] [--tools FILE]] "prompt"
 ```
 
 - `--model-dir DIR`: folder with `config.json`, a tokenizer and weight files
@@ -425,6 +426,31 @@ quern --model-dir DIR [--seed N] [--temp X] [--max N] [--max-ram-pct N] [--quant
   budget before ever reaching an answer (measured: `Qwen3-0.6B` without
   `--no-think` can still be mid-`<think>` at 400 generated tokens on a
   prompt this short).
+- `--tools FILE`: a JSON array of tool definitions (`name`/`description`/
+  `parameters`, the JSON-Schema-ish shape both families' real templates
+  expect), injected as the `tools` template variable
+  ([issue #56](https://github.com/antoniofurone/quern/issues/56)) -- the
+  tool-calling branches already present (and otherwise dormant) in
+  Qwen2/Qwen3's and Llama 3's real `chat_template`s activate on their own,
+  same reasoning as `--chat` itself: nothing family-specific to write for
+  *rendering* with tools in scope. Only valid with `--chat`. If the model's
+  response looks like a tool call, `quern` parses it out and logs it (as
+  `tool_name`/`tool_arguments`) instead of guessing a structured response
+  format for every family by hand -- confirmed two genuinely different
+  real formats: ChatML (Qwen2/Qwen3) wraps it in `<tool_call>...
+  </tool_call>` tags; Llama 3 prefixes a bare JSON object with the literal
+  `<|python_tag|>` token (confirmed from a real generation, not documented
+  in its own `chat_template` source) and, when making a tool call rather
+  than a final answer, ends the turn on `<|eom_id|>` instead of its usual
+  `eos_token` (`<|eot_id|>`) -- both resolved and checked so generation
+  still stops cleanly either way, instead of looping/hallucinating further
+  calls past the first one (confirmed this actually happens without the
+  fix: the same prompt looped into two more, increasingly made-up, tool
+  calls before `--max`). `quern` does not execute the tool itself, and a
+  full multi-turn loop (execute it, feed the result back, continue) isn't
+  implemented here -- deliberately left for the future API server
+  ([issue #6](https://github.com/antoniofurone/quern/issues/6)), which is
+  where conversation state across requests would actually live.
 
 Example:
 
