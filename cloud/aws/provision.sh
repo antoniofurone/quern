@@ -112,10 +112,16 @@ else
   fi
 fi
 
+# 80GB, not a smaller "should be plenty" guess: this AMI's own root
+# snapshot requires >=75GB (found the hard way -- RunInstances rejects
+# anything smaller with InvalidBlockDeviceMapping, naming the actual
+# minimum). gp3 storage is cheap relative to the GPU-hour itself, so a
+# little headroom above that floor costs effectively nothing extra for a
+# run lasting minutes.
 INSTANCE_ID=$(aws ec2 run-instances --region "$REGION" \
   --image-id "$AMI_ID" --instance-type "$INSTANCE_TYPE" \
   --key-name "$KEY_NAME" --security-group-ids "$SG_ID" \
-  --block-device-mappings '[{"DeviceName":"/dev/sda1","Ebs":{"VolumeSize":40,"VolumeType":"gp3","DeleteOnTermination":true}}]' \
+  --block-device-mappings '[{"DeviceName":"/dev/sda1","Ebs":{"VolumeSize":80,"VolumeType":"gp3","DeleteOnTermination":true}}]' \
   --tag-specifications 'ResourceType=instance,Tags=[{Key=Name,Value=quern-gpu-test},{Key=project,Value=quern}]' \
   --query 'Instances[0].InstanceId' --output text)
 echo "Launched instance: $INSTANCE_ID" >&2
