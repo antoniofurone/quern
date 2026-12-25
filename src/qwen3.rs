@@ -88,9 +88,10 @@
 //! Qwen2: `forward` only processes the new tokens, starting at `start_pos`.
 
 use crate::bpe::Bpe;
+use crate::gpu;
 use crate::hw;
 use crate::json;
-use crate::ops::{apply_rope, causal_gqa_attention, matmul_wt, moe_topk, rmsnorm, silu};
+use crate::ops::{apply_rope, causal_gqa_attention, moe_topk, rmsnorm, silu};
 use crate::safetensors::ModelWeights;
 use std::fs;
 
@@ -159,6 +160,10 @@ pub struct Qwen3Model {
     /// `lm_head.weight` when the checkpoint has its own, else
     /// `model.embed_tokens.weight` (see this module's doc comment).
     lm_head_name: String,
+    /// GPU/CPU matmul dispatch (issue #77) -- see `gpu::Matmul`'s own doc
+    /// comment. Every `ops::matmul_wt` call in this file goes through
+    /// this instead, dense and MoE paths alike.
+    matmul: gpu::Matmul,
 }
 
 /// Accumulated K/V for one layer: each entry is one position,
@@ -183,7 +188,11 @@ impl Qwen3Model {
     /// the model is memory-mapped instead of read whole into memory (see
     /// `ModelWeights::load_dir`). `quantize` converts weight matrices to
     /// int8 after loading (see `ModelWeights::quantize`, issue #4).
-    pub fn load(dir: &str, max_ram_pct: u8, quantize: bool) -> Result<(Qwen3Model, Bpe), String> {
+    /// `use_gpu` requests GPU offload for every matmul in `forward` (see
+    /// `gpu::Matmul`'s own doc comment, issue #77) -- degrades to the CPU
+    /// path on any machine/build where that isn't actually usable, never
+    /// fails just because GPU was asked for and isn't there.
+    pub fn load(dir: &str, max_ram_pct: u8, quantize: bool, use_gpu: bool) -> Result<(Qwen3Model, Bpe), String> {
         let config_path = join(dir, "config.json");
         let config_src = fs::read_to_string(&config_path).map_err(|e| format!("{config_path}: {e}"))?;
         let config = json::parse(&config_src)?;
@@ -310,7 +319,7 @@ impl Qwen3Model {
         }
 
         let cfg = Qwen3Config { vocab, ctx, d, heads, kv_heads, head_dim, layers: layers_n, ff, eps, rope_theta, eos_token_id, moe: moe_cfg };
-        let model = Qwen3Model { cfg, tensors, layers, lm_head_name };
+        let model = Qwen3Model { cfg, tensors, layers, lm_head_name, matmul: gpu::Matmul::new(use_gpu) };
 
         let bpe = Bpe::load_qwen2(&join(dir, "vocab.json"), &join(dir, "merges.txt"), &join(dir, "tokenizer.json"))?;
         Ok((model, bpe))
@@ -337,17 +346,17 @@ impl Qwen3Model {
     /// comment's "MoE" section).
     fn swiglu(&self, h: &[f32], rows: usize, d: usize, ff: usize, w: &SwiGluWeights) -> Vec<f32> {
         let gate_w = self.tensor(&w.gate_w);
-        let mut gate = matmul_wt(h, &gate_w, rows, d, ff);
+        let mut gate = self.matmul.matmul_wt(h, &gate_w, rows, d, ff);
         drop(gate_w);
         for e in gate.iter_mut() {
             *e = silu(*e);
         }
         let up_w = self.tensor(&w.up_w);
-        let up = matmul_wt(h, &up_w, rows, d, ff);
+        let up = self.matmul.matmul_wt(h, &up_w, rows, d, ff);
         drop(up_w);
         let fuse: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| g * u).collect();
         let down_w = self.tensor(&w.down_w);
-        matmul_wt(&fuse, &down_w, rows, ff, d)
+        self.matmul.matmul_wt(&fuse, &down_w, rows, ff, d)
     }
 
     /// Runs the forward pass only on the new tokens `new_toks`, which start
@@ -378,13 +387,13 @@ impl Qwen3Model {
             let h = rmsnorm(&x, tn, d, &ln1_w, self.cfg.eps, false);
 
             let q_w = self.tensor(&layer.q_w);
-            let mut q = matmul_wt(&h, &q_w, tn, d, q_dim);
+            let mut q = self.matmul.matmul_wt(&h, &q_w, tn, d, q_dim);
             drop(q_w);
             let k_w = self.tensor(&layer.k_w);
-            let mut k_new = matmul_wt(&h, &k_w, tn, d, kv_dim);
+            let mut k_new = self.matmul.matmul_wt(&h, &k_w, tn, d, kv_dim);
             drop(k_w);
             let v_w = self.tensor(&layer.v_w);
-            let v_new = matmul_wt(&h, &v_w, tn, d, kv_dim);
+            let v_new = self.matmul.matmul_wt(&h, &v_w, tn, d, kv_dim);
             drop(v_w);
 
             // QK-Norm: one head_dim-sized RMSNorm applied per head, before
@@ -405,7 +414,7 @@ impl Qwen3Model {
 
             let att = causal_gqa_attention(&q, &lc.k, &lc.v, tn, heads, kv_heads, hd, start_pos);
             let o_w = self.tensor(&layer.o_w);
-            let proj = matmul_wt(&att, &o_w, tn, q_dim, d);
+            let proj = self.matmul.matmul_wt(&att, &o_w, tn, q_dim, d);
             for i in 0..tn * d {
                 x[i] += proj[i];
             }
@@ -425,7 +434,7 @@ impl Qwen3Model {
                     let mut out = vec![0f32; tn * d];
                     for t in 0..tn {
                         let h_t = &h[t * d..(t + 1) * d];
-                        let router_logits = matmul_wt(h_t, &router_w_view, 1, d, experts.len());
+                        let router_logits = self.matmul.matmul_wt(h_t, &router_w_view, 1, d, experts.len());
                         for (expert_idx, weight) in moe_topk(&router_logits, moe.num_experts_per_tok, moe.norm_topk_prob) {
                             let expert_out = self.swiglu(h_t, 1, d, moe.moe_ff, &experts[expert_idx]);
                             for i in 0..d {
@@ -445,7 +454,13 @@ impl Qwen3Model {
         let x = rmsnorm(&x, tn, d, &norm_w, self.cfg.eps, false);
         let last = &x[(tn - 1) * d..tn * d];
         let lm_head = self.tensor(&self.lm_head_name);
-        (0..self.cfg.vocab).map(|tok| (0..d).map(|e| last[e] * lm_head[tok * d + e]).sum()).collect()
+        // `vocab` (151936 on every real Qwen3 checkpoint) makes this the
+        // single most expensive matmul in the whole forward pass -- worth
+        // routing through the dispatcher (and so through `ops::matmul_wt`'s
+        // own rayon parallelism on the CPU path, not a hand-rolled
+        // sequential loop) rather than writing it out by hand the way
+        // every other dense family in this project still does.
+        self.matmul.matmul_wt(last, &lm_head, 1, d, self.cfg.vocab)
     }
 }
 
@@ -464,7 +479,7 @@ mod tests {
     /// a generous budget; this test doesn't need that cache's speed
     /// benefit for a short prompt).
     fn load_real_model() -> Option<(Qwen3Model, Bpe)> {
-        match Qwen3Model::load("models/Qwen3-0.6B", 1, false) {
+        match Qwen3Model::load("models/Qwen3-0.6B", 1, false, false) {
             Ok(pair) => Some(pair),
             Err(_) => {
                 eprintln!("skipping: models/Qwen3-0.6B not present");

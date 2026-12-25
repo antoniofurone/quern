@@ -14,7 +14,7 @@
 //! `gpu` feature does compile cleanly here, confirmed by `cargo build
 //! --features gpu` on exactly this no-CUDA-installed machine. What was
 //! **not** possible to verify here, for the same reason: that
-//! for the same reason: that [`GpuMatmul::matmul_wt`] actually produces
+//! [`GpuMatmul::matmul_wt`] actually produces
 //! correct numbers, or that it's faster than `ops::matmul_wt` once the
 //! per-call host<->device transfer cost is included -- both need a real
 //! GPU to find out. [`matmul_wt_matches_cpu_on_random_input`] exists for
@@ -22,13 +22,18 @@
 //! only ever *run* -- and so only ever actually confirm correctness -- on
 //! a machine where [`available`] returns `true`.
 //!
-//! Not wired into any model's forward pass yet (`gemma.rs`/`qwen2.rs`/
-//! `llama.rs`/`qwen3.rs`/`model.rs` all still call `ops::matmul`/
-//! `matmul_wt` unconditionally): swapping the hot path over is a separate,
-//! later step, deliberately not taken here until the test above has
-//! actually run and passed once, and the host<->device transfer cost
-//! per forward-pass call has been measured against the CPU path -- not
-//! assumed to be a win just because the matmul itself can be faster.
+//! [`Matmul`] (issue #77) is the actual wiring: a per-model dispatcher that
+//! calls [`GpuMatmul::matmul_wt`] when `--gpu` was requested and a device
+//! is actually usable, falling back to `ops::matmul_wt` otherwise --
+//! `qwen3.rs` is the only family that holds one so far (both its dense
+//! and MoE paths), `gemma.rs`/`qwen2.rs`/`llama.rs`/`model.rs` still call
+//! `ops::matmul`/`matmul_wt` directly. Opt-in (`--gpu`, default off), not
+//! automatic just because `available()` is true: the per-call
+//! host<->device transfer cost is a real tradeoff, not a strict win, and
+//! this project's own no-GPU dev machine can't measure which way it goes
+//! for any given model/sequence length -- see
+//! `docs/benchmarks/gpu-wired-forward-pass.md` for where that measurement
+//! is tracked once rented hardware is used for it.
 
 #[cfg(feature = "gpu")]
 use cudarc::cublas::sys::cublasOperation_t;
@@ -66,6 +71,75 @@ pub fn available() -> bool {
     #[cfg(not(feature = "gpu"))]
     {
         false
+    }
+}
+
+/// Per-model GPU/CPU matmul dispatcher (issue #77) -- the one thing a
+/// model's forward pass needs to hold and call instead of
+/// `ops::matmul_wt` directly to pick up GPU offload, without a
+/// `cfg(feature = "gpu")` at every call site: that cfg-gating lives here
+/// instead, once.
+pub struct Matmul {
+    #[cfg(feature = "gpu")]
+    gpu: Option<GpuMatmul>,
+}
+
+impl Matmul {
+    /// `use_gpu = false` (the CLI's `--gpu` flag defaults to this) always
+    /// takes the CPU path, regardless of what hardware is present: GPU
+    /// offload is opt-in, not automatic just because [`available`] is
+    /// true (see this module's own doc comment for why). `use_gpu =
+    /// true` on a machine where the `gpu` feature isn't compiled in, or
+    /// where no device actually initializes, falls back to the CPU path
+    /// too, logging why once here rather than failing outright -- same
+    /// "degrade, don't crash" posture as every other hardware-detection
+    /// path in this project (see `hw.rs`).
+    pub fn new(use_gpu: bool) -> Self {
+        #[cfg(feature = "gpu")]
+        {
+            if !use_gpu {
+                return Self { gpu: None };
+            }
+            if !available() {
+                tracing::warn!("--gpu requested but no CUDA device is available; using the CPU");
+                return Self { gpu: None };
+            }
+            match GpuMatmul::new() {
+                Ok(g) => {
+                    tracing::info!("GPU active for matmul (cuBLAS)");
+                    Self { gpu: Some(g) }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "GPU initialization failed; using the CPU");
+                    Self { gpu: None }
+                }
+            }
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            if use_gpu {
+                tracing::warn!("--gpu requested but this binary wasn't built with the 'gpu' feature; using the CPU");
+            }
+            Self {}
+        }
+    }
+
+    /// Same contract as `ops::matmul_wt`, dispatched to the GPU when one
+    /// was initialized at construction, else to the CPU. A GPU call that
+    /// fails at runtime (e.g. a transient device error) logs a warning
+    /// and falls back to the CPU for that one call, rather than
+    /// poisoning every subsequent call in this model's generation --
+    /// not expected to actually happen in practice, but a wrong answer
+    /// from a hard crash here would be worse than one slow call.
+    pub fn matmul_wt(&self, a: &[f32], w: &[f32], t: usize, n: usize, m: usize) -> Vec<f32> {
+        #[cfg(feature = "gpu")]
+        if let Some(gpu) = &self.gpu {
+            match gpu.matmul_wt(a, w, t, n, m) {
+                Ok(y) => return y,
+                Err(e) => tracing::warn!(error = %e, "GPU matmul failed for this call; falling back to the CPU"),
+            }
+        }
+        crate::ops::matmul_wt(a, w, t, n, m)
     }
 }
 
@@ -143,6 +217,32 @@ mod tests {
     fn available_is_false_without_the_gpu_feature() {
         #[cfg(not(feature = "gpu"))]
         assert!(!available());
+    }
+
+    /// `Matmul::new(true)` must still produce a *working* dispatcher on
+    /// a machine with no `gpu` feature (or no device) -- the whole point
+    /// of `Matmul` is that `use_gpu = true` degrades to the CPU path
+    /// rather than panicking or silently doing nothing. Runs regardless
+    /// of the `gpu` feature or real hardware, unlike
+    /// `matmul_wt_matches_cpu_on_random_input` below; tolerance-based
+    /// (not exact equality) because `use_gpu = true` on a real device
+    /// takes the actual cuBLAS path, whose floating-point accumulation
+    /// order differs from the CPU's.
+    #[test]
+    fn matmul_dispatches_correctly_regardless_of_use_gpu() {
+        let (t, n, m) = (4, 5, 3);
+        let mut rng = crate::rng::Rng::new(7);
+        let a: Vec<f32> = (0..t * n).map(|_| rng.uniform() * 2.0 - 1.0).collect();
+        let w: Vec<f32> = (0..m * n).map(|_| rng.uniform() * 2.0 - 1.0).collect();
+        let expected = crate::ops::matmul_wt(&a, &w, t, n, m);
+
+        for use_gpu in [false, true] {
+            let dispatcher = Matmul::new(use_gpu);
+            let actual = dispatcher.matmul_wt(&a, &w, t, n, m);
+            for (e, g) in expected.iter().zip(actual.iter()) {
+                assert!((e - g).abs() < 1e-3, "use_gpu={use_gpu}: expected {e}, got {g}");
+            }
+        }
     }
 
     /// Only actually exercises `GpuMatmul` when both the `gpu` feature is
