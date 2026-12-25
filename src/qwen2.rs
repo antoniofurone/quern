@@ -302,7 +302,11 @@ mod tests {
     /// same logits as a single forward pass over the whole sequence at
     /// once. For Qwen2 this also exercises the q/k/v bias terms and GQA
     /// (2 KV heads here, not MQA's 1 like `gemma-2b`).
+    ///
+    /// `#[ignore]`d by default -- see `model.rs`'s equivalent test's own
+    /// comment and README's "Testing" section.
     #[test]
+    #[ignore = "loads a full real model -- run via `cargo test -- --ignored --test-threads=1`, see README's Testing section"]
     fn incremental_forward_matches_single_pass_forward() {
         let Some((model, bpe)) = load_real_model() else { return };
         let toks: Vec<usize> = bpe.encode("The quick brown fox").into_iter().map(|t| t as usize).collect();

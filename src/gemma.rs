@@ -288,7 +288,11 @@ mod tests {
     /// same logits as a single forward pass over the whole sequence at
     /// once. For Gemma this also exercises GQA/MQA's K/V grouping and RoPE
     /// at a non-zero `start_pos`, neither of which GPT-2 has.
+    ///
+    /// `#[ignore]`d by default -- see `model.rs`'s equivalent test's own
+    /// comment and README's "Testing" section.
     #[test]
+    #[ignore = "loads a full real model -- run via `cargo test -- --ignored --test-threads=1`, see README's Testing section"]
     fn incremental_forward_matches_single_pass_forward() {
         let Some((model, bpe)) = load_real_model() else { return };
         let toks: Vec<usize> = bpe.encode("The quick brown fox").into_iter().map(|t| t as usize).collect();

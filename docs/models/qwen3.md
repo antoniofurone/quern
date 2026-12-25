@@ -1,15 +1,25 @@
-# Qwen3 (dense sizes)
+# Qwen3 (dense and MoE)
 
-`quern` implements the `Qwen3ForCausalLM` architecture, read at runtime
-from `config.json` the same way as every other family: dimensions are
-never hardcoded. Architecture reference: Hugging Face transformers' own
-`modeling_qwen3.py`/`configuration_qwen3.py`. Scoped to the *dense*
-checkpoints only (0.6B/1.7B/4B/8B/14B/32B) — the larger Qwen3-MoE variants
-are out of scope, same reasoning as excluding other families' MoE-sized
-siblings. See [issue #50](https://github.com/antoniofurone/quern/issues/50).
+`quern` implements both `Qwen3ForCausalLM` (dense) and `Qwen3MoeForCausalLM`
+(Mixture-of-Experts) in the same file, read at runtime from `config.json`
+the same way as every other family: dimensions are never hardcoded.
+Architecture reference: Hugging Face transformers' own `modeling_qwen3.py`/
+`configuration_qwen3.py` for the dense sizes (0.6B/1.7B/4B/8B/14B/32B, see
+[issue #50](https://github.com/antoniofurone/quern/issues/50)) and
+`modeling_qwen3_moe.py`/`configuration_qwen3_moe.py` for the MoE ones
+(`Qwen3-30B-A3B`/`Qwen3-235B-A22B`, see
+[issue #65](https://github.com/antoniofurone/quern/issues/65)). Attention,
+RoPE and QK-Norm are identical between the two; only the per-layer FFN
+block differs — see "MoE (Mixture-of-Experts)" below.
 
-Repo tested: `Qwen/Qwen3-0.6B` (28 layers, ungated — no HF token needed,
-unlike Gemma/Llama 3.2).
+Repo tested against real weights: `Qwen/Qwen3-0.6B` (28 layers, ungated —
+no HF token needed, unlike Gemma/Llama 3.2) for the dense path. The MoE
+path's config/tensor-name handling is verified against `Qwen3-30B-A3B`'s
+and `Qwen3-235B-A22B`'s real `config.json`/`model.safetensors.index.json`
+(fetched directly, not assumed), but neither checkpoint fits this
+project's own dev machine (30B+ total params) — the forward pass itself
+has no real-weights test yet; see "MoE (Mixture-of-Experts)" below for
+what coverage exists instead.
 
 Of the families `quern` already supported, Qwen3 is closest to
 [Qwen2/Qwen2.5's](qwen2.md): both use RoPE, grouped-query attention, plain
@@ -36,6 +46,17 @@ vocab=151936 ctx=40960` for `Qwen3-0.6B`):
 | `rms_norm_eps` | (used internally) | Epsilon added before every RMSNorm's reciprocal square root (including QK-Norm's), default `1e-6`. |
 | `rope_theta` | (used internally) | Base for RoPE's frequency geometric sequence; `1000000.0` for `Qwen3-0.6B`. |
 
+MoE-only fields (absent from every dense checkpoint — this is the field
+`quern` actually checks to decide dense vs. MoE, not the model name):
+
+| Name (HF `config.json`) | Meaning |
+| --- | --- |
+| `num_experts` | Total experts per MoE layer (`128` on both `Qwen3-30B-A3B` and `Qwen3-235B-A22B`). Absence of this field (not a value of `0`) is what `quern` treats as "this is a dense checkpoint." |
+| `num_experts_per_tok` | How many experts each token actually routes to (`8` on both real targets) — the "active" part of "30B total, ~3B active." |
+| `moe_intermediate_size` | Each expert's own SwiGLU MLP width — much narrower than a dense model's `intermediate_size` at the same `hidden_size` (`768` vs. dense-equivalent scale on `Qwen3-30B-A3B`), since there are many of them. |
+| `norm_topk_prob` | Whether the selected experts' router weights get renormalized to sum to 1 (`true` on both real targets). |
+| `decoder_sparse_step` / `mlp_only_layers` | Per-layer dense-vs-MoE selection (see "MoE" below) — `1` / `[]` on both real targets, meaning every layer is MoE; implemented generally anyway, in case a future checkpoint mixes the two. |
+
 No dense Qwen3 size sets `use_sliding_window`/`sliding_window` (confirmed
 `false`/`null` from 0.6B through 14B's real `config.json`), unlike some
 other families — so there's no local/global attention split to handle
@@ -57,8 +78,11 @@ flowchart TD
         C5 --> C6["o_proj projection (no bias)"]
         C6 --> C7(("x += attn_out<br/>(residual)"))
         C7 --> C8["RMSNorm(x) [post_attention_layernorm]"]
-        C8 --> C9["SwiGLU MLP: down_proj(silu(gate_proj(x)) * up_proj(x)), no bias anywhere here"]
-        C9 --> C10(("x += mlp_out<br/>(residual)"))
+        C8 --> C9{"this layer MoE?<br/>(see 'MoE' below)"}
+        C9 -- "dense" --> C9D["SwiGLU MLP: down_proj(silu(gate_proj(x)) * up_proj(x)), no bias anywhere here"]
+        C9 -- "MoE, per token" --> C9M["router top-k (ops::moe_topk) -><br/>each selected expert's own SwiGLU MLP,<br/>weighted-summed by router probability"]
+        C9D --> C10(("x += mlp_out<br/>(residual)"))
+        C9M --> C10
     end
 
     C --> L
@@ -105,6 +129,62 @@ All read from the actual weights and transformers' own reference source
   `ops::silu`, no embedding scaling, `nn.Linear` weight layout
   (`ops::matmul_wt`), GQA and RoPE — is identical to Qwen2 and reused
   without modification.
+
+## MoE (Mixture-of-Experts)
+
+`Qwen3-30B-A3B` (30B total params, ~3B active per token) and
+`Qwen3-235B-A22B` (235B total, ~22B active) replace each MoE layer's
+single dense SwiGLU MLP with a router plus many smaller SwiGLU experts.
+Confirmed directly from both checkpoints' real `config.json`/
+`model.safetensors.index.json` — not assumed from MoE routing in general:
+
+- **Tensors per MoE layer**: `mlp.gate.weight` (the router, `[num_experts,
+  hidden_size]`) and, for each expert `e` in `0..num_experts`,
+  `mlp.experts.{e}.gate_proj.weight`/`up_proj.weight`/`down_proj.weight` —
+  same three projections as the dense MLP, just `moe_intermediate_size`
+  wide instead of `intermediate_size`. **No shared expert** on either real
+  target (unlike Qwen1.5-MoE/Qwen2-MoE's `shared_expert*` tensors) — no
+  such tensor appears in either checkpoint's weight map.
+- **Per-layer dense-vs-MoE selection**: copied verbatim from HF's
+  `Qwen3MoeDecoderLayer.__init__`, not reconstructed from the shape both
+  real targets happen to have: a layer is MoE when `layer_idx not in
+  mlp_only_layers` AND `num_experts > 0` AND `(layer_idx + 1) %
+  decoder_sparse_step == 0`. Both real targets have `mlp_only_layers: []`
+  and `decoder_sparse_step: 1`, so every layer is MoE regardless of the
+  exact off-by-one in that formula — implemented for forward
+  compatibility with a future checkpoint that actually mixes dense and
+  sparse layers, not something either real target exercises today.
+- **Routing** (`ops::moe_topk`): softmax the router's logits over *all*
+  experts first, then pick the `num_experts_per_tok` largest resulting
+  probabilities — softmax-then-topk, not topk-then-softmax, confirmed
+  from the reference `Qwen3MoeSparseMoeBlock.forward`
+  (`routing_weights = softmax(router_logits)`, *then*
+  `torch.topk(routing_weights, top_k)`). When `norm_topk_prob` is set
+  (`true` on both real targets), just the selected `top_k` weights are
+  renormalized to sum to 1 afterward.
+- **Per-token, not per-batch**: unlike the dense MLP, which runs one
+  matmul over all `tn` tokens in the batch at once, each token in an MoE
+  layer routes to its own subset of experts — there's no single weight
+  matrix shared across the whole batch to multiply against in one call.
+  `qwen3.rs`'s `forward` loops per token for the MoE branch, running each
+  selected expert's SwiGLU MLP (the same `swiglu` helper the dense path
+  uses, just called with `rows = 1`) and summing its output scaled by the
+  router weight.
+- **RAM**: total RAM scales with *total* params, not active params —
+  `Qwen3-30B-A3B` is still ~30B params on disk/in RAM (plus every
+  expert's weights get resolved at load time, e.g. 128 experts × 3
+  tensors × 48 layers for `Qwen3-30B-A3B`, so a checkpoint missing even
+  one expert's weights fails at load, not partway through a generation
+  once that expert happens to get routed to).
+
+**What's actually tested**: the routing math itself
+(`ops::tests::moe_topk_*`, including a test shaped exactly like both real
+targets' config — 128 experts, top-8) is unit-tested against known
+inputs. The MoE forward pass end-to-end, against real `Qwen3-30B-A3B`/
+`Qwen3-235B-A22B` weights, has no test here — neither checkpoint fits
+this project's own dev machine. Qualifying it needs rented/company
+hardware (see the root README's [Qualification](../../README.md#qualification)
+section and `cloud/runpod/`), not yet done.
 
 ## Weights format: BF16 `model.safetensors`
 

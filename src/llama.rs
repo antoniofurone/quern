@@ -318,7 +318,11 @@ mod tests {
     /// sequence at once. For Llama 3 this also exercises the "llama3" RoPE
     /// frequency rescaling at non-zero `start_pos` (plain RoPE's position-
     /// zero no-op doesn't exercise the scaling math at all).
+    ///
+    /// `#[ignore]`d by default -- see `model.rs`'s equivalent test's own
+    /// comment and README's "Testing" section.
     #[test]
+    #[ignore = "loads a full real model -- run via `cargo test -- --ignored --test-threads=1`, see README's Testing section"]
     fn incremental_forward_matches_single_pass_forward() {
         let Some((model, bpe)) = load_real_model() else { return };
         let toks: Vec<usize> = bpe.encode("The quick brown fox").into_iter().map(|t| t as usize).collect();

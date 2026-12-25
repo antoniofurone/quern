@@ -18,6 +18,11 @@ exactly this distinction).
 - `gpu-offload-cuda.md` — issue #61's real-GPU correctness check: does
   `gpu::GpuMatmul::matmul_wt`'s cuBLAS call produce correct numbers on an
   actual CUDA device? **Passed**, on RunPod — see that file.
+- `qwen3-moe-qualification.md` — issue #65's MoE forward pass, against a
+  real `Qwen3-30B-A3B`/`Qwen3-235B-A22B` checkpoint: does it load, run,
+  and generate coherent text, and does the "~3B active of 30B total"
+  throughput claim hold up? **Not yet run** — neither checkpoint fits
+  this project's own dev machine.
 - `raw/` — the unedited log output `run_gpu_qualification.sh` downloads
   from each run, one file per run, timestamped and tagged by provider in
   the name (`-runpod-`, or `-gcp-`/untagged for the two kept for future

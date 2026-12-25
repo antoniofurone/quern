@@ -15,7 +15,9 @@ pip install -r requirements.txt
 ```
 
 In another terminal, start the server each sample points at (adjust
-`--model-dir` and the port in the script if you use a different one):
+`--model-dir` and the port in the script if you use a different one;
+`quern` here means the built binary — see the top-level README's
+"Build" section if `quern: command not found`):
 
 ```sh
 quern serve --model-dir models/Llama-3.2-1B-Instruct --port 8100   # langchain_chat.py, google_adk_chat.py

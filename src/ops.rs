@@ -301,6 +301,39 @@ pub fn softmax(v: &mut [f32]) {
     }
 }
 
+/// Mixture-of-Experts top-k routing for one token's router logits
+/// (`num_experts` long): softmax over *all* experts first, then pick the
+/// `top_k` largest resulting probabilities, optionally renormalizing just
+/// those `top_k` weights to sum to 1. Returns `(expert_index, weight)`
+/// pairs, weight-descending.
+///
+/// Matches Hugging Face's reference `Qwen3MoeSparseMoeBlock.forward`
+/// verbatim (confirmed against `modeling_qwen3_moe.py`, not assumed from
+/// MoE routing in general): `routing_weights = softmax(router_logits)`,
+/// *then* `torch.topk(routing_weights, top_k)` -- softmax before topk,
+/// not topk-then-softmax (the two only differ in the renormalization
+/// step below, but getting the order right is what `norm_topk_prob`
+/// actually renormalizes). `norm_topk_prob` is `true` on both of this
+/// project's real MoE targets (`Qwen3-30B-A3B`/`Qwen3-235B-A22B`).
+pub fn moe_topk(router_logits: &[f32], top_k: usize, norm_topk_prob: bool) -> Vec<(usize, f32)> {
+    let mut probs = router_logits.to_vec();
+    softmax(&mut probs);
+
+    let mut ranked: Vec<(usize, f32)> = probs.into_iter().enumerate().collect();
+    ranked.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+    ranked.truncate(top_k);
+
+    if norm_topk_prob {
+        let sum: f32 = ranked.iter().map(|(_, w)| w).sum();
+        if sum > 0.0 {
+            for (_, w) in ranked.iter_mut() {
+                *w /= sum;
+            }
+        }
+    }
+    ranked
+}
+
 /// Tanh approximation of GELU ("gelu_new", the same one used by GPT-2/BERT,
 /// and -- verified against Google's reference implementation -- by
 /// Gemma's GeGLU MLP too).
@@ -523,6 +556,85 @@ mod tests {
         let sum: f32 = v.iter().sum();
         assert!((sum - 1.0).abs() < 1e-6);
         assert!(v[0] < v[1] && v[1] < v[2]);
+    }
+
+    #[test]
+    fn moe_topk_picks_the_k_largest_logits_in_weight_descending_order() {
+        // Index 2 has the largest logit, then 0, then 4 -- 1 and 3 must
+        // never be selected regardless of softmax's exact values.
+        let logits = [5.0, 0.0, 10.0, -3.0, 2.0];
+        let picked = moe_topk(&logits, 3, false);
+        let indices: Vec<usize> = picked.iter().map(|(i, _)| *i).collect();
+        assert_eq!(indices, vec![2, 0, 4]);
+        assert!(picked[0].1 > picked[1].1 && picked[1].1 > picked[2].1, "weights must be descending: {picked:?}");
+    }
+
+    #[test]
+    fn moe_topk_without_norm_topk_prob_keeps_raw_softmax_weights() {
+        // Without renormalization, the top_k weights are a strict subset
+        // of a full softmax's probabilities -- they must NOT sum to 1
+        // (unless top_k happens to cover the whole distribution, not the
+        // case here: 2 of 4 experts selected).
+        let logits = [1.0, 2.0, 3.0, 4.0];
+        let mut full = logits;
+        softmax(&mut full);
+
+        let picked = moe_topk(&logits, 2, false);
+        assert_eq!(picked.len(), 2);
+        for (idx, w) in &picked {
+            assert!((w - full[*idx]).abs() < 1e-6, "expert {idx}: {w} should equal raw softmax prob {}", full[*idx]);
+        }
+        let sum: f32 = picked.iter().map(|(_, w)| w).sum();
+        assert!(sum < 1.0 - 1e-6, "raw top-2-of-4 weights summed to {sum}, expected < 1");
+    }
+
+    #[test]
+    fn moe_topk_with_norm_topk_prob_renormalizes_selected_weights_to_one() {
+        let logits = [1.0, 2.0, 3.0, 4.0];
+        let picked = moe_topk(&logits, 2, true);
+        assert_eq!(picked.len(), 2);
+        let sum: f32 = picked.iter().map(|(_, w)| w).sum();
+        assert!((sum - 1.0).abs() < 1e-6, "renormalized top-k weights summed to {sum}, expected 1");
+        // Renormalizing must preserve relative order/ratio between the
+        // two selected experts, only rescale their combined total.
+        assert!(picked[0].1 > picked[1].1);
+    }
+
+    #[test]
+    fn moe_topk_matches_real_qwen3_moe_shape_128_experts_top_8() {
+        // Mirrors Qwen3-30B-A3B/Qwen3-235B-A22B's real config
+        // (num_experts=128, num_experts_per_tok=8, norm_topk_prob=true) --
+        // not a toy size, to catch anything that only breaks at scale
+        // (e.g. an accidental O(n^2) that's fine at n=4 but not n=128, or
+        // a sort that silently drops ties).
+        let num_experts = 128;
+        let top_k = 8;
+        // Deterministic pseudo-random-ish spread of logits, no RNG
+        // dependency: distinct enough values that ties aren't an issue,
+        // reproducible across runs.
+        let logits: Vec<f32> = (0..num_experts).map(|i| ((i * 37 % 101) as f32) / 10.0).collect();
+
+        let picked = moe_topk(&logits, top_k, true);
+        assert_eq!(picked.len(), top_k);
+
+        // No duplicate experts selected.
+        let mut indices: Vec<usize> = picked.iter().map(|(i, _)| *i).collect();
+        indices.sort_unstable();
+        indices.dedup();
+        assert_eq!(indices.len(), top_k, "selected experts must be distinct");
+
+        // Every selected expert's logit must be >= every unselected one's
+        // (the actual "top-k" property, independent of softmax/renorm).
+        let min_selected_logit = picked.iter().map(|(i, _)| logits[*i]).fold(f32::INFINITY, f32::min);
+        for (i, &logit) in logits.iter().enumerate() {
+            if !indices.contains(&i) {
+                assert!(logit <= min_selected_logit, "unselected expert {i} (logit {logit}) beats selected min {min_selected_logit}");
+            }
+        }
+
+        let sum: f32 = picked.iter().map(|(_, w)| w).sum();
+        assert!((sum - 1.0).abs() < 1e-5, "renormalized weights summed to {sum}, expected 1");
+        assert!(picked.iter().all(|(_, w)| *w > 0.0 && w.is_finite()));
     }
 
     #[test]
