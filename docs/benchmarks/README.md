@@ -21,10 +21,16 @@ exactly this distinction).
 - `qwen3-moe-qualification.md` — issue #65's MoE forward pass, against a
   real `Qwen3-30B-A3B`/`Qwen3-235B-A22B` checkpoint: does it load, run,
   and generate coherent text, and does the "~3B active of 30B total"
-  throughput claim hold up? **Load+run passed**, on RunPod — produces a
-  correct, coherent completion against real bf16 weight data; a second
-  run to capture load-time/quality numbers hit a pod-specific cgroup
-  memory limit and got OOM-killed (also documented) — see that file.
+  throughput claim hold up? **Load+run passed**, on RunPod, confirmed
+  three independent times, including a real `load_ms` measurement
+  (~76s for 57GB of weights); the "~3B active" throughput claim does
+  **not** hold up as fast as hoped (~0.2-0.3 decode tok/s, slower than
+  a similarly-active-param dense model) — not yet isolated from this
+  provider's own pod-to-pod hardware variance. The quality battery
+  (`qualify.py`) against this checkpoint is still open. Two earlier
+  runs got OOM-killed on a too-tight per-pod cgroup memory limit,
+  which also surfaced and fixed a real bug in this qualification's own
+  script — see that file for all five runs.
 - `gpu-wired-forward-pass.md` — issue #77's end-to-end GPU wiring
   (`src/qwen3.rs` only, via `gpu::Matmul`): does `--gpu` produce the
   same tokens as the CPU path, and is the per-call host↔device transfer
