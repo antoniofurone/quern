@@ -57,7 +57,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 fn usage() -> ! {
     eprintln!(
-        "uso: quern serve --model-dir DIR [--port N] [--max-ram-pct N] [--quantize] [--threads N] [--max-concurrent N]\n\n\
+        "uso: quern serve --model-dir DIR [--port N] [--max-ram-pct N] [--quantize] [--gpu] [--threads N] [--max-concurrent N]\n\n\
          Avvia un server HTTP minimale compatibile con l'endpoint OpenAI\n\
          POST /v1/chat/completions (issue #6): un modello caricato una sola\n\
          volta all'avvio, fino a --max-concurrent richieste gestite davvero\n\
@@ -70,12 +70,15 @@ fn usage() -> ! {
          GET /health risponde 200 {{\"status\":\"ok\"}} una volta che il\n\
          modello e' caricato.\n\n\
          --port N: porta di ascolto, su tutte le interfacce. Default 8080.\n\
-         --max-ram-pct/--quantize/--threads: stesso significato della CLI\n\
-         (vedi 'quern --help' / README), fissati una volta per l'intero\n\
-         processo. --threads limita i thread rayon usati per il matmul di\n\
-         *una* forward pass; --max-concurrent limita quante richieste (e\n\
-         quindi quanti KvCache, cioe' quanta RAM aggiuntiva) girano allo\n\
-         stesso tempo -- sono due manopole indipendenti. Default 4.\n\n\
+         --max-ram-pct/--quantize/--gpu/--threads: stesso significato della\n\
+         CLI (vedi 'quern --help' / README), fissati una volta per l'intero\n\
+         processo. --gpu e' solo Qwen3 per ora (issue #77) e ricade sulla\n\
+         CPU con un avviso nei log se il binario non ha la feature 'gpu' o\n\
+         non c'e' un device CUDA reale. --threads limita i thread rayon\n\
+         usati per il matmul di *una* forward pass; --max-concurrent limita\n\
+         quante richieste (e quindi quanti KvCache, cioe' quanta RAM\n\
+         aggiuntiva) girano allo stesso tempo -- sono due manopole\n\
+         indipendenti. Default 4.\n\n\
          Corpo di POST /v1/chat/completions (JSON):\n\
          {{\n\
          \x20 \"model\": \"stringa libera, solo informativa -- un solo modello\n\
@@ -109,6 +112,7 @@ pub fn run(mut args: impl Iterator<Item = String>) {
     let mut port = 8080u16;
     let mut max_ram_pct = 50u8;
     let mut quantize = false;
+    let mut use_gpu = false;
     let mut threads = 0usize;
     let mut max_concurrent = 4usize;
 
@@ -118,6 +122,7 @@ pub fn run(mut args: impl Iterator<Item = String>) {
             "--port" => port = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
             "--max-ram-pct" => max_ram_pct = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
             "--quantize" => quantize = true,
+            "--gpu" => use_gpu = true,
             "--threads" => threads = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
             "--max-concurrent" => max_concurrent = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
             _ => usage(),
@@ -136,7 +141,7 @@ pub fn run(mut args: impl Iterator<Item = String>) {
     tracing::info!(threads, "using thread(s) for matmul");
     tracing::info!(simd = hw::simd_tier(), gpu = hw::gpu_summary(), "hardware");
 
-    let model = LoadedModel::load(&model_dir, max_ram_pct, quantize).unwrap_or_else(|e| {
+    let model = LoadedModel::load(&model_dir, max_ram_pct, quantize, use_gpu).unwrap_or_else(|e| {
         tracing::error!(error = %e, "errore caricamento modello");
         process::exit(1);
     });

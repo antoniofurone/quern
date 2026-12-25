@@ -395,7 +395,7 @@ non-ASCII output (see `Bpe::decode_token_streaming` in `src/bpe.rs`).
 
 ```bash
 quern --model-dir DIR [--seed N] [--temp X] [--max N] [--max-ram-pct N] [--quantize]
-      [--threads N] [--top-k N] [--top-p X] [--frequency-penalty X]
+      [--gpu] [--threads N] [--top-k N] [--top-p X] [--frequency-penalty X]
       [--presence-penalty X]
       [--chat [--system TEXT] [--no-think] [--tools FILE]] "prompt"
 ```
@@ -482,15 +482,22 @@ quern --model-dir DIR [--seed N] [--temp X] [--max N] [--max-ram-pct N] [--quant
   logged (`none detected`, or one of three `nvidia (...)` messages
   distinguishing "no `gpu` feature compiled in," "compiled in but device
   init failed" and "compiled in, device available" — see `hw::gpu_summary`)
-  but never used by any forward pass yet, even on the last of those: the
-  optional `gpu` Cargo feature
-  ([issue #61](https://github.com/antoniofurone/quern/issues/61)) adds a
-  `cudarc`/cuBLAS matmul (`src/gpu.rs`), buildable and unit-tested without
-  any CUDA toolkit or driver installed (`cudarc`'s `dynamic-loading`
-  linking mode), but it isn't called from any model's forward pass yet —
-  wiring it in, and learning whether the per-call host↔device transfer
-  cost actually pays for itself, needs a real GPU this project's own
-  development machine doesn't have (see "Qualification" below).
+  but never used unless asked for explicitly: the optional `gpu` Cargo
+  feature ([issue #61](https://github.com/antoniofurone/quern/issues/61))
+  adds a `cudarc`/cuBLAS matmul (`src/gpu.rs`), buildable and unit-tested
+  without any CUDA toolkit or driver installed (`cudarc`'s
+  `dynamic-loading` linking mode).
+- `--gpu`: routes every `matmul_wt` call through that cuBLAS kernel
+  instead of the CPU path — **Qwen3 only so far**
+  ([issue #77](https://github.com/antoniofurone/quern/issues/77); the
+  other families still call `ops::matmul`/`matmul_wt` directly). Default
+  off, and not automatic even when a GPU is detected: the per-call
+  host↔device transfer cost is a real tradeoff, not a guaranteed win,
+  and this project's own development machine has no GPU to measure it
+  on (see "Qualification" below). Requires a binary built with `cargo
+  build --features gpu`; without that feature, or without a real CUDA
+  device, `--gpu` logs a warning and falls back to the CPU rather than
+  failing — see `gpu::Matmul::new`.
 - `--top-k N`: restricts sampling to the `N` highest-probability tokens.
   Default `0` (disabled). Has no effect with `--temp 0` (greedy already
   picks the single best token, which is always inside any top-k).
@@ -699,10 +706,11 @@ What's next is now driven by the "Goals and non-goals" section above
 (becoming a real alternative to vLLM/TGI/llama.cpp-with-CUDA for
 internal/educational use, not a public API): a real GPU offload path
 (issue #61 — a `GpuMatmul` cuBLAS kernel exists and is confirmed correct
-on real hardware, see `docs/benchmarks/gpu-offload-cuda.md`, but no
-model's forward pass calls it yet, every matmul still runs on CPU
-regardless of what hardware is detected — wiring one up is its own
-follow-up, issue #77), MoE architecture support starting from Qwen3's own
+on real hardware, see `docs/benchmarks/gpu-offload-cuda.md`; issue #77
+wires it into `qwen3.rs`'s forward pass behind `--gpu`, but whether the
+per-call host↔device transfer cost is actually worth paying — on this
+or a bigger model — still needs a real GPU to measure, see
+`docs/benchmarks/gpu-wired-forward-pass.md`), MoE architecture support starting from Qwen3's own
 MoE variants (issue #65 — the forward pass lands with this; qualifying it
 against a real `Qwen3-30B-A3B`/`Qwen3-235B-A22B` checkpoint still needs
 rented/company hardware, neither fits this project's own dev machine),
