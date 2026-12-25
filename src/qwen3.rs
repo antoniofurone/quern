@@ -1,9 +1,47 @@
 //! Qwen3 (decoder-only: RoPE + plain RMSNorm + GQA + SwiGLU + QK-Norm),
 //! loaded from a folder with `config.json` + `vocab.json` + `merges.txt` +
 //! `model.safetensors`, e.g. `Qwen/Qwen3-0.6B` (ungated, no token needed).
-//! Scoped to the *dense* checkpoints only (0.6B/1.7B/4B/8B/14B/32B); the
-//! larger Qwen3-MoE variants are out of scope (same reasoning as excluding
-//! other families' MoE-sized siblings). See issue #50.
+//! Covers both the dense checkpoints (0.6B/1.7B/4B/8B/14B/32B, see issue
+//! #50) and the MoE ones (`Qwen3-30B-A3B`/`Qwen3-235B-A22B`, see issue
+//! #65) -- same file, same attention/RoPE/QK-Norm code, only the FFN
+//! block differs per layer (see "MoE" below).
+//!
+//! ## MoE (issue #65)
+//!
+//! `Qwen3-30B-A3B`/`Qwen3-235B-A22B` ship `num_experts`/
+//! `num_experts_per_tok` in `config.json` (absent from every dense
+//! checkpoint -- confirmed, not assumed) and, per layer, these tensors
+//! instead of a single dense MLP: `mlp.gate.weight` (the router,
+//! `[num_experts, hidden_size]`) and, for each expert `e` in
+//! `0..num_experts`, `mlp.experts.{e}.gate_proj.weight`/`up_proj.weight`/
+//! `down_proj.weight` (each shaped like the dense MLP's own but with
+//! `moe_intermediate_size` instead of `intermediate_size`). No shared
+//! expert on either real target (confirmed: no `shared_expert*` tensor
+//! anywhere in either checkpoint's `model.safetensors.index.json`).
+//!
+//! Per-layer dense-vs-MoE selection (confirmed from HF's
+//! `Qwen3MoeDecoderLayer.__init__`, copied verbatim, not reconstructed
+//! from the "every layer is MoE" shape both real targets happen to have):
+//! a layer is MoE when `layer_idx not in mlp_only_layers` AND
+//! `num_experts > 0` AND `(layer_idx + 1) % decoder_sparse_step == 0`.
+//! Both real targets have `mlp_only_layers: []` and `decoder_sparse_step:
+//! 1`, so that condition holds for every layer regardless of the exact
+//! off-by-one -- the `(layer_idx + 1) % ... == 0` form is implemented
+//! for forward compatibility with a future MoE checkpoint that actually
+//! mixes dense and sparse layers, not something either real target
+//! exercises today.
+//!
+//! Routing itself (`ops::moe_topk`): softmax the router's logits over
+//! *all* experts, pick the `num_experts_per_tok` largest resulting
+//! probabilities, renormalize just those to sum to 1 when
+//! `norm_topk_prob` is set (`true` on both real targets). Each selected
+//! expert runs the same SwiGLU MLP as the dense path (just
+//! `moe_intermediate_size` wide instead of `intermediate_size`), and its
+//! output is scaled by the router weight and summed into the layer's
+//! MLP output. Done per-token, not per-batch like the dense path's single
+//! matmul over all `tn` tokens at once: different tokens route to
+//! different experts, so there's no shared weight matrix to batch
+//! against (see `forward`'s MLP block below).
 //!
 //! Verified against Hugging Face transformers' own `modeling_qwen3.py`/
 //! `configuration_qwen3.py` and against the real tensor names/shapes/dtypes
@@ -52,7 +90,7 @@
 use crate::bpe::Bpe;
 use crate::hw;
 use crate::json;
-use crate::ops::{apply_rope, causal_gqa_attention, matmul_wt, rmsnorm, silu};
+use crate::ops::{apply_rope, causal_gqa_attention, matmul_wt, moe_topk, rmsnorm, silu};
 use crate::safetensors::ModelWeights;
 use std::fs;
 
@@ -68,6 +106,36 @@ pub struct Qwen3Config {
     pub eps: f32,
     pub rope_theta: f32,
     pub eos_token_id: u32,
+    /// `num_experts_per_tok`, `moe_intermediate_size`, `norm_topk_prob`
+    /// -- `None` on every dense checkpoint (see this module's doc
+    /// comment's "MoE" section). Which *layers* are MoE vs. dense is a
+    /// per-`Layer` decision (see `Mlp` below), not global: a future
+    /// checkpoint could mix the two even though neither real target does.
+    pub moe: Option<MoeConfig>,
+}
+
+pub struct MoeConfig {
+    pub num_experts_per_tok: usize,
+    pub moe_ff: usize,
+    pub norm_topk_prob: bool,
+}
+
+/// One tensor-name triple for a dense SwiGLU MLP, or for one expert's own
+/// SwiGLU MLP inside an `Mlp::Moe` block -- same three projections either
+/// way, just a different `intermediate_size`.
+struct SwiGluWeights {
+    gate_w: String,
+    up_w: String,
+    down_w: String,
+}
+
+/// A layer's FFN block: either the single dense MLP every non-MoE
+/// checkpoint (and, per `decoder_sparse_step`/`mlp_only_layers`, possibly
+/// some layers of an MoE one) uses, or a router plus every expert's own
+/// MLP (see this module's doc comment's "MoE" section).
+enum Mlp {
+    Dense(SwiGluWeights),
+    Moe { router_w: String, experts: Vec<SwiGluWeights> },
 }
 
 /// Holds tensor *names*, not decoded data -- same reasoning as GPT-2's
@@ -81,9 +149,7 @@ struct Layer {
     v_w: String,
     o_w: String,
     ln2_w: String,
-    gate_w: String,
-    up_w: String,
-    down_w: String,
+    mlp: Mlp,
 }
 
 pub struct Qwen3Model {
@@ -147,12 +213,52 @@ impl Qwen3Model {
             return Err(format!("config.json: num_attention_heads ({heads}) non multiplo di num_key_value_heads ({kv_heads})"));
         }
 
+        // Absent on every dense checkpoint, present on both real MoE
+        // targets (see this module's doc comment's "MoE" section) --
+        // `num_experts` is the field this project treats as the MoE
+        // on/off switch, since it's the one that's actually absent
+        // rather than zero on a dense config.
+        let num_experts = config.get("num_experts").and_then(json::Value::as_usize);
+        let moe_cfg = match num_experts {
+            Some(n) if n > 0 => Some(MoeConfig {
+                num_experts_per_tok: get_usize("num_experts_per_tok")?,
+                moe_ff: get_usize("moe_intermediate_size")?,
+                norm_topk_prob: !matches!(config.get("norm_topk_prob"), Some(json::Value::Bool(false))),
+            }),
+            _ => None,
+        };
+        // `decoder_sparse_step`/`mlp_only_layers` decide, per layer,
+        // dense vs. MoE (see this module's doc comment) -- read
+        // regardless of whether `num_experts` is set, since the
+        // per-layer condition below short-circuits on `num_experts` (via
+        // `moe_cfg`/`num_experts`) anyway when it's absent.
+        let decoder_sparse_step = config.get("decoder_sparse_step").and_then(json::Value::as_usize).unwrap_or(1).max(1);
+        let mlp_only_layers: Vec<usize> = config.get("mlp_only_layers").and_then(json::Value::as_arr).map(|items| items.iter().filter_map(json::Value::as_usize).collect()).unwrap_or_default();
+
         let ram_budget = hw::ram_budget_bytes(max_ram_pct);
         let tensors = ModelWeights::load_dir(dir, ram_budget, quantize)?;
 
         let mut layers = Vec::with_capacity(layers_n);
         for l in 0..layers_n {
             let p = format!("model.layers.{l}.");
+
+            // Verbatim from HF's `Qwen3MoeDecoderLayer.__init__` (see this
+            // module's doc comment): MoE only when not in
+            // `mlp_only_layers`, `num_experts > 0`, and `(l+1) %
+            // decoder_sparse_step == 0`.
+            let is_moe_layer = num_experts.is_some_and(|n| n > 0) && !mlp_only_layers.contains(&l) && (l + 1) % decoder_sparse_step == 0;
+            let mlp = if is_moe_layer && moe_cfg.is_some() {
+                let experts = (0..num_experts.unwrap())
+                    .map(|e| {
+                        let ep = format!("{p}mlp.experts.{e}.");
+                        SwiGluWeights { gate_w: format!("{ep}gate_proj.weight"), up_w: format!("{ep}up_proj.weight"), down_w: format!("{ep}down_proj.weight") }
+                    })
+                    .collect();
+                Mlp::Moe { router_w: format!("{p}mlp.gate.weight"), experts }
+            } else {
+                Mlp::Dense(SwiGluWeights { gate_w: format!("{p}mlp.gate_proj.weight"), up_w: format!("{p}mlp.up_proj.weight"), down_w: format!("{p}mlp.down_proj.weight") })
+            };
+
             layers.push(Layer {
                 ln1_w: format!("{p}input_layernorm.weight"),
                 q_w: format!("{p}self_attn.q_proj.weight"),
@@ -162,9 +268,7 @@ impl Qwen3Model {
                 v_w: format!("{p}self_attn.v_proj.weight"),
                 o_w: format!("{p}self_attn.o_proj.weight"),
                 ln2_w: format!("{p}post_attention_layernorm.weight"),
-                gate_w: format!("{p}mlp.gate_proj.weight"),
-                up_w: format!("{p}mlp.up_proj.weight"),
-                down_w: format!("{p}mlp.down_proj.weight"),
+                mlp,
             });
         }
 
@@ -176,16 +280,36 @@ impl Qwen3Model {
 
         // Resolve every tensor name once here, so a missing/malformed
         // tensor fails loudly at load time (same reasoning as model.rs).
+        // For an MoE layer this means resolving every expert's three
+        // tensors up front too -- e.g. 128 experts x 3 x 48 layers for
+        // `Qwen3-30B-A3B` -- deliberately: a checkpoint missing even one
+        // expert's weights should fail at load, not partway through a
+        // generation once that expert happens to get routed to.
         for name in ["model.embed_tokens.weight", "model.norm.weight", lm_head_name.as_str()] {
             tensors.get_f32_view(name)?;
         }
         for layer in &layers {
-            for name in [&layer.ln1_w, &layer.q_w, &layer.q_norm_w, &layer.k_w, &layer.k_norm_w, &layer.v_w, &layer.o_w, &layer.ln2_w, &layer.gate_w, &layer.up_w, &layer.down_w] {
+            for name in [&layer.ln1_w, &layer.q_w, &layer.q_norm_w, &layer.k_w, &layer.k_norm_w, &layer.v_w, &layer.o_w, &layer.ln2_w] {
                 tensors.get_f32_view(name)?;
+            }
+            match &layer.mlp {
+                Mlp::Dense(w) => {
+                    for name in [&w.gate_w, &w.up_w, &w.down_w] {
+                        tensors.get_f32_view(name)?;
+                    }
+                }
+                Mlp::Moe { router_w, experts } => {
+                    tensors.get_f32_view(router_w)?;
+                    for w in experts {
+                        for name in [&w.gate_w, &w.up_w, &w.down_w] {
+                            tensors.get_f32_view(name)?;
+                        }
+                    }
+                }
             }
         }
 
-        let cfg = Qwen3Config { vocab, ctx, d, heads, kv_heads, head_dim, layers: layers_n, ff, eps, rope_theta, eos_token_id };
+        let cfg = Qwen3Config { vocab, ctx, d, heads, kv_heads, head_dim, layers: layers_n, ff, eps, rope_theta, eos_token_id, moe: moe_cfg };
         let model = Qwen3Model { cfg, tensors, layers, lm_head_name };
 
         let bpe = Bpe::load_qwen2(&join(dir, "vocab.json"), &join(dir, "merges.txt"), &join(dir, "tokenizer.json"))?;
@@ -203,6 +327,27 @@ impl Qwen3Model {
     /// Creates an empty KV cache, one entry per layer, for a new sequence.
     pub fn new_cache(&self) -> KvCache {
         KvCache { layers: (0..self.cfg.layers).map(|_| LayerCache { k: Vec::new(), v: Vec::new() }).collect() }
+    }
+
+    /// One SwiGLU MLP (`silu(gate) * up`, then `down`) over `rows` rows of
+    /// `d`-wide input, through an `ff`-wide intermediate -- shared by the
+    /// dense MLP path (`rows = tn`, `ff = self.cfg.ff`) and by each
+    /// selected expert in the MoE path (`rows = 1`, `ff = moe.moe_ff`),
+    /// since the math is identical either way (see this module's doc
+    /// comment's "MoE" section).
+    fn swiglu(&self, h: &[f32], rows: usize, d: usize, ff: usize, w: &SwiGluWeights) -> Vec<f32> {
+        let gate_w = self.tensor(&w.gate_w);
+        let mut gate = matmul_wt(h, &gate_w, rows, d, ff);
+        drop(gate_w);
+        for e in gate.iter_mut() {
+            *e = silu(*e);
+        }
+        let up_w = self.tensor(&w.up_w);
+        let up = matmul_wt(h, &up_w, rows, d, ff);
+        drop(up_w);
+        let fuse: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| g * u).collect();
+        let down_w = self.tensor(&w.down_w);
+        matmul_wt(&fuse, &down_w, rows, ff, d)
     }
 
     /// Runs the forward pass only on the new tokens `new_toks`, which start
@@ -265,21 +410,32 @@ impl Qwen3Model {
                 x[i] += proj[i];
             }
 
-            // MLP block (pre-norm + residual): SwiGLU, silu(gate) * up.
+            // MLP block (pre-norm + residual): SwiGLU, silu(gate) * up --
+            // either one dense MLP over the whole batch, or (MoE) each
+            // token routed independently to its own top-k experts (see
+            // this module's doc comment's "MoE" section for why this
+            // can't batch across tokens the way the dense path does).
             let ln2_w = self.tensor(&layer.ln2_w);
             let h = rmsnorm(&x, tn, d, &ln2_w, self.cfg.eps, false);
-            let gate_w = self.tensor(&layer.gate_w);
-            let mut gate = matmul_wt(&h, &gate_w, tn, d, ff);
-            drop(gate_w);
-            for e in gate.iter_mut() {
-                *e = silu(*e);
-            }
-            let up_w = self.tensor(&layer.up_w);
-            let up = matmul_wt(&h, &up_w, tn, d, ff);
-            drop(up_w);
-            let fuse: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| g * u).collect();
-            let down_w = self.tensor(&layer.down_w);
-            let down = matmul_wt(&fuse, &down_w, tn, ff, d);
+            let down = match &layer.mlp {
+                Mlp::Dense(w) => self.swiglu(&h, tn, d, ff, w),
+                Mlp::Moe { router_w, experts } => {
+                    let moe = self.cfg.moe.as_ref().expect("Mlp::Moe layer without a MoeConfig -- load()'s own invariant");
+                    let router_w_view = self.tensor(router_w);
+                    let mut out = vec![0f32; tn * d];
+                    for t in 0..tn {
+                        let h_t = &h[t * d..(t + 1) * d];
+                        let router_logits = matmul_wt(h_t, &router_w_view, 1, d, experts.len());
+                        for (expert_idx, weight) in moe_topk(&router_logits, moe.num_experts_per_tok, moe.norm_topk_prob) {
+                            let expert_out = self.swiglu(h_t, 1, d, moe.moe_ff, &experts[expert_idx]);
+                            for i in 0..d {
+                                out[t * d + i] += weight * expert_out[i];
+                            }
+                        }
+                    }
+                    out
+                }
+            };
             for i in 0..tn * d {
                 x[i] += down[i];
             }
@@ -321,8 +477,16 @@ mod tests {
     /// check: running the forward pass token-by-token through the KV cache
     /// must give the same logits as a single forward pass over the whole
     /// sequence at once. For Qwen3 this also exercises QK-Norm and the
-    /// resolved `lm_head.weight`/tied-embedding output head.
+    /// resolved `lm_head.weight`/tied-embedding output head. Dense-only
+    /// (`models/Qwen3-0.6B`): the MoE path (issue #65) has no real
+    /// checkpoint small enough to test here -- see this module's doc
+    /// comment's "MoE" section and `ops::tests::moe_topk_*` for what MoE
+    /// coverage exists instead.
+    ///
+    /// `#[ignore]`d by default -- see `model.rs`'s equivalent test's own
+    /// comment and README's "Testing" section.
     #[test]
+    #[ignore = "loads a full real model -- run via `cargo test -- --ignored --test-threads=1`, see README's Testing section"]
     fn incremental_forward_matches_single_pass_forward() {
         let Some((model, bpe)) = load_real_model() else { return };
         let toks: Vec<usize> = bpe.encode("The quick brown fox").into_iter().map(|t| t as usize).collect();

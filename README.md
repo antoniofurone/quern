@@ -152,13 +152,22 @@ format:
   all reuse the same code), but no bias anywhere (like Gemma 1) and a RoPE
   frequency rescaling (`ops::RopeScaling`) none of the other three families
   need, letting it run at a much longer context than it was pretrained on.
-- [Qwen3](docs/models/qwen3.md) (dense sizes only, e.g. `Qwen/Qwen3-0.6B`,
-  ungated) — closest to Qwen2's architecture; the one real addition is
-  QK-Norm (a per-head RMSNorm on Q and K before RoPE), plus no attention
-  bias and an output head that may be a separate `lm_head.weight` tensor
-  even on a "tied" checkpoint. A reasoning model (chain-of-thought via RL
+- [Qwen3](docs/models/qwen3.md) (e.g. `Qwen/Qwen3-0.6B`, ungated) —
+  closest to Qwen2's architecture; the one real addition is QK-Norm (a
+  per-head RMSNorm on Q and K before RoPE), plus no attention bias and an
+  output head that may be a separate `lm_head.weight` tensor even on a
+  "tied" checkpoint. A reasoning model (chain-of-thought via RL
   post-training): an architecture-level detail only in how the config is
-  read, not in the forward pass itself.
+  read, not in the forward pass itself. Also covers Qwen3's MoE variants
+  (`Qwen3-30B-A3B`/`Qwen3-235B-A22B`, [issue
+  #65](https://github.com/antoniofurone/quern/issues/65)) — same file,
+  same attention code; only the FFN block differs per layer (a per-token
+  router picks a top-k subset of expert MLPs instead of running one dense
+  one, see `src/qwen3.rs`'s own doc comment). Correctness of the routing
+  math (`ops::moe_topk`) is unit-tested; the MoE forward pass itself has
+  no real checkpoint small enough to test on this project's own dev
+  machine (30B+ total params) — qualifying it needs rented/cloud hardware
+  (see [Qualification](#qualification)), not yet done.
 
 See [issue #2](https://github.com/antoniofurone/quern/issues/2) for
 extending the forward pass to further architectures.
@@ -169,7 +178,12 @@ extending the forward pass to further architectures.
 cargo build --release
 ```
 
-The binary is created at `target/release/quern`.
+The binary is created at `target/release/quern` — run it as
+`./target/release/quern ...`, or `cargo install --path .` to put a plain
+`quern` on your `PATH` (typically `~/.cargo/bin`, already there if Rust
+was installed via `rustup`). Every example below uses the bare `quern`
+form for readability; substitute `./target/release/quern` for it if you
+haven't installed it.
 
 ## Testing
 
@@ -188,12 +202,33 @@ same logits as a single pass over the whole sequence:
 - Qwen2's two such tests need `models/Qwen2.5-0.5B`, ungated, same as
   `distilgpt2` — no token required, just a download.
 - Qwen3's one such test needs `models/Qwen3-0.6B`, ungated, same as
-  `Qwen2.5-0.5B`.
+  `Qwen2.5-0.5B` (dense checkpoint only — see
+  [Supported model families](#supported-model-families) for why the MoE
+  variants aren't covered by a real-weights test here).
 - Gemma's and Llama 3.2's tests need `models/gemma-2b`/`models/Llama-3.2-1B`,
   which are gated (require an HF account that has accepted the license, and
   a token — see [Downloading a model](#downloading-a-model)) and skip
   themselves with a message rather than failing if the folder isn't
   present, since not every contributor will have gone through that.
+
+The five `incremental_forward_matches_single_pass_forward` tests above
+(one per family: `model.rs`/`gemma.rs`/`qwen2.rs`/`qwen3.rs`/`llama.rs`)
+are `#[ignore]`d by default — `cargo test` alone skips all five and
+finishes in seconds rather than minutes, since every other test is a
+cheap pure-unit one. Each loads a full real model and runs two forward
+passes, which `cargo test`'s default parallelism runs concurrently with
+everything else, several heavy loads competing for RAM at once (seen
+directly, running `cargo test` for the MoE work in #65: ~7GB peak RSS
+with all five in parallel). Running them serially instead doesn't make
+them faster — same total CPU-bound work either way, confirmed: 1103s in
+parallel vs. 1107s serial on this project's own dev machine — but it
+caps peak RAM to roughly one model's worth instead of five's, which
+matters more on a constrained machine than wall-clock time does. Run
+them explicitly, before a PR that touches a forward pass:
+
+```bash
+cargo test -- --ignored --test-threads=1
+```
 
 ## Benchmarking
 
@@ -663,22 +698,31 @@ its own, only renders/detects one.
 What's next is now driven by the "Goals and non-goals" section above
 (becoming a real alternative to vLLM/TGI/llama.cpp-with-CUDA for
 internal/educational use, not a public API): a real GPU offload path
-(issue #61 — today every matmul runs on CPU regardless of what hardware
-is detected), MoE architecture support starting from Qwen3's own MoE
-variants (issue #65), true continuous/dynamic batching (issue #64, split
-off from #20's own "ideally" — merging several sequences into one batched
-matmul, a materially bigger change to `model.rs`/`ops.rs`'s forward pass
-than running existing separate forward passes concurrently was), and
+(issue #61 — a `GpuMatmul` cuBLAS kernel exists and is confirmed correct
+on real hardware, see `docs/benchmarks/gpu-offload-cuda.md`, but no
+model's forward pass calls it yet, every matmul still runs on CPU
+regardless of what hardware is detected — wiring one up is its own
+follow-up, issue #77), MoE architecture support starting from Qwen3's own
+MoE variants (issue #65 — the forward pass lands with this; qualifying it
+against a real `Qwen3-30B-A3B`/`Qwen3-235B-A22B` checkpoint still needs
+rented/company hardware, neither fits this project's own dev machine),
+true continuous/dynamic batching (issue #64, split off from #20's own
+"ideally" — merging several sequences into one batched matmul, a
+materially bigger change to `model.rs`/`ops.rs`'s forward pass than
+running existing separate forward passes concurrently was), and
 prefix/prompt caching across requests (issue #21). A scripted
 correctness/behavior test battery for qualifying any of this on real
 checkpoints and rented/company hardware, not just one-off manual runs, is
 tracked separately (issue #66; distinct from issue #42's throughput-only
-benchmark, already done). Once benchmark runs move to that same
-rented/company hardware, their throughput numbers need to be committed
-and kept over time (hardware, config, result, dated — not just printed to
-a terminal and lost), the same way `docs/models/` already keeps behavior
-notes; no separate issue for this, just a standing habit to apply once
-#61/#65 make it relevant. Also still open, independent of the above:
+benchmark, already done) — `cloud/runpod/` is the default platform for
+actually running it (see [Qualification](#qualification)), since it's
+the one that didn't block on cloud GPU quota the way AWS/GCP did. Once a
+benchmark run on that hardware involves a model actually generating
+text, not just a bare correctness check, its write-up needs both
+throughput *and* a qualitative read of the responses (`scripts/qualify.py`),
+not throughput alone — the same way `docs/models/` already keeps
+behavior notes; no separate issue for this, just a standing habit to
+apply from here on. Also still open, independent of the above:
 support for dense model families beyond GPT-2/Gemma 1/Qwen2/Llama
 3.2/Qwen3 (Gemma 2, 3, 3n and 4 included — see issue #2),
 `pytorch_model.bin` support, an int8×int8 matmul kernel (f32 SIMD and

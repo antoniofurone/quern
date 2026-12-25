@@ -277,7 +277,15 @@ mod tests {
     /// gives the same logits as a single forward pass over the whole
     /// sequence at once -- the property `generate.rs`'s sliding-window shift
     /// relies on when it rebuilds the cache for a retained window.
+    ///
+    /// `#[ignore]`d by default along with every other family's equivalent
+    /// test (see README's "Testing" section): real-model tests loading
+    /// full weights are the slow, heavy part of the suite, and `cargo
+    /// test`'s default parallelism means several load at once, competing
+    /// for RAM/CPU on a single dev machine -- run explicitly via `cargo
+    /// test -- --ignored --test-threads=1` instead.
     #[test]
+    #[ignore = "loads a full real model -- run via `cargo test -- --ignored --test-threads=1`, see README's Testing section"]
     fn incremental_forward_matches_single_pass_forward() {
         let (model, bpe) = Gpt2Model::load("models/distilgpt2", 100, false).unwrap();
         let toks: Vec<usize> = bpe.encode("The quick brown fox").into_iter().map(|t| t as usize).collect();
