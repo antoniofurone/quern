@@ -1,0 +1,133 @@
+== 2026-12-25T06:57:37Z ==
+== nvidia-smi ==
+Fri Dec 25 06:57:37 2026       
++-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 595.112.13             Driver Version: 595.112.13     CUDA Version: 13.2     |
++-----------------------------------------+------------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|                                         |                        |               MIG M. |
+|=========================================+========================+======================|
+|   0  NVIDIA GeForce RTX 4090        On  |   00000000:41:00.0 Off |                  Off |
+|  0%   29C    P8             11W /  450W |       1MiB /  24564MiB |      0%      Default |
+|                                         |                        |                  N/A |
++-----------------------------------------+------------------------+----------------------+
+
++-----------------------------------------------------------------------------------------+
+| Processes:                                                                              |
+|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |
+|        ID   ID                                                               Usage      |
+|=========================================================================================|
+|  No running processes found                                                             |
++-----------------------------------------------------------------------------------------+
+== Checking for cuBLAS runtime (matches quern's pinned cuda-12000 feature) ==
+libcublas.so already present -- skipping install
+== Installing Rust (rustup, stable) ==
+rustc 1.101.0 (4fe83d837 2026-12-22)
+== Cloning quern @ main ==
+a9c9a1daffea01e3183c27390a4f34e5875edaef
+== cargo test --release --features gpu gpu:: ==
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded cfg-if v1.0.5
+  Downloaded ascii v1.1.0
+  Downloaded chunked_transfer v1.5.0
+  Downloaded crossbeam-deque v0.8.8
+  Downloaded crossbeam-epoch v0.9.21
+  Downloaded itoa v1.0.19
+  Downloaded tracing-serde v0.2.1
+  Downloaded lazy_static v1.5.1
+  Downloaded httpdate v1.0.4
+  Downloaded matchers v0.2.0
+  Downloaded thread_local v1.1.10
+  Downloaded quote v1.0.47
+  Downloaded zmij v1.0.23
+  Downloaded aho-corasick v1.1.5
+  Downloaded nu-ansi-term v0.50.3
+  Downloaded tracing-log v0.2.0
+  Downloaded libloading v0.9.1
+  Downloaded either v1.19.0
+  Downloaded smallvec v1.16.7
+  Downloaded tracing-attributes v0.1.32
+  Downloaded pin-project-lite v0.2.19
+  Downloaded crossbeam-utils v0.8.23
+  Downloaded once_cell v1.21.4
+  Downloaded minijinja-contrib v3.1.0
+  Downloaded tracing-core v0.1.37
+  Downloaded proc-macro2 v1.0.107
+  Downloaded log v0.4.35
+  Downloaded sharded-slab v0.1.7
+  Downloaded unicode-ident v1.0.27
+  Downloaded memmap2 v0.9.12
+  Downloaded tiny_http v0.12.0
+  Downloaded serde_core v1.0.230
+  Downloaded rayon-core v1.13.0
+  Downloaded serde v1.0.230
+  Downloaded tracing v0.1.45
+  Downloaded memchr v2.8.4
+  Downloaded serde_json v1.0.157
+  Downloaded rayon v1.12.0
+  Downloaded tracing-subscriber v0.3.24
+  Downloaded minijinja v3.1.0
+  Downloaded sysinfo v0.40.5
+  Downloaded syn v3.0.10
+  Downloaded regex-syntax v0.8.12
+  Downloaded cudarc v0.19.10
+  Downloaded regex-automata v0.4.19
+  Downloaded libc v0.2.192
+   Compiling proc-macro2 v1.0.107
+   Compiling serde_core v1.0.230
+   Compiling crossbeam-utils v0.8.23
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.27
+   Compiling crossbeam-epoch v0.9.21
+   Compiling cfg-if v1.0.5
+   Compiling serde v1.0.230
+   Compiling crossbeam-deque v0.8.8
+   Compiling zmij v1.0.23
+   Compiling tracing-core v0.1.37
+   Compiling libc v0.2.192
+   Compiling log v0.4.35
+   Compiling serde_json v1.0.157
+   Compiling memchr v2.8.4
+   Compiling regex-syntax v0.8.12
+   Compiling rayon-core v1.13.0
+   Compiling pin-project-lite v0.2.19
+   Compiling cudarc v0.19.10
+   Compiling once_cell v1.21.4
+   Compiling itoa v1.0.19
+   Compiling lazy_static v1.5.1
+   Compiling thread_local v1.1.10
+   Compiling sharded-slab v0.1.7
+   Compiling tracing-log v0.2.0
+   Compiling libloading v0.9.1
+   Compiling ascii v1.1.0
+   Compiling either v1.19.0
+   Compiling httpdate v1.0.4
+   Compiling minijinja v3.1.0
+   Compiling chunked_transfer v1.5.0
+   Compiling syn v3.0.10
+   Compiling nu-ansi-term v0.50.3
+   Compiling smallvec v1.16.7
+   Compiling tiny_http v0.12.0
+   Compiling sysinfo v0.40.5
+   Compiling memmap2 v0.9.12
+   Compiling regex-automata v0.4.19
+   Compiling rayon v1.12.0
+   Compiling tracing-serde v0.2.1
+   Compiling matchers v0.2.0
+   Compiling tracing-attributes v0.1.32
+   Compiling minijinja-contrib v3.1.0
+   Compiling tracing v0.1.45
+   Compiling tracing-subscriber v0.3.24
+   Compiling quern v0.1.0 (/root/quern)
+    Finished `release` profile [optimized] target(s) in 9.29s
+     Running unittests src/main.rs (target/release/build/quern/6a8970074b111aa3/out/quern-6a8970074b111aa3)
+
+running 2 tests
+test gpu::tests::available_is_false_without_the_gpu_feature ... ok
+test gpu::tests::matmul_wt_matches_cpu_on_random_input ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 119 filtered out; finished in 0.59s
+
+== RESULT_MARKER exit=0 ==

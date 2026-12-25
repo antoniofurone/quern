@@ -249,14 +249,17 @@ full list of options.
 
 Provisioning and tearing down that rented hardware itself is scripted
 too, not done by hand against a cloud console under time pressure: see
-`cloud/aws/` and `cloud/gcp/` (currently just issue #61's GPU correctness
-check, the first thing this project actually needed real cloud hardware
-for — see `docs/benchmarks/` for recorded results). Both providers exist
-side by side because of how that first run actually went, not by design:
-AWS was tried first, account `719768632770`'s on-demand GPU vCPU quota
-in `eu-north-1` turned out to be `0` and needed an AWS-side manual
-review with no fixed turnaround, so `cloud/gcp/` was added as a second,
-independent path to the same check rather than waiting on it.
+`cloud/aws/`, `cloud/gcp/` and `cloud/runpod/` (currently just issue
+#61's GPU correctness check, the first thing this project actually
+needed real cloud hardware for — see `docs/benchmarks/` for recorded
+results). All three providers exist side by side because of how that
+first run actually went, not by design: AWS was tried first, account
+`719768632770`'s on-demand GPU vCPU quota in `eu-north-1` turned out to
+be `0` and needed an AWS-side manual review with no fixed turnaround;
+GCP was added as a second path and hit the same quota-zero wall, denied
+outright rather than merely slow; `cloud/runpod/` was added as a third
+path, found no quota system at all, and is what actually produced the
+first real passing result.
 
 ## Downloading a model
 

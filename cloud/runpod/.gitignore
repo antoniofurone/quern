@@ -1,0 +1,4 @@
+# Per-run state (pod id, SSH connection info) provision.sh writes, and
+# the dedicated SSH keypair it uses -- never commit a private key.
+.state/
+.keys/
