@@ -1,14 +1,21 @@
 # Cloud qualification (AWS)
 
+**Not the default platform** — `cloud/runpod/README.md` is, since it's
+the one that actually ran a qualification successfully (RunPod has no
+GPU-quota approval process; this account's AWS G/VT vCPU quota is still
+stuck at `0` pending manual review). Kept, not deleted, for whenever a
+concrete reason to use AWS specifically comes up (a company landing
+zone requirement, a GPU model RunPod doesn't offer, etc.).
+
 Scripts for the "qualify on rented hardware this project's own dev machine
 doesn't have" half of the workflow described in the root README's
-"Qualification" section — today used for exactly one thing: issue #61's
-real-GPU correctness check, which could not be verified at all on a
-machine with no NVIDIA driver, no CUDA toolkit and no GPU (see PR #74).
-Not a general cloud-automation toolkit — extend it when the next concrete
-need shows up (e.g. issue #65's MoE models, which will need a bigger GPU
-and a model-qualification run instead of this one's bare matmul check),
-rather than building out speculative options now.
+"Qualification" section — written for issue #61's real-GPU correctness
+check, which could not be verified at all on a machine with no NVIDIA
+driver, no CUDA toolkit and no GPU (see PR #74), but never actually
+completed a run on AWS itself (see `docs/benchmarks/gpu-offload-cuda.md`
+for why). Not a general cloud-automation toolkit — extend it when the
+next concrete need shows up, rather than building out speculative
+options now.
 
 ## What's here
 
