@@ -1,14 +1,22 @@
 # Cloud qualification (GCP)
 
+**Not the default platform** — `cloud/runpod/README.md` is, since it's
+the one that actually ran a qualification successfully (RunPod has no
+GPU-quota approval process; this project's GCP quota requests were
+denied outright, same underlying wall as AWS). Kept, not deleted, for
+whenever a concrete reason to use GCP specifically comes up.
+
 The GCP counterpart to `cloud/aws/` — same purpose (issue #61's real-GPU
 correctness check, unverifiable on this project's own no-GPU dev
 machine), same shape (provision → run → download result → always tear
 down), picked up specifically because AWS account `719768632770`'s
 on-demand G/VT vCPU quota in `eu-north-1` started at `0` and needed a
 manual AWS review with no fixed turnaround — this gives a second,
-independent path to the same qualification run while that's pending.
-Read `cloud/aws/README.md` first if you haven't; this file only calls
-out what's actually different.
+independent path to the same qualification run. Neither this nor the
+AWS path ever actually completed a run; RunPod did (see
+`docs/benchmarks/gpu-offload-cuda.md`). Read `cloud/aws/README.md`
+first if you haven't; this file only calls out what's actually
+different.
 
 ## What's different from the AWS version
 

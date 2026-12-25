@@ -17,19 +17,23 @@ exactly this distinction).
 
 - `gpu-offload-cuda.md` — issue #61's real-GPU correctness check: does
   `gpu::GpuMatmul::matmul_wt`'s cuBLAS call produce correct numbers on an
-  actual CUDA device? (Currently blocked — see that file.)
-- `raw/` — the unedited log output `cloud/aws/run_gpu_qualification.sh`
-  or `cloud/gcp/run_gpu_qualification.sh` downloads from each run, one
-  file per run, timestamped (and tagged `-gcp-` in the name for the GCP
-  ones). The `.md` files above are the write-up; `raw/` is the evidence
+  actual CUDA device? **Passed**, on RunPod — see that file.
+- `raw/` — the unedited log output `run_gpu_qualification.sh` downloads
+  from each run, one file per run, timestamped and tagged by provider in
+  the name (`-runpod-`, or `-gcp-`/untagged for the two kept for future
+  use). The `.md` files above are the write-up; `raw/` is the evidence
   a write-up references, not something to read on its own.
 
 ## How a result gets here
 
-1. A cloud run happens (see `cloud/aws/README.md`/`cloud/gcp/README.md`
-   — two providers exist because of how issue #61's own first run went,
-   not because every future result needs both) via
-   `run_gpu_qualification.sh` or, later, whatever script ends up
+1. A cloud run happens — **`cloud/runpod/README.md` is the default
+   platform for this** (issue #61's own first real result came from
+   there, after AWS and GCP both blocked on a new/low-usage account's
+   GPU quota defaulting to `0`; see `gpu-offload-cuda.md` for the full
+   trail). `cloud/aws/`/`cloud/gcp/` are kept for whenever a concrete
+   reason to use a hyperscaler specifically comes up, not as an
+   equally-likely default. Either way, it's
+   `run_gpu_qualification.sh`, or later whatever script ends up
    qualifying a bigger model (#65's MoE work, once that exists).
 2. Its raw log lands in `raw/`.
 3. The relevant `.md` file here gets updated by hand: what was tested,

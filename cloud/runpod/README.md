@@ -1,5 +1,9 @@
 # Cloud qualification (RunPod)
 
+**This is the default platform for cloud qualification runs** — start
+here unless something concrete calls for AWS or GCP specifically (a GPU
+model RunPod doesn't offer, a company landing zone requirement, etc.).
+
 The third path to issue #61's real-GPU correctness check, after both
 hyperscalers blocked on the same root cause: a brand-new/low-usage
 account's GPU quota defaults to `0` (AWS: manual review, `CASE_OPENED`,

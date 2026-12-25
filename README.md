@@ -248,18 +248,19 @@ reasoning models only); `--quantize`/`--threads` are forwarded to
 full list of options.
 
 Provisioning and tearing down that rented hardware itself is scripted
-too, not done by hand against a cloud console under time pressure: see
-`cloud/aws/`, `cloud/gcp/` and `cloud/runpod/` (currently just issue
-#61's GPU correctness check, the first thing this project actually
-needed real cloud hardware for — see `docs/benchmarks/` for recorded
-results). All three providers exist side by side because of how that
-first run actually went, not by design: AWS was tried first, account
-`719768632770`'s on-demand GPU vCPU quota in `eu-north-1` turned out to
-be `0` and needed an AWS-side manual review with no fixed turnaround;
-GCP was added as a second path and hit the same quota-zero wall, denied
-outright rather than merely slow; `cloud/runpod/` was added as a third
-path, found no quota system at all, and is what actually produced the
-first real passing result.
+too, not done by hand against a cloud console under time pressure:
+**`cloud/runpod/` is the default platform for this** (currently just
+issue #61's GPU correctness check, the first thing this project
+actually needed real cloud hardware for — see `docs/benchmarks/` for
+recorded results). It's the default because it's the one that actually
+worked: AWS and GCP were both tried first and both blocked on the same
+cause, a new/low-usage account's GPU quota defaulting to `0` (AWS:
+manual review with no fixed turnaround; GCP: denied outright, same
+underlying wall surfacing differently). `cloud/aws/` and `cloud/gcp/`
+are kept, not deleted — ready for whenever a reason to use a
+hyperscaler specifically comes up (a GPU model RunPod doesn't offer, a
+company landing zone requirement, etc.) — but RunPod is where to start
+unless something concrete calls for one of the other two.
 
 ## Downloading a model
 
