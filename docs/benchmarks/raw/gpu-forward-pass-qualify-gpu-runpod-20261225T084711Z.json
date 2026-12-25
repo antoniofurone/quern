@@ -1,0 +1,99 @@
+{
+  "model_dir": "models/Qwen3-0.6B",
+  "model_name": "Qwen3-0.6B",
+  "timestamp": "2026-12-25T08:49:42",
+  "no_think": true,
+  "gpu": true,
+  "results": [
+    {
+      "name": "json_extraction",
+      "elapsed_s": 10.43,
+      "http_status": 200,
+      "error": null,
+      "content": "```json\n{\n  \"name\": \"Jane Doe\",\n  \"email\": \"jane.doe@example.com\",\n  \"amount\": 420.50\n}\n```",
+      "finish_reason": "stop",
+      "usage": {
+        "completion_tokens": 38,
+        "total_tokens": 106,
+        "prompt_tokens": 68
+      }
+    },
+    {
+      "name": "pii_substitution",
+      "elapsed_s": 1.92,
+      "http_status": 200,
+      "error": null,
+      "content": "[EMAIL] Contact Jane Doe for details.",
+      "finish_reason": "stop",
+      "usage": {
+        "prompt_tokens": 46,
+        "completion_tokens": 9,
+        "total_tokens": 55
+      }
+    },
+    {
+      "name": "json_array_extraction",
+      "elapsed_s": 21.61,
+      "http_status": 200,
+      "error": null,
+      "content": "```json\n[\n  {\n    \"item\": \"Wireless Mouse\",\n    \"qty\": 2,\n    \"price_usd\": 39.98\n  },\n  {\n    \"item\": \"USB-C Hub\",\n    \"qty\": 1,\n    \"price_usd\": 34.50\n  },\n  {\n    \"item\": \"Notebook\",\n    \"qty\": 3,\n    \"price_usd\": 12.75\n  }\n]\n```",
+      "finish_reason": "stop",
+      "usage": {
+        "completion_tokens": 104,
+        "prompt_tokens": 87,
+        "total_tokens": 191
+      }
+    },
+    {
+      "name": "logic_riddle",
+      "elapsed_s": 1.34,
+      "http_status": 200,
+      "error": null,
+      "content": "Bob has a dog.",
+      "finish_reason": "stop",
+      "usage": {
+        "total_tokens": 79,
+        "completion_tokens": 5,
+        "prompt_tokens": 74
+      }
+    },
+    {
+      "name": "multi_type_pii_listing",
+      "elapsed_s": 4.33,
+      "http_status": 200,
+      "error": null,
+      "content": "TYPE: VALUE  \nTYPE: PT-88213",
+      "finish_reason": "stop",
+      "usage": {
+        "completion_tokens": 13,
+        "prompt_tokens": 90,
+        "total_tokens": 103
+      }
+    },
+    {
+      "name": "tool_call_round_trip",
+      "elapsed_s": 7.76,
+      "first_leg": {
+        "http_status": 200,
+        "error": null,
+        "tool_calls": [
+          {
+            "type": "function",
+            "id": "call_5",
+            "function": {
+              "name": "get_weather",
+              "arguments": "{\"city\":\"Paris\"}"
+            }
+          }
+        ],
+        "finish_reason": "stop"
+      },
+      "second_leg": {
+        "http_status": 200,
+        "error": null,
+        "content": "Paris is currently sunny with a temperature of 18\u00b0C.",
+        "finish_reason": "stop"
+      }
+    }
+  ]
+}

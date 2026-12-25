@@ -1,13 +1,14 @@
 # GPU-wired forward pass: correctness + throughput tradeoff (issue #77)
 
-**Status: not yet run.** `src/gpu.rs`'s `Matmul` dispatcher is wired
-into every `matmul_wt` call site in `src/qwen3.rs` (dense and MoE
-paths alike, including the `lm_head` projection) and compiles/tests
-clean on a machine with no GPU at all — but `--gpu` has never actually
-executed against a real device yet. Issue #61 already confirmed the
-underlying `GpuMatmul::matmul_wt` kernel's cuBLAS math is correct in
-isolation (`docs/benchmarks/gpu-offload-cuda.md`); this is the next,
-separate question.
+**Status: RUN, on real hardware, 2026-12-25.** Correctness: **pass**
+(byte-identical output, CPU vs. `--gpu`, across the raw-completion
+prompt and all 6 `qualify.py` prompts). Throughput: **mixed, as
+expected** — `--gpu` prefill is faster, `--gpu` decode is slower, on
+`Qwen3-0.6B`. See "Result" below for the real numbers. Issue #61
+already confirmed the underlying `GpuMatmul::matmul_wt` kernel's cuBLAS
+math is correct in isolation (`docs/benchmarks/gpu-offload-cuda.md`);
+this answers the separate, larger question of the whole wired forward
+pass.
 
 ## Question being answered
 
@@ -50,26 +51,81 @@ question — run `scripts/qualify.py` against both the `--gpu` and
 non-`--gpu` server configurations and confirm they agree, not just that
 the server stays up.
 
-**Not yet written:** a script that actually drives this comparison and
-records wall-clock decode throughput for both paths on rented hardware.
-`cloud/runpod/remote/gpu_matmul_check.sh` (from issue #61) only runs the
-bare kernel correctness test, not this.
+This is now scripted, not a by-hand sequence: `cloud/runpod/
+run_forward_pass_qualification.sh [branch]` provisions a pod, runs
+`remote/gpu_forward_pass_check.sh` (which does exactly the CPU-vs-`--gpu`
+comparison above, plus both `qualify.py` runs), downloads the result log
+and both JSON reports to `docs/benchmarks/raw/`, and always tears the
+pod down on exit — same shape as issue #61's `run_gpu_qualification.sh`,
+kept as a separate script because it answers a different, larger
+question (a whole model, not one matmul in isolation) and needs a model
+download + release build + two `qualify.py` runs on top.
 
 ## Result
 
-_(to fill in once this actually runs)_
+- Date: 2026-12-25
+- Pod: RTX 4090, Secure Cloud, `runpod/pytorch:1.0.3-cu1281-torch291-ubuntu2404`
+  image, via `cloud/runpod/run_forward_pass_qualification.sh`
+- Branch/commit tested: `gpu-wired-forward-pass-qualification` @
+  `f86c3b21da627cc52700e729db86de9779804113` (PR #79's `--gpu` wiring,
+  already merged to `main`, plus this branch's own qualification
+  tooling — including a `--gpu` passthrough flag added to
+  `scripts/qualify.py` itself, see that commit)
+- Checkpoint tested: `Qwen3-0.6B`
+- **Token-for-token match at `--temp 0` (CPU vs. `--gpu`): PASS** —
+  byte-identical on the raw-completion prompt ("Explain in one sentence
+  why the sky is blue.", 64 tokens greedy), and on all 6 `qualify.py`
+  prompts (5 correctness prompts + the tool-call round trip) when
+  diffed programmatically field-by-field. The "may legitimately diverge
+  on a late token" caveat the check script itself prints turned out not
+  to matter in practice here — a small model, short generations, and
+  cuBLAS/CPU floating-point differences apparently never flipped an
+  argmax on this run. Worth re-checking on a bigger model/longer
+  generation, where more accumulated floating-point difference makes a
+  flip more likely.
+- Throughput, same prompt (11-token prefill, 64-token greedy decode):
 
-- Date:
-- Instance:
-- Checkpoint(s) tested:
-- Token-for-token match at `--temp 0` (CPU vs. `--gpu`): pass/fail
-- Throughput: prefill/decode tokens-per-sec, CPU vs. `--gpu`, same
-  checkpoint
-- Crossover (if any): model size/batch shape where `--gpu` starts
-  winning, if it ever does on the checkpoint(s) tested
-- Quality: summary of `qualify.py`'s output for both configurations
-  (link the raw JSON reports in `raw/`)
-- Follow-up: once a real speedup is confirmed, this becomes relevant to
-  issue #64 (batching) and issue #65's MoE path (its per-expert matmuls
-  are smaller and more numerous than a dense layer's, which may change
-  the transfer-cost-vs-compute tradeoff in either direction).
+  | | prefill tok/s | decode tok/s |
+  |---|---|---|
+  | CPU | 37.97 | 11.21 |
+  | `--gpu` | 52.28 | **6.47** |
+
+  **Prefill is faster on GPU (~1.4x); decode is slower (~0.58x, i.e.
+  ~1.7x slower than CPU).** This matches the question's own hypothesis:
+  prefill processes all 11 tokens in one batched matmul, so the
+  per-call host↔device transfer cost is amortized across real work;
+  decode calls the same matmul once per generated token, one row at a
+  time, so the fixed transfer cost dominates a tiny amount of actual
+  compute. A real, useful negative result for decode on a model this
+  small — not a bug in the wiring.
+- Quality: `qualify.py`'s 6-prompt battery ran clean on both configs
+  (all `finish_reason: "stop"`, no errors) — raw reports in
+  `raw/gpu-forward-pass-qualify-{cpu,gpu}-runpod-20261225T084711Z.json`.
+  Per-prompt wall-clock was mixed, not uniformly worse on `--gpu`
+  (`json_extraction` 5.13s→10.43s and `json_array_extraction`
+  13.6s→21.61s got slower; `logic_riddle` 2.19s→1.34s and
+  `tool_call_round_trip` 8.9s→7.76s got *faster*) — consistent with the
+  decode-dominates-small-model finding above: a prompt whose answer
+  needs fewer decode steps pays less of the per-token transfer tax.
+- Raw logs: `raw/gpu-forward-pass-check-runpod-20261225T084711Z.txt`,
+  `raw/gpu-forward-pass-qualify-cpu-runpod-20261225T084711Z.json`,
+  `raw/gpu-forward-pass-qualify-gpu-runpod-20261225T084711Z.json`
+- A real bug found and fixed during this run, not just the measurement
+  itself: the first attempt (same branch, `main`) failed because
+  `scripts/qualify.py`'s `--gpu` passthrough flag only existed in the
+  local working tree, never pushed — the remote script clones the
+  public GitHub repo fresh, so it ran against a `qualify.py` that didn't
+  know the flag yet. Fixed by committing it before rerunning, this time
+  against the feature branch instead of `main`.
+- Cost: two pod runs (one failed fast on the bug above, ~1 minute; one
+  full successful run, ~2.5 minutes) at $0.89/hr (≈$0.05 total),
+  terminated immediately after each run via the orchestrator script's
+  own teardown trap.
+- Follow-up: the open question from here is whether a **bigger** model
+  (where each matmul does more real work relative to the fixed
+  transfer cost) moves the crossover point — issue #65's MoE
+  checkpoints are the natural next test once they're wired to `--gpu`
+  too, and issue #64's batching work is the other lever that changes
+  this tradeoff (batching amortizes the transfer cost across multiple
+  sequences' tokens at once, the same way prefill already does across
+  one sequence's tokens).

@@ -185,6 +185,7 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8099, help="port for the `quern serve` instance this script starts (default: %(default)s)")
     parser.add_argument("--threads", type=int, default=None, help="passed through to `quern serve --threads`, default: let quern pick")
     parser.add_argument("--quantize", action="store_true", help="passed through to `quern serve --quantize`")
+    parser.add_argument("--gpu", action="store_true", help="passed through to `quern serve --gpu` (issue #77; Qwen3 only, requires a binary built with --features gpu and a real CUDA device, otherwise quern itself falls back to the CPU and logs why)")
     parser.add_argument("--no-think", action="store_true", help="passed as enable_thinking=false on every request (Qwen3-style reasoning models only)")
     parser.add_argument("--timeout", type=float, default=180.0, help="per-request timeout in seconds (default: %(default)s)")
     parser.add_argument("--startup-timeout", type=float, default=120.0, help="seconds to wait for the server to report healthy before giving up (default: %(default)s)")
@@ -204,6 +205,8 @@ def main() -> None:
         cmd += ["--threads", str(args.threads)]
     if args.quantize:
         cmd.append("--quantize")
+    if args.gpu:
+        cmd.append("--gpu")
 
     print(f"starting: {' '.join(cmd)}")
     server = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
@@ -227,7 +230,7 @@ def main() -> None:
         results.append(tool_result)
         print(f"{tool_result['second_leg'].get('finish_reason') if tool_result['second_leg'] else 'no tool call detected'} ({tool_result['elapsed_s']}s)")
 
-        report = {"model_dir": args.model_dir, "model_name": model_name, "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"), "no_think": args.no_think, "results": results}
+        report = {"model_dir": args.model_dir, "model_name": model_name, "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"), "no_think": args.no_think, "gpu": args.gpu, "results": results}
         out_path.write_text(json.dumps(report, indent=2))
         print(f"\nsaved full report to {out_path}")
     finally:

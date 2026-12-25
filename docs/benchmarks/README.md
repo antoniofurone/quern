@@ -26,9 +26,10 @@ exactly this distinction).
 - `gpu-wired-forward-pass.md` — issue #77's end-to-end GPU wiring
   (`src/qwen3.rs` only, via `gpu::Matmul`): does `--gpu` produce the
   same tokens as the CPU path, and is the per-call host↔device transfer
-  cost actually worth paying? **Not yet run** — the kernel itself was
-  already confirmed correct in isolation by `gpu-offload-cuda.md`; this
-  is the separate, still-open throughput question.
+  cost actually worth paying? **Run, on RunPod** — correctness passed
+  (byte-identical output); throughput is mixed on `Qwen3-0.6B`
+  (`--gpu` prefill faster, `--gpu` decode slower) — see that file for
+  the real numbers and why.
 - `raw/` — the unedited log output `run_gpu_qualification.sh` downloads
   from each run, one file per run, timestamped and tagged by provider in
   the name (`-runpod-`, or `-gcp-`/untagged for the two kept for future
