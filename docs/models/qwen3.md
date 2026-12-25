@@ -16,10 +16,30 @@ Repo tested against real weights: `Qwen/Qwen3-0.6B` (28 layers, ungated —
 no HF token needed, unlike Gemma/Llama 3.2) for the dense path. The MoE
 path's config/tensor-name handling is verified against `Qwen3-30B-A3B`'s
 and `Qwen3-235B-A22B`'s real `config.json`/`model.safetensors.index.json`
-(fetched directly, not assumed), but neither checkpoint fits this
-project's own dev machine (30B+ total params) — the forward pass itself
-has no real-weights test yet; see "MoE (Mixture-of-Experts)" below for
-what coverage exists instead.
+(fetched directly, not assumed): every tensor name `Qwen3Model::load`
+would generate for either checkpoint's full layer/expert layout is
+present in that checkpoint's real `weight_map`, and every tensor in that
+real `weight_map` is accounted for — zero missing on either side,
+checked exhaustively, not spot-checked (18867 tensors for
+`Qwen3-30B-A3B`, 36945 for `Qwen3-235B-A22B`). Neither checkpoint fits
+this project's own dev machine (30B+ total params) — the forward pass
+itself has no real-weights test yet; see "MoE (Mixture-of-Experts)"
+below for what coverage exists instead.
+
+**A real bug this exact check caught**: both real MoE checkpoints report
+`config.json`'s `model_type` as `"qwen3_moe"`, not `"qwen3"` — contrary
+to what an earlier version of this very paragraph claimed ("dense and
+MoE both share this `model_type`"), which had never actually been
+checked against a real MoE `config.json` until this verification pass.
+`generate.rs`'s own family dispatcher only matched `"qwen3"`, so a real
+MoE checkpoint would have silently fallen through to the GPT-2 loader
+and failed with a confusing `"config.json: campo 'n_embd' mancante"`
+instead of ever reaching `Qwen3Model::load`. Fixed by adding
+`"qwen3_moe"` to that match arm, with a regression test
+(`generate::tests::qwen3_moe_model_type_dispatches_to_the_qwen3_loader_not_gpt2`)
+that needs no real weights to catch this: it checks which loader's
+error message comes back from a config-only fixture, not whether
+loading actually succeeds.
 
 Of the families `quern` already supported, Qwen3 is closest to
 [Qwen2/Qwen2.5's](qwen2.md): both use RoPE, grouped-query attention, plain

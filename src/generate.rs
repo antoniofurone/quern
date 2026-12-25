@@ -82,11 +82,19 @@ impl LoadedModel {
             }
             "qwen2" => Qwen2Model::load(dir, max_ram_pct, quantize).map(|(m, t)| LoadedModel::Qwen2(m, t)),
             "llama" => LlamaModel::load(dir, max_ram_pct, quantize).map(|(m, t)| LoadedModel::Llama(m, t)),
-            // Dense and MoE both share this `model_type` and both load
-            // here -- `Qwen3Model::load` itself decides dense vs. MoE per
-            // layer from `num_experts`'s presence in config.json (see
-            // qwen3.rs's module docs, issue #65).
-            "qwen3" => Qwen3Model::load(dir, max_ram_pct, quantize, use_gpu).map(|(m, t)| LoadedModel::Qwen3(m, t)),
+            // Dense (`model_type: "qwen3"`) and MoE (`model_type:
+            // "qwen3_moe"`) both load here -- confirmed by fetching
+            // `Qwen3-30B-A3B`'s and `Qwen3-235B-A22B`'s real `config.json`
+            // directly (issue #65), NOT the same `model_type` string as
+            // first assumed when this comment was written: both real MoE
+            // checkpoints report `"qwen3_moe"`, which this match arm
+            // originally didn't list at all -- it would have silently
+            // fallen through to the GPT-2 loader below and failed with a
+            // confusing "config.json: campo 'n_embd' mancante" instead of
+            // ever reaching `Qwen3Model::load`. `Qwen3Model::load` itself
+            // still decides dense vs. MoE per layer from `num_experts`'s
+            // presence in config.json (see qwen3.rs's module docs).
+            "qwen3" | "qwen3_moe" => Qwen3Model::load(dir, max_ram_pct, quantize, use_gpu).map(|(m, t)| LoadedModel::Qwen3(m, t)),
             _ => Gpt2Model::load(dir, max_ram_pct, quantize).map(|(m, t)| LoadedModel::Gpt2(m, t)),
         }
     }
@@ -702,6 +710,60 @@ mod tests {
 
     fn default_params(temp: f32) -> SamplingParams {
         SamplingParams { temp, top_k: 0, top_p: 1.0, frequency_penalty: 0.0, presence_penalty: 0.0 }
+    }
+
+    /// Regression test for a real dispatch bug found by fetching
+    /// `Qwen3-30B-A3B`'s and `Qwen3-235B-A22B`'s actual `config.json`
+    /// directly (issue #65): both report `model_type: "qwen3_moe"`, not
+    /// `"qwen3"` -- a value nothing in this project had ever actually
+    /// checked against a real MoE checkpoint before. Before the fix, this
+    /// match arm only listed `"qwen3"`, so a real MoE checkpoint would
+    /// silently fall through to the GPT-2 loader below and fail with a
+    /// confusing `"config.json: campo 'n_embd' mancante"` instead of ever
+    /// reaching `Qwen3Model::load`. Doesn't need real weights to catch
+    /// this: the error message itself tells the two paths apart --
+    /// `Qwen3Model::load` fails later, on the missing `model.safetensors`
+    /// (its config parsing and per-layer MoE/dense tensor-name resolution
+    /// all succeed first, confirmed exhaustively against both real
+    /// checkpoints' `model.safetensors.index.json` -- every tensor name
+    /// this loader would generate for either checkpoint is present in the
+    /// real weight_map, and vice versa, zero missing on either side).
+    #[test]
+    fn qwen3_moe_model_type_dispatches_to_the_qwen3_loader_not_gpt2() {
+        let dir = std::env::temp_dir().join(format!("quern-test-qwen3-moe-dispatch-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        // Minimal but real-shaped: every field `Qwen3Model::load` reads
+        // unconditionally, taken from `Qwen3-30B-A3B`'s real config.json
+        // (see docs/models/qwen3.md) -- no actual weight files, since the
+        // point here is which loader gets *reached*, not whether it can
+        // finish.
+        fs::write(
+            dir.join("config.json"),
+            r#"{
+                "model_type": "qwen3_moe",
+                "hidden_size": 2048,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 4,
+                "head_dim": 128,
+                "num_hidden_layers": 48,
+                "intermediate_size": 6144,
+                "vocab_size": 151936,
+                "max_position_embeddings": 40960,
+                "num_experts": 128,
+                "num_experts_per_tok": 8,
+                "moe_intermediate_size": 768
+            }"#,
+        )
+        .unwrap();
+
+        let err = match LoadedModel::load(dir.to_str().unwrap(), 50, false, false) {
+            Err(e) => e,
+            Ok(_) => panic!("expected an error (no model.safetensors exists in the fixture dir)"),
+        };
+        assert!(err.contains("model.safetensors"), "expected the Qwen3 loader's own missing-weights error, got: {err}");
+        assert!(!err.contains("n_embd"), "fell through to the GPT-2 loader instead of Qwen3Model::load: {err}");
+
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

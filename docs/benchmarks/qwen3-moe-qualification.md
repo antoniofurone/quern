@@ -1,12 +1,19 @@
 # Qwen3 MoE qualification (issue #65)
 
-**Status: not yet run.** The MoE forward pass itself (routing +
-per-expert SwiGLU) landed in `src/qwen3.rs`, and its routing math
-(`ops::moe_topk`) is unit-tested against known inputs — but it has never
-run against real `Qwen3-30B-A3B`/`Qwen3-235B-A22B` weights. Neither
-checkpoint fits this project's own dev machine (30B+ total params), so
-this is a cloud-hardware question, not a local one, the same way issue
-#61's GPU correctness check was.
+**Status: config/tensor-name dispatch confirmed locally, 2026-12-25;
+the actual forward pass against real weights is still not yet run.**
+The MoE forward pass itself (routing + per-expert SwiGLU) landed in
+`src/qwen3.rs`, and its routing math (`ops::moe_topk`) is unit-tested
+against known inputs. What's new since this file was first written:
+fetching both real checkpoints' `config.json`/
+`model.safetensors.index.json` directly (no weight data, just
+metadata — small enough to do locally) and exhaustively cross-checking
+every tensor name `Qwen3Model::load` would generate against the real
+`weight_map` turned up a real bug, now fixed — see point 1 below. The
+forward pass itself, against actual weight data, still needs rented
+hardware; neither checkpoint fits this project's own dev machine (30B+
+total params), so that part is a cloud-hardware question, not a local
+one, the same way issue #61's GPU correctness check was.
 
 ## Question being answered
 
@@ -14,10 +21,22 @@ this is a cloud-hardware question, not a local one, the same way issue
    expert's tensor names (`mlp.gate.weight`, `mlp.experts.{e}.
    {gate,up,down}_proj.weight`) were derived from the real
    `config.json`/`model.safetensors.index.json` (see
-   `docs/models/qwen3.md`'s "MoE" section), not assumed — but never
-   resolved against the actual files. A missing/misnamed tensor fails
-   loudly at load time by design (see `qwen3.rs`'s `load`), so this is a
-   real pass/fail question, not just "does it look right."
+   `docs/models/qwen3.md`'s "MoE" section) and, as of 2026-12-25,
+   exhaustively resolved against both real checkpoints' actual
+   `weight_map` (zero missing, zero unaccounted-for, on either
+   checkpoint) — not just derived and left unchecked. That same pass
+   also caught a real dispatch bug: both real checkpoints report
+   `config.json`'s `model_type` as `"qwen3_moe"`, which `generate.rs`'s
+   family dispatcher didn't list at all, so either checkpoint would
+   have silently fallen through to the GPT-2 loader and failed with a
+   confusing, wrong-family error instead of ever reaching
+   `Qwen3Model::load`. Fixed, with a regression test that needs no real
+   weights to catch it (see `docs/models/qwen3.md`'s own note on this).
+   What's **still** unconfirmed: whether the forward pass runs
+   correctly against the *real tensor data* (not just real tensor
+   *names*) — a missing/misnamed tensor fails loudly at load time by
+   design (see `qwen3.rs`'s `load`), but a shape mismatch or a wrong
+   per-expert weight only shows up once actual data is loaded and run.
 2. **Does generation actually produce coherent text?** Per the standing
    convention from here on (see root README's "Known limitations and
    roadmap" section): this needs both a throughput number *and* a
