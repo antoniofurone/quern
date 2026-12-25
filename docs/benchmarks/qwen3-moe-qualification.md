@@ -213,7 +213,18 @@ Relaunched after fixing the `set -e`/`return` bug above.
   caching artifact, since RAM availability didn't track the throughput
   differences seen — a real candidate finding, though still not
   isolated with a controlled (non-cloud, non-pod-variance) comparison.
-- Follow-up once issue #77's GPU-wiring work covers the MoE path too
-  (today it's dense-Qwen3-only): MoE's per-expert matmuls are exactly
-  the kind of workload that benefits most from GPU + batching (#64)
-  together.
+- A real CPU-vs-`--gpu` comparison on this checkpoint, the same way
+  issue #77's PR #80 did for `Qwen3-0.6B`. **Correction**: an earlier
+  version of this bullet claimed issue #77's GPU wiring was
+  dense-Qwen3-only and would need follow-up work to reach the MoE
+  path -- checked directly against `src/qwen3.rs` and `src/gpu.rs`'s
+  own doc comment instead of assumed, and that's wrong: `Qwen3Model`
+  holds a single `gpu::Matmul` dispatcher used by every `matmul_wt`
+  call in the file, including `swiglu` (shared by both the dense MLP
+  and every selected MoE expert) and the router logits -- GPU dispatch
+  already covers the MoE path today, it just hasn't been *measured*
+  on one yet. MoE's many small per-expert matmuls are exactly the kind
+  of workload where the per-call host↔device transfer cost (already
+  seen to hurt small-batch decode on the dense path, issue #77) could
+  matter even more, or where batching (#64) would help the most --
+  worth measuring, not assuming either way.
