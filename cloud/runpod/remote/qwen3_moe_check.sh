@@ -70,21 +70,59 @@ du -sh "models/$MODEL_DIR_NAME" | tee -a "$RESULT_FILE"
 echo "== free -h (after download, before load -- disk cache may already hold some of it) ==" | tee -a "$RESULT_FILE"
 free -h | tee -a "$RESULT_FILE"
 
-echo "== Single short generation: does it load and run against real weight data at all? ==" | tee -a "$RESULT_FILE"
-echo "(--max 16, capped at 20 real minutes via 'timeout' as a safety net, not an expectation)" | tee -a "$RESULT_FILE"
-set +e
-timeout 1200 env QUERN_LOG_FORMAT=json ./target/release/quern --model-dir "models/$MODEL_DIR_NAME" \
-  --seed 42 --temp 0 --max 16 "$PROMPT" >/tmp/moe_gen.out 2>/tmp/moe_gen.log
+run_generation() {
+  # $1: label for the result file; $2: extra quern flags (word-split on
+  # purpose, "" when none); $3: timeout in seconds.
+  local label="$1" extra_flags="$2" timeout_s="$3"
+  echo "== Single short generation ($label): does it load and run against real weight data at all? ==" | tee -a "$RESULT_FILE"
+  echo "(--max 16, capped at ${timeout_s}s via 'timeout' as a safety net, not an expectation)" | tee -a "$RESULT_FILE"
+  set +e
+  # shellcheck disable=SC2086 # extra_flags is intentionally word-split (0 or 1 flags, never user-controlled)
+  timeout "$timeout_s" env QUERN_LOG_FORMAT=json ./target/release/quern --model-dir "models/$MODEL_DIR_NAME" \
+    --seed 42 --temp 0 --max 16 $extra_flags "$PROMPT" >/tmp/moe_gen.out 2>/tmp/moe_gen.log
+  local exit_code=$?
+  set -e
+  echo "exit=$exit_code" | tee -a "$RESULT_FILE"
+  echo "-- stdout (the actual completion) --" | tee -a "$RESULT_FILE"
+  cat /tmp/moe_gen.out | tee -a "$RESULT_FILE"
+  echo "-- generation complete log line --" | tee -a "$RESULT_FILE"
+  grep '"generation complete"' /tmp/moe_gen.log | tail -1 | tee -a "$RESULT_FILE" || echo "(no 'generation complete' line -- see full stderr below)" | tee -a "$RESULT_FILE"
+  if [[ "$exit_code" -ne 0 ]]; then
+    echo "-- full stderr (generation failed) --" | tee -a "$RESULT_FILE"
+    tail -100 /tmp/moe_gen.log | tee -a "$RESULT_FILE"
+  fi
+  return "$exit_code"
+}
+
+run_generation "unquantized" "" 900
 GEN_EXIT=$?
-set -e
-echo "exit=$GEN_EXIT" | tee -a "$RESULT_FILE"
-echo "-- stdout (the actual completion) --" | tee -a "$RESULT_FILE"
-cat /tmp/moe_gen.out | tee -a "$RESULT_FILE"
-echo "-- generation complete log line --" | tee -a "$RESULT_FILE"
-grep '"generation complete"' /tmp/moe_gen.log | tail -1 | tee -a "$RESULT_FILE" || echo "(no 'generation complete' line -- see full stderr below)" | tee -a "$RESULT_FILE"
-if [[ "$GEN_EXIT" -ne 0 ]]; then
-  echo "-- full stderr (generation failed) --" | tee -a "$RESULT_FILE"
-  tail -100 /tmp/moe_gen.log | tee -a "$RESULT_FILE"
+
+# 2026-12-25: a real run on this exact script got SIGKILL'd (exit 137,
+# almost certainly an OOM kill -- see docs/benchmarks/qwen3-moe-
+# qualification.md) on a pod whose cgroup memory limit (~31.7GB) was far
+# below this host's own (~219GB) and far below the model's 57GB of real
+# weight data, even though quern correctly detected the tight cgroup and
+# fell back to lazy (uncached) BF16->f32 decoding rather than trying to
+# cache all of it. RunPod hands out a *different* cgroup limit per pod
+# even for the same GPU_ID/image (confirmed: a second request for the
+# identical config got 251GiB total host RAM vs. the first's 503GiB) --
+# not something this script's own `provision.sh` call controls. Rather
+# than guess a safe memory threshold up front (the 122128MB "decoded
+# size" quern itself logs is the full corpus if it tried to cache
+# everything, not the actual peak RSS of the no-cache fallback path that
+# actually got killed -- not a number worth trusting as a cutoff), react
+# to what actually happened: retry once with `--quantize`, which stores
+# the weights as int8 instead of decoding BF16 to f32 per access, a
+# much smaller footprint. This is a deliberate fallback, not a silent
+# substitution: both attempts are logged, and a quantized result is
+# lossy (int8, see `ModelWeights::quantize`'s own doc comment) so it is
+# never treated as equivalent to the unquantized one for correctness
+# purposes -- only as a way to still get *a* real load_ms/throughput
+# measurement out of a pod that can't fit the unquantized path.
+if [[ "$GEN_EXIT" -eq 137 || "$GEN_EXIT" -eq 124 ]]; then
+  echo "== Unquantized attempt failed with exit=$GEN_EXIT (137=OOM-killed, 124=timeout) -- retrying with --quantize ==" | tee -a "$RESULT_FILE"
+  run_generation "quantized fallback, --quantize" "--quantize" 600
+  GEN_EXIT=$?
 fi
 
 echo "== RESULT_MARKER exit=$GEN_EXIT ==" | tee -a "$RESULT_FILE"

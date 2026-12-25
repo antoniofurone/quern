@@ -1,19 +1,17 @@
 # Qwen3 MoE qualification (issue #65)
 
-**Status: config/tensor-name dispatch confirmed locally, 2026-12-25;
-the actual forward pass against real weights is still not yet run.**
-The MoE forward pass itself (routing + per-expert SwiGLU) landed in
-`src/qwen3.rs`, and its routing math (`ops::moe_topk`) is unit-tested
-against known inputs. What's new since this file was first written:
-fetching both real checkpoints' `config.json`/
-`model.safetensors.index.json` directly (no weight data, just
-metadata — small enough to do locally) and exhaustively cross-checking
-every tensor name `Qwen3Model::load` would generate against the real
-`weight_map` turned up a real bug, now fixed — see point 1 below. The
-forward pass itself, against actual weight data, still needs rented
-hardware; neither checkpoint fits this project's own dev machine (30B+
-total params), so that part is a cloud-hardware question, not a local
-one, the same way issue #61's GPU correctness check was.
+**Status: the forward pass runs against real `Qwen3-30B-A3B` weight
+data and produces a correct, coherent completion — confirmed on
+RunPod, 2026-12-25 (see "Result" below).** Both the config/tensor-name
+dispatch (done first, locally, no weight download needed) and the
+actual forward pass (done second, on rented hardware) are now
+confirmed. What's still open: a real `load_ms`/throughput number from
+a pod with enough headroom to run unquantized (the first successful
+run predates the `load_ms` instrumentation; a second run meant to
+capture it instead hit a tighter per-pod memory limit and was
+OOM-killed — see "Result"), and the full `qualify.py` quality battery
+(not yet run against this checkpoint — at the throughput seen so far,
+each prompt would take a long time).
 
 ## Question being answered
 
@@ -50,33 +48,90 @@ one, the same way issue #61's GPU correctness check was.
 
 ## How to run this
 
-Same shape as issue #61's qualification, once a suitable instance is up
-(`cloud/runpod/` is the default platform — see its README):
+A third, dedicated RunPod script pair — deliberately separate from
+issue #61's bare matmul check and issue #77's CPU-vs-`--gpu` check,
+since this one is CPU-only on purpose (isolating "does MoE-at-this-
+scale work at all" from the GPU throughput question):
 
 ```bash
-cloud/runpod/run_gpu_qualification.sh   # not yet adapted for this -- see note below
-python3 scripts/qualify.py --model-dir models/Qwen3-30B-A3B
+cloud/runpod/run_qwen3_moe_qualification.sh [branch-or-commit] [hf-repo]
+# defaults: current branch, Qwen/Qwen3-30B-A3B
 ```
 
-**Note:** `cloud/runpod/remote/gpu_matmul_check.sh` today only runs
-issue #61's bare matmul correctness test (`cargo test --features gpu
-gpu::`), not a full model download + `quern serve` + `qualify.py` run.
-Adapting it (or writing a parallel script) for an actual model
-qualification — downloading a 30B+-param checkpoint, which itself needs
-enough disk/RAM on the rented instance to hold it — is part of actually
-running this, not done yet.
+`cloud/runpod/remote/qwen3_moe_check.sh` (what actually runs on the
+pod) builds release, downloads the sharded checkpoint via
+`scripts/fetch_hf_model.py`, and runs one short generation
+(`--seed 42 --temp 0 --max 16`). As of the second run below, it also
+retries automatically with `--quantize` if the unquantized attempt is
+OOM-killed or times out — see that script's own comment for why.
+
+The full `qualify.py` quality battery against this checkpoint hasn't
+been run yet (point 2 above) — at ~0.2-0.3 decode tok/s (see "Result"),
+each of its 6 prompts would take a long time; worth doing once there's
+either `--gpu` wired through this path too, or acceptance of the cost.
 
 ## Result
 
-_(to fill in once this actually runs)_
+### Run 1 — 2026-12-25, RunPod, `Qwen3-30B-A3B`, unquantized: PASS
 
-- Date:
-- Instance:
-- Checkpoint: `Qwen3-30B-A3B` or `Qwen3-235B-A22B`
-- Load: pass/fail
-- Throughput: prefill/decode tokens-per-sec
-- Quality: summary of `qualify.py`'s output (link the raw JSON report in
-  `raw/`), not just a pass/fail
-- Follow-up: compare against issue #77's GPU-wiring work once that
-  exists — MoE's per-expert matmuls are exactly the kind of workload
-  that benefits most from GPU + batching (#64) together.
+- Pod: RTX 4090, Secure Cloud, 503GiB total host RAM (485GiB available)
+- Build: 17.47s. Download: 57GB (16 shards) in 208s.
+- Generation (`--seed 42 --temp 0 --max 16`, prompt "The capital of
+  France is"): **succeeded**, producing
+  `"Paris. The capital of the United Kingdom is London. The capital of
+  Germany is"` — coherent and correct, confirming the MoE forward pass
+  (routing + per-expert SwiGLU) runs correctly against real bf16
+  weight data, not just resolves tensor names.
+- Throughput: prefill 0.31 tok/s (5 tokens in 16002.13ms), decode
+  0.2 tok/s (16 tokens in 81907.9ms) — very slow. Not yet confirmed
+  why (lazy BF16->f32 decode of a huge number of expert tensors read
+  from a 57GB file is the leading theory, not yet isolated from disk
+  I/O or anything else).
+- This run predates the `load_ms` instrumentation (added right after,
+  in response to this very question) — no load-time number from this
+  run.
+- Raw log: `raw/qwen3-moe-check-runpod-Qwen3-30B-A3B-20261225T090607Z.txt`
+
+### Run 2 — 2026-12-25, RunPod, `Qwen3-30B-A3B`, unquantized: FAILED (exit 137)
+
+Relaunched specifically to capture the new `load_ms` measurement.
+
+- Pod: RTX 4090, Secure Cloud — same `GPU_ID`/image as run 1, but a
+  **much tighter allocation**: 251GiB total host RAM (vs. run 1's
+  503GiB), and critically a **cgroup memory limit of only ~31.7GB**
+  (`cgroup_available_mb: 31718` vs. `host_available_mb: 218923` —
+  quern's own `hw.rs` correctly detected and logged this, and
+  correctly chose not to try caching the 122GB decoded-f32 corpus
+  against only a ~15.9GB budget). Build and download both succeeded
+  (10.46s / 135s); the process was SIGKILL'd during generation itself,
+  before any `"generation complete"` line.
+- **Finding, not yet root-caused with certainty** (the pod was already
+  torn down, so no `dmesg`/cgroup OOM log was captured): RunPod hands
+  out a *different* cgroup memory limit per pod even for the exact
+  same `GPU_ID`/image request. The most likely explanation is a cgroup
+  OOM kill once resident memory (page cache from reading the 57GB
+  file, plus per-access decode buffers, plus whatever else) exceeded
+  the ~31.7GB limit — not a bug in quern's own budget logic, which
+  behaved correctly up to that point.
+  See [`cloud/runpod/remote/qwen3_moe_check.sh`](../../cloud/runpod/remote/qwen3_moe_check.sh)'s
+  own comment for the automatic `--quantize` retry this led to.
+- Still no `load_ms` number from this run either.
+- Raw log: `raw/qwen3-moe-check-runpod-Qwen3-30B-A3B-20261225T091502Z.txt`
+
+### Still open
+
+- A real `load_ms` measurement for a ~57GB model, from a pod with
+  enough headroom to run unquantized (or a successful `--quantize`
+  fallback run, which is lossy and not directly comparable).
+- The `qualify.py` quality battery against this checkpoint.
+- Point 3 above (decode throughput vs. a similarly-active-param dense
+  model) — the 0.2 tok/s seen so far is far slower than
+  `Qwen3-0.6B`'s own CPU decode throughput (~11 tok/s, from issue
+  #77's qualification), the opposite of what "~3B active params"
+  alone would predict; not yet separated from this specific pod's
+  I/O/memory constraints, so not treated as a real finding about MoE
+  itself yet.
+- Follow-up once issue #77's GPU-wiring work covers the MoE path too
+  (today it's dense-Qwen3-only): MoE's per-expert matmuls are exactly
+  the kind of workload that benefits most from GPU + batching (#64)
+  together.
