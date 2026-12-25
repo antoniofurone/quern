@@ -1,0 +1,193 @@
+== 2026-12-25T08:47:26Z ==
+== nvidia-smi ==
+Fri Dec 25 08:47:26 2026       
++-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 595.112.13             Driver Version: 595.112.13     CUDA Version: 13.2     |
++-----------------------------------------+------------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|                                         |                        |               MIG M. |
+|=========================================+========================+======================|
+|   0  NVIDIA GeForce RTX 4090        On  |   00000000:A1:00.0 Off |                  Off |
+|  0%   27C    P8             28W /  450W |       1MiB /  24564MiB |      0%      Default |
+|                                         |                        |                  N/A |
++-----------------------------------------+------------------------+----------------------+
+
++-----------------------------------------------------------------------------------------+
+| Processes:                                                                              |
+|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |
+|        ID   ID                                                               Usage      |
+|=========================================================================================|
+|  No running processes found                                                             |
++-----------------------------------------------------------------------------------------+
+== Checking for cuBLAS runtime (matches quern's pinned cuda-12000 feature) ==
+libcublas.so already present -- skipping install
+== Installing Rust (rustup, stable) ==
+rustc 1.101.0 (4fe83d837 2026-12-22)
+== Cloning quern @ gpu-wired-forward-pass-qualification ==
+f86c3b21da627cc52700e729db86de9779804113
+== Downloading Qwen3-0.6B (ungated, no token needed) ==
+scarico https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/config.json -> models/Qwen3-0.6B/config.json
+scarico https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/vocab.json -> models/Qwen3-0.6B/vocab.json
+scarico https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/merges.txt -> models/Qwen3-0.6B/merges.txt
+scarico https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/tokenizer.json -> models/Qwen3-0.6B/tokenizer.json
+scarico https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/tokenizer_config.json -> models/Qwen3-0.6B/tokenizer_config.json
+scarico https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/model.safetensors -> models/Qwen3-0.6B/model.safetensors
+fatto: modello pronto in models/Qwen3-0.6B
+== cargo build --release --features gpu ==
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded cfg-if v1.0.5
+  Downloaded chunked_transfer v1.5.0
+  Downloaded ascii v1.1.0
+  Downloaded crossbeam-epoch v0.9.21
+  Downloaded crossbeam-deque v0.8.8
+  Downloaded itoa v1.0.19
+  Downloaded matchers v0.2.0
+  Downloaded lazy_static v1.5.1
+  Downloaded thread_local v1.1.10
+  Downloaded httpdate v1.0.4
+  Downloaded tracing-serde v0.2.1
+  Downloaded libloading v0.9.1
+  Downloaded tracing-log v0.2.0
+  Downloaded zmij v1.0.23
+  Downloaded either v1.19.0
+  Downloaded quote v1.0.47
+  Downloaded nu-ansi-term v0.50.3
+  Downloaded smallvec v1.16.7
+  Downloaded unicode-ident v1.0.27
+  Downloaded pin-project-lite v0.2.19
+  Downloaded once_cell v1.21.4
+  Downloaded tracing-attributes v0.1.32
+  Downloaded memmap2 v0.9.12
+  Downloaded tiny_http v0.12.0
+  Downloaded proc-macro2 v1.0.107
+  Downloaded sharded-slab v0.1.7
+  Downloaded log v0.4.35
+  Downloaded crossbeam-utils v0.8.23
+  Downloaded minijinja-contrib v3.1.0
+  Downloaded tracing-core v0.1.37
+  Downloaded serde_core v1.0.230
+  Downloaded rayon-core v1.13.0
+  Downloaded serde v1.0.230
+  Downloaded tracing v0.1.45
+  Downloaded memchr v2.8.4
+  Downloaded aho-corasick v1.1.5
+  Downloaded rayon v1.12.0
+  Downloaded serde_json v1.0.157
+  Downloaded tracing-subscriber v0.3.24
+  Downloaded minijinja v3.1.0
+  Downloaded syn v3.0.10
+  Downloaded sysinfo v0.40.5
+  Downloaded regex-syntax v0.8.12
+  Downloaded cudarc v0.19.10
+  Downloaded regex-automata v0.4.19
+  Downloaded libc v0.2.192
+   Compiling proc-macro2 v1.0.107
+   Compiling unicode-ident v1.0.27
+   Compiling serde_core v1.0.230
+   Compiling crossbeam-utils v0.8.23
+   Compiling quote v1.0.47
+   Compiling crossbeam-epoch v0.9.21
+   Compiling tracing-core v0.1.37
+   Compiling cfg-if v1.0.5
+   Compiling crossbeam-deque v0.8.8
+   Compiling libc v0.2.192
+   Compiling serde v1.0.230
+   Compiling zmij v1.0.23
+   Compiling regex-syntax v0.8.12
+   Compiling rayon-core v1.13.0
+   Compiling log v0.4.35
+   Compiling serde_json v1.0.157
+   Compiling memchr v2.8.4
+   Compiling lazy_static v1.5.1
+   Compiling pin-project-lite v0.2.19
+   Compiling cudarc v0.19.10
+   Compiling once_cell v1.21.4
+   Compiling itoa v1.0.19
+   Compiling sharded-slab v0.1.7
+   Compiling thread_local v1.1.10
+   Compiling libloading v0.9.1
+   Compiling tracing-log v0.2.0
+   Compiling either v1.19.0
+   Compiling smallvec v1.16.7
+   Compiling minijinja v3.1.0
+   Compiling ascii v1.1.0
+   Compiling httpdate v1.0.4
+   Compiling chunked_transfer v1.5.0
+   Compiling nu-ansi-term v0.50.3
+   Compiling syn v3.0.10
+   Compiling tiny_http v0.12.0
+   Compiling regex-automata v0.4.19
+   Compiling memmap2 v0.9.12
+   Compiling rayon v1.12.0
+   Compiling sysinfo v0.40.5
+   Compiling tracing-serde v0.2.1
+   Compiling matchers v0.2.0
+   Compiling minijinja-contrib v3.1.0
+   Compiling tracing-attributes v0.1.32
+   Compiling tracing v0.1.45
+   Compiling tracing-subscriber v0.3.24
+   Compiling quern v0.1.0 (/root/quern)
+    Finished `release` profile [optimized] target(s) in 9.30s
+== CLI run: CPU (no --gpu) ==
+exit=0
+ The answer is in one sentence.
+Answer:
+The sky is blue because of the scattering of sunlight by the atmosphere.
+
+The answer is in one sentence.
+Answer:
+The sky is blue because of the scattering of sunlight by the atmosphere.
+
+The answer is in one sentence.
+Answer:
+The sky is blue because of the scattering of
+{"timestamp":"2026-12-25T08:47:57.157893Z","level":"INFO","fields":{"message":"generation complete","prefill_tokens":11,"prefill_ms":289.7,"prefill_tokens_per_sec":37.97,"decode_tokens":64,"decode_ms":5710.54,"decode_tokens_per_sec":11.21,"context_len":74,"finish_reason":"length"},"target":"quern::generate"}
+== CLI run: --gpu ==
+exit=0
+ The answer is in one sentence.
+Answer:
+The sky is blue because of the scattering of sunlight by the atmosphere.
+
+The answer is in one sentence.
+Answer:
+The sky is blue because of the scattering of sunlight by the atmosphere.
+
+The answer is in one sentence.
+Answer:
+The sky is blue because of the scattering of
+{"timestamp":"2026-12-25T08:48:11.182046Z","level":"INFO","fields":{"message":"generation complete","prefill_tokens":11,"prefill_ms":210.4,"prefill_tokens_per_sec":52.28,"decode_tokens":64,"decode_ms":9890.76,"decode_tokens_per_sec":6.47,"context_len":74,"finish_reason":"length"},"target":"quern::generate"}
+== Checking the --gpu run actually activated the GPU (not a silent CPU fallback) ==
+CONFIRMED: --gpu run logged 'GPU active for matmul (cuBLAS)'
+== Token-for-token diff (CPU vs --gpu) ==
+Not necessarily an exact match: cuBLAS and the CPU/rayon path accumulate
+floating-point sums in a different order, so a late greedy-decode token
+*can* legitimately flip to a different (similarly-likely) argmax without
+indicating a bug -- see gpu.rs's own tolerance-based unit test for the
+single-matmul version of the same caveat. Recorded here as information,
+not as this script's pass/fail criterion.
+MATCH: --gpu produced byte-identical output to CPU
+== qualify.py: CPU config ==
+starting: target/release/quern serve --model-dir models/Qwen3-0.6B --port 8099
+running: json_extraction ... stop (5.13s)
+running: pii_substitution ... stop (1.88s)
+running: json_array_extraction ... stop (13.6s)
+running: logic_riddle ... stop (2.19s)
+running: multi_type_pii_listing ... stop (3.91s)
+running: tool_call_round_trip ... stop (8.9s)
+
+saved full report to /root/quern-qualify-cpu.json
+exit=0
+== qualify.py: --gpu config ==
+starting: target/release/quern serve --model-dir models/Qwen3-0.6B --port 8099 --gpu
+running: json_extraction ... stop (10.43s)
+running: pii_substitution ... stop (1.92s)
+running: json_array_extraction ... stop (21.61s)
+running: logic_riddle ... stop (1.34s)
+running: multi_type_pii_listing ... stop (4.33s)
+running: tool_call_round_trip ... stop (7.76s)
+
+saved full report to /root/quern-qualify-gpu.json
+exit=0
+== RESULT_MARKER exit=0 (cpu=0 gpu=0 gpu_activated=0 qualify_cpu=0 qualify_gpu=0) ==

@@ -492,12 +492,20 @@ quern --model-dir DIR [--seed N] [--temp X] [--max N] [--max-ram-pct N] [--quant
   ([issue #77](https://github.com/antoniofurone/quern/issues/77); the
   other families still call `ops::matmul`/`matmul_wt` directly). Default
   off, and not automatic even when a GPU is detected: the per-call
-  host↔device transfer cost is a real tradeoff, not a guaranteed win,
-  and this project's own development machine has no GPU to measure it
-  on (see "Qualification" below). Requires a binary built with `cargo
-  build --features gpu`; without that feature, or without a real CUDA
-  device, `--gpu` logs a warning and falls back to the CPU rather than
-  failing — see `gpu::Matmul::new`.
+  host↔device transfer cost is a real tradeoff, not a guaranteed win.
+  Measured on a real RTX 4090 (`Qwen3-0.6B`, see
+  `docs/benchmarks/gpu-wired-forward-pass.md`): output is
+  byte-identical to the CPU path (correctness confirmed, not just
+  type-checked), but throughput is mixed — prefill ~1.4x *faster*
+  (37.97 → 52.28 tok/s, one batched matmul over the whole prompt
+  amortizes the transfer cost), decode ~1.7x *slower* (11.21 → 6.47
+  tok/s, one tiny matmul per generated token pays that fixed cost over
+  and over for very little real work). Likely to look different on a
+  bigger model, where each matmul does more work relative to that fixed
+  cost — not yet measured. Requires a binary built with `cargo build
+  --features gpu`; without that feature, or without a real CUDA device,
+  `--gpu` logs a warning and falls back to the CPU rather than failing
+  — see `gpu::Matmul::new`.
 - `--top-k N`: restricts sampling to the `N` highest-probability tokens.
   Default `0` (disabled). Has no effect with `--temp 0` (greedy already
   picks the single best token, which is always inside any top-k).
@@ -707,10 +715,11 @@ What's next is now driven by the "Goals and non-goals" section above
 internal/educational use, not a public API): a real GPU offload path
 (issue #61 — a `GpuMatmul` cuBLAS kernel exists and is confirmed correct
 on real hardware, see `docs/benchmarks/gpu-offload-cuda.md`; issue #77
-wires it into `qwen3.rs`'s forward pass behind `--gpu`, but whether the
-per-call host↔device transfer cost is actually worth paying — on this
-or a bigger model — still needs a real GPU to measure, see
-`docs/benchmarks/gpu-wired-forward-pass.md`), MoE architecture support starting from Qwen3's own
+wires it into `qwen3.rs`'s forward pass behind `--gpu` and confirms it's
+correct end-to-end on a real RTX 4090 too — but on `Qwen3-0.6B`,
+`--gpu` decode is actually *slower* than CPU, prefill faster, see
+`docs/benchmarks/gpu-wired-forward-pass.md` for why and whether a bigger
+model changes that), MoE architecture support starting from Qwen3's own
 MoE variants (issue #65 — the forward pass lands with this; qualifying it
 against a real `Qwen3-30B-A3B`/`Qwen3-235B-A22B` checkpoint still needs
 rented/company hardware, neither fits this project's own dev machine),
