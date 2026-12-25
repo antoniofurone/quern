@@ -1,8 +1,11 @@
 # GPU offload correctness (issue #61)
 
-**Status: blocked, not yet run.** This file is a placeholder, filled in
-as far as it can be before the actual cloud run — see "Blocker" below for
-why there's no result yet.
+**Status: PASSED, on real hardware, 2026-12-25.** AWS and GCP both
+blocked on GPU quota (see "Blocker" sections below, kept for the record —
+both requests are still pending/denied as of this writing, so they may
+still be worth revisiting for a second, independent confirmation or for
+a different GPU model). RunPod has no quota system at all and produced
+the real result below on the first attempt.
 
 ## Question being answered
 
@@ -81,29 +84,52 @@ either -- every `instances create` call failed before anything billable
 existed. The firewall rule it created along the way is harmless, costs
 nothing idle, and is reused automatically once the quota clears.
 
+## Result (RunPod path) — the real answer
+
+- Date: 2026-12-25
+- Pod: RTX 4090, Secure Cloud, `runpod/pytorch:1.0.3-cu1281-torch291-ubuntu2404`
+  image, via `cloud/runpod/`
+- `nvidia-smi`: driver `595.112.13`, CUDA `13.2`, `NVIDIA GeForce RTX 4090`
+  (24564 MiB)
+- Branch/commit tested: `main` @ `a9c9a1daffea01e3183c27390a4f34e5875edaef`
+  (PR #74, already merged)
+- `cargo test --release --features gpu gpu::` result: **PASS** —
+  `test gpu::tests::available_is_false_without_the_gpu_feature ... ok`,
+  `test gpu::tests::matmul_wt_matches_cpu_on_random_input ... ok`,
+  `2 passed; 0 failed`, exit 0
+- Raw log: `docs/benchmarks/raw/gpu-matmul-check-runpod-20261225T065809Z.txt`
+- What this confirms: the cuBLAS GEMM parameters hand-derived in
+  `src/gpu.rs` for `GpuMatmul::matmul_wt` (transpose flags, leading
+  dimensions, the row-major-via-column-major identity) are actually
+  correct against a real device, not just type-checked against `cudarc`'s
+  API on a machine with no GPU (which is as far as PR #74 could go).
+- Follow-up: now that correctness is confirmed, the next step is wiring
+  `GpuMatmul` into an actual forward pass and measuring whether the
+  per-call host<->device transfer cost is worth paying — not assumed
+  from a passing correctness test alone. That's new scope, not covered
+  by this run.
+- Cost: pod ran for roughly 2 minutes at $0.89/hr (≈$0.03), terminated
+  immediately after the result was downloaded
+  (`runpodctl pod delete xsxem4o0qnotdb`, confirmed via `runpodctl pod
+  list` → empty).
+
 ## Result (GCP path)
 
-_(to fill in once the quota above clears and
-`cloud/gcp/run_gpu_qualification.sh` actually runs against
-`gpu-offload-cudarc` -- or `main`, if PR #74 has merged by then)_
+_(not run — RunPod answered the question above first. Worth revisiting
+only if a second, independent confirmation or a different GPU model
+becomes useful later; not required for issue #61 itself anymore.)_
 
 - Date:
 - Instance: `n1-standard-4` + `nvidia-tesla-t4`, `europe-west1`, image family:
 - `nvidia-smi` driver/GPU model:
 - `cargo test --release --features gpu gpu::` result (pass/fail):
 - Raw log: `docs/benchmarks/raw/gpu-matmul-check-gcp-<timestamp>.txt`
-- Follow-up: if this passes, the next step is wiring `GpuMatmul` into an
-  actual forward pass and measuring whether the per-call host<->device
-  transfer cost is worth paying -- not assumed from a passing correctness
-  test alone.
 
 ## Result (AWS path)
 
-_(to fill in if/when the AWS quota clears and
-`cloud/aws/run_gpu_qualification.sh` is run too -- not required once the
-GCP result above exists, since this question only needs answering once,
-but worth recording if it happens anyway, e.g. to cross-check against a
-different GPU model.)_
+_(not run — same as the GCP section above: RunPod already answered the
+question. Worth recording if it happens anyway, e.g. to cross-check
+against a different GPU model.)_
 
 - Date:
 - Instance: `g4dn.xlarge`, `eu-north-1`, AMI:
