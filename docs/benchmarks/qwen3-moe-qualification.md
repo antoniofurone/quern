@@ -118,6 +118,32 @@ Relaunched specifically to capture the new `load_ms` measurement.
 - Still no `load_ms` number from this run either.
 - Raw log: `raw/qwen3-moe-check-runpod-Qwen3-30B-A3B-20261225T091502Z.txt`
 
+### Run 3 — 2026-12-25, RunPod, `Qwen3-30B-A3B`, unquantized: FAILED (exit 137)
+
+Relaunched again, now with the `--quantize` fallback described above.
+
+- Pod: RTX 4090, Secure Cloud — a **third** different allocation for the
+  same request: 187GiB total host RAM, cgroup limit ~37.9GB
+  (`cgroup_available_mb: 37904` vs. `host_available_mb: 129547`) — more
+  headroom than run 2's ~31.7GB, but still far below the model's 57GB.
+  Killed even earlier than run 2: this time not even quern's own
+  "BF16 weights over RAM budget" log line was reached before the
+  SIGKILL, consistent with the page-cache-pressure theory above (simply
+  reading/mmapping the 16 shard files to parse headers was enough).
+- **A second, unrelated bug found on this same run**: the `--quantize`
+  fallback never actually ran. Root cause: `run_generation` restored
+  `set -e` *inside itself*, right before its own `return`, and under
+  bash, a `return` with non-zero status aborts the whole script
+  immediately when errexit is active *at the point `return` executes*
+  — regardless of how the caller guards the call site (confirmed by
+  direct experiment locally, including that a `return "$ec" || true`
+  guard inside the function does **not** help either; the only fix
+  that worked was leaving errexit off through the `return` itself, and
+  letting every call site restore it afterward). Fixed; verified with a
+  local harness reproducing the exact two-call-site structure before
+  trusting it against real cloud time again.
+- Raw log: `raw/qwen3-moe-check-runpod-Qwen3-30B-A3B-20261225T092522Z.txt`
+
 ### Still open
 
 - A real `load_ms` measurement for a ~57GB model, from a pod with

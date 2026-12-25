@@ -81,7 +81,14 @@ run_generation() {
   timeout "$timeout_s" env QUERN_LOG_FORMAT=json ./target/release/quern --model-dir "models/$MODEL_DIR_NAME" \
     --seed 42 --temp 0 --max 16 $extra_flags "$PROMPT" >/tmp/moe_gen.out 2>/tmp/moe_gen.log
   local exit_code=$?
-  set -e
+  # Deliberately NOT restoring `set -e` here before `return`: under
+  # errexit, `return` with a non-zero status aborts the whole script
+  # the instant it executes, regardless of how the *caller* guards the
+  # call site -- verified by direct experiment (a `return "$ec" || true`
+  # guard inside the function does NOT help either; only leaving
+  # errexit off through the return itself does). Every call site below
+  # wraps the call in its own `set +e`/`set -e` pair, so errexit stays
+  # off for this function's entire body on purpose.
   echo "exit=$exit_code" | tee -a "$RESULT_FILE"
   echo "-- stdout (the actual completion) --" | tee -a "$RESULT_FILE"
   cat /tmp/moe_gen.out | tee -a "$RESULT_FILE"
@@ -94,8 +101,16 @@ run_generation() {
   return "$exit_code"
 }
 
+set +e
 run_generation "unquantized" "" 900
 GEN_EXIT=$?
+set -e
+# Caught for real on a live run: an earlier version of this script
+# restored `set -e` *inside* run_generation before its `return`, which
+# aborted the whole script the instant it returned 137 -- skipping
+# `GEN_EXIT=$?` and the --quantize fallback below entirely (no
+# "retrying with --quantize" line was ever printed). See the function's
+# own comment above for the actual fix.
 
 # 2026-12-25: a real run on this exact script got SIGKILL'd (exit 137,
 # almost certainly an OOM kill -- see docs/benchmarks/qwen3-moe-
@@ -121,8 +136,10 @@ GEN_EXIT=$?
 # measurement out of a pod that can't fit the unquantized path.
 if [[ "$GEN_EXIT" -eq 137 || "$GEN_EXIT" -eq 124 ]]; then
   echo "== Unquantized attempt failed with exit=$GEN_EXIT (137=OOM-killed, 124=timeout) -- retrying with --quantize ==" | tee -a "$RESULT_FILE"
+  set +e
   run_generation "quantized fallback, --quantize" "--quantize" 600
   GEN_EXIT=$?
+  set -e
 fi
 
 echo "== RESULT_MARKER exit=$GEN_EXIT ==" | tee -a "$RESULT_FILE"
