@@ -59,9 +59,23 @@ file only calls out what's actually different.
 ## Usage
 
 ```bash
-cloud/runpod/run_gpu_qualification.sh            # tests the current branch
+cloud/runpod/run_gpu_qualification.sh            # issue #61: bare cuBLAS kernel correctness, tests the current branch
 cloud/runpod/run_gpu_qualification.sh main        # or a specific branch/commit
+
+cloud/runpod/run_forward_pass_qualification.sh    # issue #77: real model, CPU vs --gpu, + scripts/qualify.py quality check
+cloud/runpod/run_forward_pass_qualification.sh main
 ```
+
+Two separate orchestrator/remote-script pairs exist on purpose, not one
+parameterized script: `gpu_matmul_check.sh` answers "is the cuBLAS
+kernel's math correct in isolation" (no model involved, a few seconds of
+GPU time); `gpu_forward_pass_check.sh` answers a different, larger
+question — does a whole real model's forward pass (`Qwen3-0.6B` today)
+produce the same tokens end-to-end, and is the per-call host<->device
+transfer cost actually worth paying — which needs a model download, a
+release build, and two `scripts/qualify.py` runs (CPU config and `--gpu`
+config) on top. Each writes its own result file(s) to
+`docs/benchmarks/raw/`, tagged by which check produced them.
 
 Needs `runpodctl` installed and authenticated:
 
