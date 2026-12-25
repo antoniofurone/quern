@@ -693,7 +693,15 @@ Each generation logs a `generation complete` event with a few throughput
 metrics: `prefill_tokens_per_sec`, `decode_tokens_per_sec`, and
 `context_len` — the groundwork for exposing the same numbers over an HTTP
 endpoint once there's a server (see
-[issue #6](https://github.com/antoniofurone/quern/issues/6)).
+[issue #6](https://github.com/antoniofurone/quern/issues/6)). A separate
+`model weights loaded` event, logged once at startup just before `model
+loaded`, carries `load_ms` — how long reading/mapping the weight files
+themselves took, distinct from any single generation's prefill/decode
+time. Negligible for a small model (a couple of seconds for
+`Qwen3-0.6B`) but worth knowing on its own for a large one: on
+`Qwen3-30B-A3B`'s ~57GB of weights
+([issue #65](https://github.com/antoniofurone/quern/issues/65)'s own
+qualification), this is no longer assumed small either.
 
 ## Known limitations and roadmap
 

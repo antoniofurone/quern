@@ -490,10 +490,18 @@ pub fn run(mut args: impl Iterator<Item = String>) {
     tracing::info!(threads, "using thread(s) for matmul");
     tracing::info!(simd = hw::simd_tier(), gpu = hw::gpu_summary(), "hardware");
 
+    let load_start = Instant::now();
     let model = LoadedModel::load(&model_dir, max_ram_pct, quantize, use_gpu).unwrap_or_else(|e| {
         tracing::error!(error = %e, "errore caricamento modello");
         process::exit(1);
     });
+    // Separate from prefill/decode timing below: on a large model (e.g.
+    // Qwen3-30B-A3B's ~57GB of weights, issue #65's own qualification)
+    // this can dominate wall-clock time for a single short generation,
+    // and was invisible before this line existed -- worth knowing
+    // whether a slow run is slow to *load* or slow to *generate*.
+    let load_ms = (load_start.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+    tracing::info!(load_ms, "model weights loaded");
     model.log_loaded();
 
     // In --chat mode, `prompt` is the user turn's text, not the literal
