@@ -164,10 +164,13 @@ format:
   same attention code; only the FFN block differs per layer (a per-token
   router picks a top-k subset of expert MLPs instead of running one dense
   one, see `src/qwen3.rs`'s own doc comment). Correctness of the routing
-  math (`ops::moe_topk`) is unit-tested; the MoE forward pass itself has
-  no real checkpoint small enough to test on this project's own dev
-  machine (30B+ total params) — qualifying it needs rented/cloud hardware
-  (see [Qualification](#qualification)), not yet done.
+  math (`ops::moe_topk`) is unit-tested locally; neither MoE checkpoint
+  fits this project's own dev machine (30B+ total params), so the
+  forward pass itself was qualified on rented hardware instead (see
+  [Qualification](#qualification)) — **confirmed working** against real
+  `Qwen3-30B-A3B` weight data, including a same-pod CPU-vs-`--gpu`
+  comparison; see `docs/benchmarks/qwen3-moe-qualification.md` for the
+  full results (and the real, still-slow throughput numbers).
 
 See [issue #2](https://github.com/antoniofurone/quern/issues/2) for
 extending the forward pass to further architectures.
@@ -720,21 +723,33 @@ its own, only renders/detects one.
 
 What's next is now driven by the "Goals and non-goals" section above
 (becoming a real alternative to vLLM/TGI/llama.cpp-with-CUDA for
-internal/educational use, not a public API): a real GPU offload path
-(issue #61 — a `GpuMatmul` cuBLAS kernel exists and is confirmed correct
-on real hardware, see `docs/benchmarks/gpu-offload-cuda.md`; issue #77
-wires it into `qwen3.rs`'s forward pass behind `--gpu` and confirms it's
-correct end-to-end on a real RTX 4090 too — but on `Qwen3-0.6B`,
-`--gpu` decode is actually *slower* than CPU, prefill faster, see
-`docs/benchmarks/gpu-wired-forward-pass.md` for why and whether a bigger
-model changes that), MoE architecture support starting from Qwen3's own
-MoE variants (issue #65 — the forward pass lands with this; qualifying it
-against a real `Qwen3-30B-A3B`/`Qwen3-235B-A22B` checkpoint still needs
-rented/company hardware, neither fits this project's own dev machine),
-true continuous/dynamic batching (issue #64, split off from #20's own
-"ideally" — merging several sequences into one batched matmul, a
-materially bigger change to `model.rs`/`ops.rs`'s forward pass than
-running existing separate forward passes concurrently was), and
+internal/educational use, not a public API). Two pieces of that have
+landed and been qualified on real hardware, not just written: a real
+GPU offload path (issue #61, closed — a `GpuMatmul` cuBLAS kernel
+confirmed correct on real hardware, see
+`docs/benchmarks/gpu-offload-cuda.md`; issue #77, closed — wires it
+into `qwen3.rs`'s forward pass behind `--gpu`, confirmed correct
+end-to-end on a real RTX 4090 for both the dense and MoE paths, see
+`docs/benchmarks/gpu-wired-forward-pass.md`: on `Qwen3-0.6B`, `--gpu`
+decode is actually *slower* than CPU, prefill faster; on the much
+larger `Qwen3-30B-A3B` MoE checkpoint it won on load, prefill *and*
+decode — the bigger-model question that paragraph left open, now
+answered), and MoE architecture support starting from Qwen3's own MoE
+variants (issue #65 — the forward pass is qualified against real
+`Qwen3-30B-A3B` weight data on rented hardware, see
+`docs/benchmarks/qwen3-moe-qualification.md`: it produces a correct,
+coherent completion, reproduced across three independent runs, but
+real decode throughput is slow, ~0.1-0.3 tok/s; still open there: the
+`qualify.py` quality battery against this checkpoint, and a real
+end-to-end run of the much larger `Qwen3-235B-A22B`, which has only
+had its config/tensor names checked so far). What's still genuinely
+ahead: true continuous/dynamic batching (issue #64, split off from
+#20's own "ideally" — merging several sequences' (or, for MoE, several
+experts') matmuls into one, a materially bigger change to
+`model.rs`/`ops.rs`'s forward pass than running existing separate
+forward passes concurrently was, and the most direct lever identified
+so far for #65's slow MoE throughput, which issues ~1,400 separate
+small matmul calls per decode step today, none batched), and
 prefix/prompt caching across requests (issue #21). A scripted
 correctness/behavior test battery for qualifying any of this on real
 checkpoints and rented/company hardware, not just one-off manual runs, is
