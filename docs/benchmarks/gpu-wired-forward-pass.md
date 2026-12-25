@@ -121,11 +121,20 @@ download + release build + two `qualify.py` runs on top.
   full successful run, ~2.5 minutes) at $0.89/hr (≈$0.05 total),
   terminated immediately after each run via the orchestrator script's
   own teardown trap.
-- Follow-up: the open question from here is whether a **bigger** model
-  (where each matmul does more real work relative to the fixed
-  transfer cost) moves the crossover point — issue #65's MoE
-  checkpoints are the natural next test once they're wired to `--gpu`
-  too, and issue #64's batching work is the other lever that changes
-  this tradeoff (batching amortizes the transfer cost across multiple
-  sequences' tokens at once, the same way prefill already does across
-  one sequence's tokens).
+- **Follow-up, answered 2026-12-25**: the open question here was
+  whether a **bigger** model (where each matmul does more real work
+  relative to the fixed transfer cost) moves the crossover point.
+  `Qwen3Model` already shares its `gpu::Matmul` dispatcher across both
+  the dense and MoE paths (no extra wiring was needed — an earlier
+  note in `docs/benchmarks/qwen3-moe-qualification.md` wrongly assumed
+  otherwise, fixed there), so this was measured directly on real
+  `Qwen3-30B-A3B` weights on RunPod: `--gpu` won on *every* measure
+  this time — load (~54s vs ~63s), prefill (0.29 vs 0.2 tok/s), *and*
+  decode (0.14 vs 0.12 tok/s) — unlike `Qwen3-0.6B` above, where `--gpu`
+  only won on prefill and lost on decode. See that file's own "CPU vs
+  GPU" section for the full numbers and the crossover-point theory
+  this supports (MoE's several per-expert matmuls per decode step do
+  enough real work per call to outweigh the fixed transfer cost, where
+  the dense 0.6B model's single tiny per-token matmul didn't). Issue
+  #64's batching work remains the other lever that changes this
+  tradeoff further, for either model family.

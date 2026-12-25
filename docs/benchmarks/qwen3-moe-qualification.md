@@ -3,16 +3,20 @@
 **Status: the forward pass runs against real `Qwen3-30B-A3B` weight
 data and produces a correct, coherent completion — confirmed three
 independent times on RunPod, 2026-12-25, including a real
-`load_ms`/throughput measurement (see "Result" below).** Both the
-config/tensor-name dispatch (done first, locally, no weight download
-needed) and the actual forward pass (done second, on rented hardware)
-are now confirmed. What's still open: the full `qualify.py` quality
-battery (not yet run against this checkpoint — at the ~0.2-0.3 decode
-tok/s seen so far, each prompt would take a long time) and separating
-the MoE path's real compute cost from this cloud provider's own
-pod-to-pod hardware variance (five runs total: two OOM-killed on a
-too-tight per-pod cgroup memory limit before any fix existed, three
-succeeded — see "Result" for all of them).
+`load_ms`/throughput measurement, and a controlled CPU-vs-`--gpu`
+comparison where `--gpu` won on every measure (see "Result" and "CPU
+vs GPU" below).** Both the config/tensor-name dispatch (done first,
+locally, no weight download needed) and the actual forward pass (done
+second, on rented hardware) are now confirmed, and issue #77's GPU
+dispatch — already shared across the dense and MoE paths in
+`src/qwen3.rs`, contrary to an earlier (wrong) note here — has now
+been measured on this checkpoint too. What's still open: the full
+`qualify.py` quality battery (not yet run against this checkpoint —
+at the ~0.1-0.3 decode tok/s seen so far, each prompt would take a
+long time) and separating the MoE path's real compute cost from this
+cloud provider's own pod-to-pod hardware variance (six runs total:
+two OOM-killed on a too-tight per-pod cgroup memory limit before any
+fix existed, four succeeded — see "Result" for all of them).
 
 ## Question being answered
 
@@ -198,6 +202,43 @@ Relaunched after fixing the `set -e`/`return` bug above.
   them anyway.
 - Raw log: `raw/qwen3-moe-check-runpod-Qwen3-30B-A3B-20261225T094122Z.txt`
 
+## CPU vs GPU (issue #77's dispatch, measured on MoE)
+
+**2026-12-25, RunPod, `Qwen3-30B-A3B`: `--gpu` won on every measure.**
+Unlike the five runs above (each on a separate pod, so pod-to-pod
+hardware variance is mixed into any comparison between them), this
+one ran CPU and `--gpu` back-to-back **on the same pod** — the only
+genuinely controlled comparison in this whole qualification, the
+same way issue #77's own check compared CPU vs. `--gpu` for
+`Qwen3-0.6B`. `--gpu` was confirmed actually activated (not a silent
+CPU fallback), and produced byte-identical output to the CPU run.
+
+|          | CPU        | `--gpu`    |
+|----------|------------|------------|
+| load_ms  | 62601.84   | 53621.65   |
+| prefill  | 0.2 tok/s  | 0.29 tok/s |
+| decode   | 0.12 tok/s | 0.14 tok/s |
+
+This is a different pattern from `Qwen3-0.6B`'s own result
+(`gpu-wired-forward-pass.md`): there, `--gpu` won on prefill but
+*lost* on decode, because the per-call host↔device transfer cost
+dominates a single tiny per-token matmul. Here it won across the
+board, including decode. The likely reason: MoE's decode step still
+runs several substantial per-expert matmuls per layer (one `gate`/
+`up`/`down` projection per selected expert, `num_experts_per_tok` of
+them), not one small dense matmul — enough real work per GPU call
+to outweigh the fixed transfer cost, unlike the dense 0.6B case.
+
+Caveats, stated plainly rather than oversold: this is **one** pod,
+**one** prompt, **one** seed — not a statistically controlled
+benchmark, and the absolute throughput here (0.12-0.14 tok/s decode)
+is itself within the same slow range as runs 1/4/5's CPU-only
+numbers, still far below a similarly-active-param dense model. GPU
+helping is a real, measured result; GPU making this model *fast
+enough to be practical* is a separate claim this run does not make.
+
+- Raw log: `raw/qwen3-moe-gpu-check-runpod-Qwen3-30B-A3B-20261225T095245Z.txt`
+
 ### Still open
 
 - The `qualify.py` quality battery against this checkpoint — not yet
@@ -213,18 +254,7 @@ Relaunched after fixing the `set -e`/`return` bug above.
   caching artifact, since RAM availability didn't track the throughput
   differences seen — a real candidate finding, though still not
   isolated with a controlled (non-cloud, non-pod-variance) comparison.
-- A real CPU-vs-`--gpu` comparison on this checkpoint, the same way
-  issue #77's PR #80 did for `Qwen3-0.6B`. **Correction**: an earlier
-  version of this bullet claimed issue #77's GPU wiring was
-  dense-Qwen3-only and would need follow-up work to reach the MoE
-  path -- checked directly against `src/qwen3.rs` and `src/gpu.rs`'s
-  own doc comment instead of assumed, and that's wrong: `Qwen3Model`
-  holds a single `gpu::Matmul` dispatcher used by every `matmul_wt`
-  call in the file, including `swiglu` (shared by both the dense MLP
-  and every selected MoE expert) and the router logits -- GPU dispatch
-  already covers the MoE path today, it just hasn't been *measured*
-  on one yet. MoE's many small per-expert matmuls are exactly the kind
-  of workload where the per-call host↔device transfer cost (already
-  seen to hurt small-batch decode on the dense path, issue #77) could
-  matter even more, or where batching (#64) would help the most --
-  worth measuring, not assuming either way.
+- ~~A real CPU-vs-`--gpu` comparison on this checkpoint~~ — done, see
+  "CPU vs GPU" above: `--gpu` won on load, prefill, *and* decode here,
+  unlike `Qwen3-0.6B`'s own result. Issue #64's batching work remains
+  a separate, unmeasured lever on top of this.

@@ -1,0 +1,101 @@
+== 2026-12-25T09:52:59Z ==
+== nvidia-smi ==
+Fri Dec 25 09:52:59 2026       
++-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 595.112.13             Driver Version: 595.112.13     CUDA Version: 13.2     |
++-----------------------------------------+------------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|                                         |                        |               MIG M. |
+|=========================================+========================+======================|
+|   0  NVIDIA GeForce RTX 4090        On  |   00000000:C1:00.0 Off |                  Off |
+|  0%   32C    P8             13W /  450W |       1MiB /  24564MiB |      0%      Default |
+|                                         |                        |                  N/A |
++-----------------------------------------+------------------------+----------------------+
+
++-----------------------------------------------------------------------------------------+
+| Processes:                                                                              |
+|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |
+|        ID   ID                                                               Usage      |
+|=========================================================================================|
+|  No running processes found                                                             |
++-----------------------------------------------------------------------------------------+
+== free -h ==
+               total        used        free      shared  buff/cache   available
+Mem:           251Gi        15Gi       124Gi        33Mi       113Gi       236Gi
+Swap:             0B          0B          0B
+== Checking for cuBLAS runtime (matches quern's pinned cuda-12000 feature) ==
+libcublas.so already present -- skipping install
+== Installing Rust (rustup, stable) ==
+rustc 1.101.0 (4fe83d837 2026-12-22)
+== Cloning quern @ qwen3-moe-real-weights-qualification ==
+0b36f7b97ead4864c83b384fb390f656d5a0bf93
+== cargo build --release --features gpu ==
+   Compiling smallvec v1.16.7
+   Compiling chunked_transfer v1.5.0
+   Compiling nu-ansi-term v0.50.3
+   Compiling either v1.19.0
+   Compiling httpdate v1.0.4
+   Compiling syn v3.0.10
+   Compiling minijinja v3.1.0
+   Compiling tiny_http v0.12.0
+   Compiling memmap2 v0.9.12
+   Compiling sysinfo v0.40.5
+   Compiling regex-automata v0.4.19
+   Compiling rayon v1.12.0
+   Compiling tracing-serde v0.2.1
+   Compiling matchers v0.2.0
+   Compiling tracing-attributes v0.1.32
+   Compiling minijinja-contrib v3.1.0
+   Compiling tracing v0.1.45
+   Compiling tracing-subscriber v0.3.24
+   Compiling quern v0.1.0 (/root/quern)
+    Finished `release` profile [optimized] target(s) in 13.56s
+== Downloading Qwen/Qwen3-30B-A3B (sharded, ~61GB -- see model.safetensors.index.json's own total_size) ==
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/config.json -> models/Qwen3-30B-A3B/config.json
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/vocab.json -> models/Qwen3-30B-A3B/vocab.json
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/merges.txt -> models/Qwen3-30B-A3B/merges.txt
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/tokenizer.json -> models/Qwen3-30B-A3B/tokenizer.json
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/tokenizer_config.json -> models/Qwen3-30B-A3B/tokenizer_config.json
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model.safetensors.index.json -> models/Qwen3-30B-A3B/model.safetensors.index.json
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00001-of-00016.safetensors -> models/Qwen3-30B-A3B/model-00001-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00002-of-00016.safetensors -> models/Qwen3-30B-A3B/model-00002-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00003-of-00016.safetensors -> models/Qwen3-30B-A3B/model-00003-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00004-of-00016.safetensors -> models/Qwen3-30B-A3B/model-00004-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00005-of-00016.safetensors -> models/Qwen3-30B-A3B/model-00005-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00006-of-00016.safetensors -> models/Qwen3-30B-A3B/model-00006-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00007-of-00016.safetensors -> models/Qwen3-30B-A3B/model-00007-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00008-of-00016.safetensors -> models/Qwen3-30B-A3B/model-00008-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00009-of-00016.safetensors -> models/Qwen3-30B-A3B/model-00009-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00010-of-00016.safetensors -> models/Qwen3-30B-A3B/model-00010-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00011-of-00016.safetensors -> models/Qwen3-30B-A3B/model-00011-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00012-of-00016.safetensors -> models/Qwen3-30B-A3B/model-00012-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00013-of-00016.safetensors -> models/Qwen3-30B-A3B/model-00013-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00014-of-00016.safetensors -> models/Qwen3-30B-A3B/model-00014-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00015-of-00016.safetensors -> models/Qwen3-30B-A3B/model-00015-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00016-of-00016.safetensors -> models/Qwen3-30B-A3B/model-00016-of-00016.safetensors
+fatto: modello pronto in models/Qwen3-30B-A3B
+download took 173s
+== free -h (after download, before load) ==
+               total        used        free      shared  buff/cache   available
+Mem:           251Gi        46Gi        46Gi       511Mi       162Gi       205Gi
+Swap:             0B          0B          0B
+== CLI run: CPU (no --gpu) ==
+exit=0
+ Paris. The capital of the United Kingdom is London. The capital of Germany is
+{"timestamp":"2026-12-25T09:57:21.476734Z","level":"INFO","fields":{"message":"model weights loaded","load_ms":62601.84},"target":"quern::generate"}
+{"timestamp":"2026-12-25T09:59:57.858895Z","level":"INFO","fields":{"message":"generation complete","prefill_tokens":5,"prefill_ms":24740.02,"prefill_tokens_per_sec":0.2,"decode_tokens":16,"decode_ms":131641.55,"decode_tokens_per_sec":0.12,"context_len":20,"finish_reason":"length"},"target":"quern::generate"}
+== CLI run: --gpu ==
+exit=0
+ Paris. The capital of the United Kingdom is London. The capital of Germany is
+{"timestamp":"2026-12-25T10:00:54.431122Z","level":"INFO","fields":{"message":"model weights loaded","load_ms":53621.65},"target":"quern::generate"}
+{"timestamp":"2026-12-25T10:03:03.883463Z","level":"INFO","fields":{"message":"generation complete","prefill_tokens":5,"prefill_ms":17279.47,"prefill_tokens_per_sec":0.29,"decode_tokens":16,"decode_ms":112172.33,"decode_tokens_per_sec":0.14,"context_len":20,"finish_reason":"length"},"target":"quern::generate"}
+== Checking the --gpu run actually activated the GPU (not a silent CPU fallback) ==
+CONFIRMED: --gpu run logged 'GPU active for matmul (cuBLAS)'
+== Token-for-token diff (CPU vs --gpu) ==
+Not necessarily an exact match: cuBLAS and the CPU/rayon path accumulate
+floating-point sums in a different order, so a late greedy-decode token
+*can* legitimately flip to a different (similarly-likely) argmax without
+indicating a bug -- same caveat as issue #77's own dense-model check.
+MATCH: --gpu produced byte-identical output to CPU
+== RESULT_MARKER exit=0 (cpu=0 gpu=0 gpu_activated=0) ==
