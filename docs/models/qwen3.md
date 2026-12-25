@@ -13,18 +13,21 @@ RoPE and QK-Norm are identical between the two; only the per-layer FFN
 block differs — see "MoE (Mixture-of-Experts)" below.
 
 Repo tested against real weights: `Qwen/Qwen3-0.6B` (28 layers, ungated —
-no HF token needed, unlike Gemma/Llama 3.2) for the dense path. The MoE
-path's config/tensor-name handling is verified against `Qwen3-30B-A3B`'s
-and `Qwen3-235B-A22B`'s real `config.json`/`model.safetensors.index.json`
-(fetched directly, not assumed): every tensor name `Qwen3Model::load`
-would generate for either checkpoint's full layer/expert layout is
-present in that checkpoint's real `weight_map`, and every tensor in that
-real `weight_map` is accounted for — zero missing on either side,
-checked exhaustively, not spot-checked (18867 tensors for
-`Qwen3-30B-A3B`, 36945 for `Qwen3-235B-A22B`). Neither checkpoint fits
-this project's own dev machine (30B+ total params) — the forward pass
-itself has no real-weights test yet; see "MoE (Mixture-of-Experts)"
-below for what coverage exists instead.
+no HF token needed, unlike Gemma/Llama 3.2) for the dense path, locally.
+Neither MoE checkpoint fits this project's own dev machine (30B+ total
+params), so that path was verified in two separate stages instead: the
+config/tensor-name handling was verified locally first, against
+`Qwen3-30B-A3B`'s and `Qwen3-235B-A22B`'s real `config.json`/
+`model.safetensors.index.json` (fetched directly, not assumed) — every
+tensor name `Qwen3Model::load` would generate for either checkpoint's
+full layer/expert layout is present in that checkpoint's real
+`weight_map`, and every tensor in that real `weight_map` is accounted
+for, zero missing on either side, checked exhaustively, not spot-checked
+(18867 tensors for `Qwen3-30B-A3B`, 36945 for `Qwen3-235B-A22B`). The
+forward pass itself was then qualified against real `Qwen3-30B-A3B`
+weight data on rented hardware (RunPod) — see "MoE
+(Mixture-of-Experts)" below for that result; `Qwen3-235B-A22B` has only
+had the tensor-name check, not a real end-to-end run.
 
 **A real bug this exact check caught**: both real MoE checkpoints report
 `config.json`'s `model_type` as `"qwen3_moe"`, not `"qwen3"` — contrary
@@ -200,11 +203,19 @@ Confirmed directly from both checkpoints' real `config.json`/
 **What's actually tested**: the routing math itself
 (`ops::tests::moe_topk_*`, including a test shaped exactly like both real
 targets' config — 128 experts, top-8) is unit-tested against known
-inputs. The MoE forward pass end-to-end, against real `Qwen3-30B-A3B`/
-`Qwen3-235B-A22B` weights, has no test here — neither checkpoint fits
-this project's own dev machine. Qualifying it needs rented/company
-hardware (see the root README's [Qualification](../../README.md#qualification)
-section and `cloud/runpod/`), not yet done.
+inputs, locally. The MoE forward pass end-to-end was qualified against
+real `Qwen3-30B-A3B` weight data on rented hardware (RunPod, neither
+checkpoint fits this project's own dev machine) — **confirmed working**:
+the real bf16 weights load and the forward pass produces a correct,
+coherent completion, reproduced across three independent runs, plus a
+same-pod CPU-vs-`--gpu` comparison where `--gpu` won on load time,
+prefill *and* decode. See `docs/benchmarks/qwen3-moe-qualification.md`
+for the full run-by-run results, including the real (slow — ~0.1-0.3
+decode tok/s) throughput numbers and the two real bugs this process
+found and fixed. `Qwen3-235B-A22B` has only had the tensor-name check
+above, not a real end-to-end run — the quality battery (`qualify.py`)
+against the already-qualified `Qwen3-30B-A3B` is also still open, given
+how slow each prompt would be at that throughput.
 
 ## Weights format: BF16 `model.safetensors`
 
