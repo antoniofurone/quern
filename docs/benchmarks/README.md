@@ -20,9 +20,19 @@ exactly this distinction).
   actual CUDA device? **Passed**, on RunPod — see that file.
 - `qwen3-moe-qualification.md` — issue #65's MoE forward pass, against a
   real `Qwen3-30B-A3B`/`Qwen3-235B-A22B` checkpoint: does it load, run,
-  and generate coherent text, and does the "~3B active of 30B total"
-  throughput claim hold up? **Not yet run** — neither checkpoint fits
-  this project's own dev machine.
+  and generate coherent text, does the "~3B active of 30B total"
+  throughput claim hold up, and (issue #77) does `--gpu` help? **Load+run
+  passed**, on RunPod, confirmed three independent times, including a
+  real `load_ms` measurement (~76s for 57GB of weights); the "~3B
+  active" throughput claim does **not** hold up as fast as hoped
+  (~0.1-0.3 decode tok/s, slower than a similarly-active-param dense
+  model). A controlled same-pod CPU-vs-`--gpu` comparison found `--gpu`
+  wins on load, prefill, *and* decode here — unlike the dense
+  `Qwen3-0.6B` case, where it lost on decode. The quality battery
+  (`qualify.py`) against this checkpoint is still open. Two of six
+  total runs got OOM-killed on a too-tight per-pod cgroup memory
+  limit, which also surfaced and fixed two real bugs in this
+  qualification's own scripts — see that file for all six runs.
 - `gpu-wired-forward-pass.md` — issue #77's end-to-end GPU wiring
   (`src/qwen3.rs` only, via `gpu::Matmul`): does `--gpu` produce the
   same tokens as the CPU path, and is the per-call host↔device transfer
