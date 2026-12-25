@@ -92,6 +92,8 @@ run_generation() {
   echo "exit=$exit_code" | tee -a "$RESULT_FILE"
   echo "-- stdout (the actual completion) --" | tee -a "$RESULT_FILE"
   cat /tmp/moe_gen.out | tee -a "$RESULT_FILE"
+  echo "-- model weights loaded log line (load_ms) --" | tee -a "$RESULT_FILE"
+  grep '"model weights loaded"' /tmp/moe_gen.log | tail -1 | tee -a "$RESULT_FILE" || echo "(no 'model weights loaded' line)" | tee -a "$RESULT_FILE"
   echo "-- generation complete log line --" | tee -a "$RESULT_FILE"
   grep '"generation complete"' /tmp/moe_gen.log | tail -1 | tee -a "$RESULT_FILE" || echo "(no 'generation complete' line -- see full stderr below)" | tee -a "$RESULT_FILE"
   if [[ "$exit_code" -ne 0 ]]; then
