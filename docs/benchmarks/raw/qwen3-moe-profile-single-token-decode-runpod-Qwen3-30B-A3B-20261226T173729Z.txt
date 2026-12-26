@@ -1,6 +1,6 @@
-== 2026-12-26T15:21:07Z ==
+== 2026-12-26T17:38:46Z ==
 == nvidia-smi ==
-Sat Dec 26 15:21:07 2026       
+Sat Dec 26 17:38:46 2026       
 +-----------------------------------------------------------------------------------------+
 | NVIDIA-SMI 595.112.13             Driver Version: 595.112.13     CUDA Version: 13.2     |
 +-----------------------------------------+------------------------+----------------------+
@@ -8,8 +8,8 @@ Sat Dec 26 15:21:07 2026
 | Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
 |                                         |                        |               MIG M. |
 |=========================================+========================+======================|
-|   0  NVIDIA GeForce RTX 4090        On  |   00000000:00:0A.0 Off |                    0 |
-|  0%   34C    P8             18W /  450W |       1MiB /  23028MiB |      0%      Default |
+|   0  NVIDIA GeForce RTX 4090        On  |   00000000:25:00.0 Off |                  Off |
+| 30%   31C    P8             22W /  450W |       1MiB /  49140MiB |      0%      Default |
 |                                         |                        |                  N/A |
 +-----------------------------------------+------------------------+----------------------+
 
@@ -24,29 +24,29 @@ Sat Dec 26 15:21:07 2026
 libcublas.so already present -- skipping install
 == Installing Rust (rustup, stable) ==
 rustc 1.101.0 (4fe83d837 2026-12-22)
-== Cloning quern @ bf16-native-gpu-gemm ==
-5196f50dadfe2f8102d6bc06390dc32850a3e1fe
+== Cloning quern @ moe-batched-native-bf16-gemm ==
+b519e8e163e8293dbdd6448cc8903eb564a4c753
 == cargo build --release --features gpu ==
-   Compiling httpdate v1.0.4
-   Compiling ascii v1.1.0
    Compiling nu-ansi-term v0.50.3
-   Compiling syn v3.0.10
    Compiling chunked_transfer v1.5.0
-   Compiling minijinja v3.1.0
-   Compiling either v1.19.0
+   Compiling libloading v0.9.1
+   Compiling thread_local v1.1.10
+   Compiling sharded-slab v0.1.7
    Compiling tiny_http v0.12.0
-   Compiling memmap2 v0.9.12
+   Compiling tracing-log v0.2.0
+   Compiling syn v3.0.10
    Compiling sysinfo v0.40.5
+   Compiling memmap2 v0.9.12
    Compiling regex-automata v0.4.19
    Compiling rayon v1.12.0
    Compiling tracing-serde v0.2.1
    Compiling matchers v0.2.0
-   Compiling tracing-attributes v0.1.32
    Compiling minijinja-contrib v3.1.0
+   Compiling tracing-attributes v0.1.32
    Compiling tracing v0.1.45
    Compiling tracing-subscriber v0.3.24
    Compiling quern v0.1.0 (/root/quern)
-    Finished `release` profile [optimized] target(s) in 17.39s
+    Finished `release` profile [optimized] target(s) in 12.10s
 == Downloading Qwen/Qwen3-30B-A3B (sharded, ~61GB) ==
 scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/config.json -> /root/models/Qwen3-30B-A3B/config.json
 scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/vocab.json -> /root/models/Qwen3-30B-A3B/vocab.json
@@ -73,54 +73,54 @@ scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00016-of-00
 fatto: modello pronto in /root/models/Qwen3-30B-A3B
 == Generation (20 tokens, RUST_LOG=debug) ==
 == Generated text ==
-{"timestamp":"2026-12-26T15:28:48.939191Z","level":"WARN","fields":{"message":"GPU matmul failed for this call; falling back to the CPU","error":"host->device copy (w) failed: DriverError(CUDA_ERROR_OUT_OF_MEMORY, \"out of memory\")"},"target":"quern::gpu"}
-{"timestamp":"2026-12-26T15:28:48.939768Z","level":"WARN","fields":{"message":"GPU bf16 matmul failed for this call; falling back to the GPU f32 path","error":"device alloc (bf16->f32 scratch) failed: DriverError(CUDA_ERROR_OUT_OF_MEMORY, \"out of memory\")"},"target":"quern::gpu"}
-{"timestamp":"2026-12-26T15:28:49.826827Z","level":"WARN","fields":{"message":"GPU matmul failed for this call; falling back to the CPU","error":"host->device copy (w) failed: DriverError(CUDA_ERROR_OUT_OF_MEMORY, \"out of memory\")"},"target":"quern::gpu"}
- its{"timestamp":"2026-12-26T15:28:49.862270Z","level":"INFO","fields":{"message":"generation complete","prefill_tokens":10,"prefill_ms":2198.35,"prefill_tokens_per_sec":4.55,"decode_tokens":20,"decode_ms":74460.4,"decode_tokens_per_sec":0.27,"context_len":29,"finish_reason":"length"},"target":"quern::generate"}
+{"timestamp":"2026-12-26T17:44:01.095303Z","level":"INFO","fields":{"message":"GPU active for matmul (cuBLAS)"},"target":"quern::gpu"}
+{"timestamp":"2026-12-26T17:44:01.502930Z","level":"INFO","fields":{"message":"model weights loaded","load_ms":96588.1},"target":"quern::generate"}
+{"timestamp":"2026-12-26T17:44:01.503018Z","level":"INFO","fields":{"message":"model loaded","family":"qwen3","layers":48,"d":2048,"heads":32,"kv_heads":4,"vocab":151936,"ctx":40960},"target":"quern::generate"}
+ its{"timestamp":"2026-12-26T17:44:05.451434Z","level":"INFO","fields":{"message":"generation complete","prefill_tokens":10,"prefill_ms":1978.27,"prefill_tokens_per_sec":5.05,"decode_tokens":20,"decode_ms":1969.8,"decode_tokens_per_sec":10.15,"context_len":29,"finish_reason":"length"},"target":"quern::generate"}
 
 == Per-decode-step breakdown (prefill excluded) ==
 n=19 decode steps
 
         step       attn_ms        moe_ms      embed_ms    lm_head_ms   gpu_gemm_ns   gpu_dtoh_ns  ram_decode_ns   ram_lock_ns      gpu_miss      ram_miss
-           1        540.57       2403.34         0.007        838.20       6350868      11206593    2918263994      33983149           502          1339
-           2       1281.63       2135.78         0.009        896.39       3356104       1983910    3101175639     152677596             0          1484
-           3       1458.25       2351.49         0.011        833.69       5323593       4944675    3352472659     160052916             0          1338
-           4        905.62       1688.79         0.016        823.33       5902050       5446668    2491272642     142026826             0          1325
-           5        894.85       1611.43         0.010       1244.22       5976725       5673216    2801591637     152111198             0          1292
-           6        907.05       1420.74         0.007        854.98       4342541       3822949    2230378340     139708969             0          1397
-           7        960.29       1753.42         0.006        804.05       4605199       4491153    2300392044     158549286             0          1364
-           8       1279.96       3367.95         0.006        831.63       6208644       5999493    2360308307     165955071             0          1296
-           9        930.33       2110.17         0.009        825.01       3599963       2780707    2549812014     173699664             0          1445
-          10        976.58       1784.78         0.008        883.83       4953217       4380797    2423285260     155158711             0          1366
-          11        858.33       1385.55         0.007        816.08       3743821       3667485    2240125964     118813926             0          1398
-          12        768.25       1756.61         0.007        819.27       3562804       3174249    2386206035     146151863             0          1422
-          13        885.78       1697.32         0.006        835.05       4824880       4942667    2362403567     139103128             0          1341
-          14       1210.87       3104.24         0.007        864.10       4664101       3553840    2416320542     135201144             0          1407
-          15       1031.18       1711.64         0.007        835.71       6346135       6126870    2314536654     153006255             0          1278
-          16        749.71       1785.51         0.006        842.74       6858625       7334830    2360454315     142653839             0          1227
-          17        852.70       2014.57         0.006        911.33       3332893       2543246    2611258526     130802788             0          1451
-          18       1168.10       2863.13         0.008        797.09       3377699       2224703    2733810763     147133666             0          1469
-          19        987.06       2376.77         0.006        922.26       3695116       3796199    2743666273     135882924             0          1389
+           1         25.61         93.49         0.010          8.28       3419787      21472128             0        180484           282             0
+           2         24.12        109.28         0.006          8.38       3239004      21318576             0        173065           318             0
+           3         25.45         77.32         0.005          7.06       3172979      21775163             0        162829           177             0
+           4         25.18         97.32         0.008          8.00       3314337      21054016             0        173678           270             0
+           5         25.29         73.01         0.010          6.57       2968853      22332751             0        148926           159             0
+           6         26.11         79.15         0.005          7.24       2769851      22942536             0        213423           165             0
+           7         26.26         69.77         0.007          6.34       2642730      23613503             0        183886           135             0
+           8         26.13         54.98         0.005          6.13       2682252      23492126             0        164662           111             0
+           9         26.27         72.25         0.007          6.54       2763403      23076543             0        152898           159             0
+          10         31.58         58.88         0.005          6.42       2831029      23187225             0        272823           102             0
+          11         31.28         55.20         0.008          5.92       2851987      22793359             0        302205            66             0
+          12         28.74         55.33         0.005          5.95       2839655      22540805             0        148798            87             0
+          13         29.49         42.48         0.005          5.38       2723238      23338979             0        128308            33             0
+          14         30.58         56.69         0.005          6.19       2747539      23345427             0        159031            93             0
+          15         32.28         78.17         0.008          6.48       2931748      21669426             0        411253           129             0
+          16         32.81         56.10         0.046          5.97       2973730      21328387             0        545176            78             0
+          17         32.79         51.42         0.005          5.62       2933759      22807059             0        106849            63             0
+          18         30.96         51.35         0.005          5.84       2635272      23558657             0        114482            84             0
+          19         33.01         57.85         0.005          6.06       2973443      22543992             0        110608            87             0
 
 Steady-state average over the last 16 of 19 decode steps (first 3 skipped as cold-cache warm-up):
-  embed_ms=0.008  attn_ms=960.41  moe_ms=2027.04  lm_head_ms=869.42  (sum=3856.88)
-  share: embed=0.0%  attn=24.9%  moe=52.6%  lm_head=22.5%
+  embed_ms=0.009  attn_ms=29.30  moe_ms=63.12  lm_head_ms=6.29  (sum=98.72)
+  share: embed=0.0%  attn=29.7%  moe=63.9%  lm_head=6.4%
 
 Per-category cache misses, summed over the same 16 steady-state steps:
   category    gpu_miss      gpu_MB    ram_miss      ram_MB
      embed           0         0.0           0         0.0
-      attn           0         0.0        5376     57989.1
-  mlp_norm           0         0.0         768         6.3
+      attn           0         0.0           0         0.0
+  mlp_norm           0         0.0           0         0.0
     router           0         0.0           0         0.0
-   experts           0         0.0       15691     98719.2
-   lm_head           0         0.0          32     19914.7
+   experts        1821      5728.4           0         0.0
+   lm_head           0         0.0           0         0.0
 
 GPU time split over the 16 steady-state steps (upload_ns is cache-miss uploads only; gemm_ns is launch overhead, not kernel time -- see comment above):
-  upload=0.00ms  gemm=75.99ms  dtoh(includes device compute)=69.96ms
-  share: upload=0.0%  gemm=52.1%  dtoh=47.9%
+  upload=391.80ms  gemm=45.58ms  dtoh(includes device compute)=363.62ms
+  share: upload=48.9%  gemm=5.7%  dtoh=45.4%
 
 Host-RAM decode-cache time split over the 16 steady-state steps (decode_ns is BF16->F32 conversion on a miss; lock_ns is every Mutex acquisition on this cache, hit or miss, including the O(n) LRU-eviction scan):
-  decode=39325.82ms  lock=2335.96ms
+  decode=0.00ms  lock=3.34ms
 
-GPU weight cache over all 19 decode steps (cumulative, not just steady-state): hits=22096 misses=502 hit_rate=97.8% miss_bytes=3158310912 (3158.3 MB decoded+uploaded on misses)
+GPU weight cache over all 19 decode steps (cumulative, not just steady-state): hits=23869 misses=2598 hit_rate=90.2% miss_bytes=8172601344 (8172.6 MB decoded+uploaded on misses)
 == RESULT_MARKER exit=0 ==
