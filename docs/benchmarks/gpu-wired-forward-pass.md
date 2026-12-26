@@ -1,13 +1,16 @@
 # GPU-wired forward pass: correctness + throughput tradeoff (issue #77)
 
-**Status: RUN, on real hardware, 2026-12-25.** Correctness: **pass**
-(byte-identical output, CPU vs. `--gpu`, across the raw-completion
-prompt and all 6 `qualify.py` prompts). Throughput: **mixed, as
-expected** — `--gpu` prefill is faster, `--gpu` decode is slower, on
-`Qwen3-0.6B`. See "Result" below for the real numbers. Issue #61
-already confirmed the underlying `GpuMatmul::matmul_wt` kernel's cuBLAS
-math is correct in isolation (`docs/benchmarks/gpu-offload-cuda.md`);
-this answers the separate, larger question of the whole wired forward
+**Status: RUN, on real hardware, 2026-12-25 — but see the "Superseded,
+2026-12-26" note at the end of "Result" before trusting the `Qwen3-0.6B`
+decode number below.** Correctness: **pass** (byte-identical output,
+CPU vs. `--gpu`, across the raw-completion prompt and all 6
+`qualify.py` prompts). Throughput, *as measured on 2026-12-25, before
+issue #84's weight cache*: `--gpu` prefill faster, `--gpu` decode
+slower, on `Qwen3-0.6B`. Issue #84 changed that outcome for decode; see
+below. Issue #61 already confirmed the underlying
+`GpuMatmul::matmul_wt` kernel's cuBLAS math is correct in isolation
+(`docs/benchmarks/gpu-offload-cuda.md`); this answers the separate,
+larger question of the whole wired forward
 pass.
 
 ## Question being answered
@@ -138,3 +141,15 @@ download + release build + two `qualify.py` runs on top.
   the dense 0.6B model's single tiny per-token matmul didn't). Issue
   #64's batching work remains the other lever that changes this
   tradeoff further, for either model family.
+- **Superseded, 2026-12-26**: issue #84 (`docs/benchmarks/gpu-weight-cache.md`)
+  caches each weight's device upload instead of repeating it every
+  call -- on `Qwen3-0.6B`, the exact model/decode-is-slower-on-GPU
+  finding this file's own table above reports, that one change flips
+  it: `--gpu` now wins on decode too (not just prefill), by ~4.4x on
+  the pod it was measured on. The per-call transfer cost *was* the
+  dominant cost for this model's decode step, not some other inherent
+  GPU-dispatch overhead -- removing one of its three transfers (the
+  `w` upload) was enough on its own. This file's own numbers above are
+  kept as the honest record of what was true before that fix, not
+  deleted, but they no longer describe `qwen3.rs`'s current behavior:
+  see `gpu-weight-cache.md` for the current numbers.

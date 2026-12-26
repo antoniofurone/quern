@@ -40,9 +40,12 @@ exactly this distinction).
   (`src/qwen3.rs` only, via `gpu::Matmul`): does `--gpu` produce the
   same tokens as the CPU path, and is the per-call host↔device transfer
   cost actually worth paying? **Run, on RunPod** — correctness passed
-  (byte-identical output); throughput is mixed on `Qwen3-0.6B`
-  (`--gpu` prefill faster, `--gpu` decode slower) — see that file for
-  the real numbers and why.
+  (byte-identical output); throughput, *as measured before issue #84's
+  weight cache*, was mixed on `Qwen3-0.6B` (`--gpu` prefill faster,
+  `--gpu` decode slower). **Superseded for decode by #84** (see
+  `gpu-weight-cache.md`) — kept as the honest record of what was true
+  before that fix, not deleted, but no longer describes `qwen3.rs`'s
+  current behavior.
 - `continuous-batching.md` — issue #64's `forward_batch` (Qwen3 only):
   does batching several in-flight requests' decode steps into one call
   produce the same tokens as running them unbatched, and does it
@@ -71,11 +74,14 @@ exactly this distinction).
   (`src/gpu.rs`'s `GpuMatmul::matmul_wt_cached`, `qwen3.rs`'s only entry
   point into the GPU path as of this change): does a cache hit still
   match the CPU, does skipping the repeated `w` upload actually move
-  throughput on either `Qwen3-0.6B` or `Qwen3-30B-A3B`, and does the
-  cache's unbounded growth actually threaten VRAM on the MoE
-  checkpoint? **Not yet run** on real hardware — correctness confirmed
-  only via this no-GPU machine's CPU fallback path and the unchanged
-  real-model battery; see that file for what's still open.
+  throughput, and does the cache's unbounded growth actually threaten
+  VRAM on the MoE checkpoint? **`Qwen3-0.6B`: run, on RunPod** —
+  correctness passed, and throughput is a real win, not just "less
+  bad": `--gpu` now wins on *both* prefill (~2.5x) and decode (~4.4x,
+  same pod/comparison), flipping `gpu-wired-forward-pass.md`'s own
+  decode-is-slower finding for this model. `Qwen3-30B-A3B` (the run
+  that answers the VRAM-risk question) is **not yet run** — see that
+  file.
 - `raw/` — the unedited log output `run_gpu_qualification.sh` downloads
   from each run, one file per run, timestamped and tagged by provider in
   the name (`-runpod-`, or `-gcp-`/untagged for the two kept for future
