@@ -1,21 +1,24 @@
 # Continuous batching: correctness + CPU throughput (issue #64)
 
 **Status: measured, on this project's own dev machine, 2026-12-26,
-updated the same day after issues #88 and #90 landed.** Correctness:
-**pass** — identical output, batched vs. unbatched, across every
-request in every run below, at every `--threads` value tested. CPU
-throughput: **regression, reproducible, not noise, and now understood**
-— `--continuous-batching` makes concurrent decode *slower* than plain
-unbatched concurrency (issue #20) for `Qwen3-0.6B` under this load.
-#88 parallelized the elementwise kernels this doc's original root-cause
+updated the same day after issues #88, #90 and #92 all landed.**
+Correctness: **pass** — identical output, batched vs. unbatched,
+across every request in every run below, at every `--threads` value
+tested. CPU throughput: **still a regression at every `--threads`
+tested, but no longer a catastrophic one** — `--continuous-batching`
+is slower than plain unbatched concurrency (issue #20) for
+`Qwen3-0.6B` under this load in every configuration measured, but #92
+fixed a real bug (see "Follow-up: issue #90"/"#92" below) that had been
+making one specific configuration (`--threads` set higher than the
+batch size) far worse than the rest, for no good reason. #88
+parallelized the elementwise kernels this doc's original root-cause
 analysis pointed at, correctly, but that did **not** meaningfully close
-the gap (see "Follow-up: issue #88"). #90 then instrumented the actual
-code instead of guessing a third time, and found the real cause: a
-pre-existing dispatch-heuristic mismatch in `ops.rs`'s `matmul`/
-`matmul_wt` that continuous batching's `t == batch_size` calls expose
-in a way nothing before this routinely triggered — see "Follow-up:
-issue #90" below for the full finding and the real numbers. The fix
-itself is out of scope here, tracked separately (issue #92).
+the gap. #90 then instrumented the actual code instead of guessing a
+third time, and found the real cause: a pre-existing dispatch-heuristic
+mismatch in `ops.rs`'s `matmul`/`matmul_wt` that continuous batching's
+`t == batch_size` calls expose in a way nothing before this routinely
+triggered. #92 fixed it, and re-measured, not assumed, that the fix
+actually works.
 
 ## Question being answered
 
@@ -277,6 +280,59 @@ reliably faster than staying unbatched — `--threads` exactly matching
 (or just above) the expected batch size was the best case measured
 (still slower than unbatched), and anything higher was measured
 dramatically worse, not better.
+
+## Follow-up: issue #92 (the actual fix, re-measured)
+
+**The fix:** `matmul`/`matmul_wt` (`ops.rs`) now branch on `t > 1`
+instead of `t >= threads`. `rows_per_chunk = (t / threads).max(1)`
+already degrades correctly when `t < threads` (`rows_per_chunk == 1`,
+i.e. `t` one-row chunks handled by rayon's own work-stealing in a
+*single* dispatch) — the bug was only ever in the *condition*, not in
+the row-chunked branch's own math, so this is a one-line change per
+function plus doc comments explaining why (matching the same `t < 2`
+reasoning issue #88 already applied to `rmsnorm`/`add_bias`/
+`add_in_place`/`layernorm`, just for `matmul`/`matmul_wt` themselves
+this time).
+
+**Correctness, re-confirmed:** every family's
+`incremental_forward_matches_single_pass_forward` real-model test and
+`qwen3::tests::batched_forward_matches_sequential_forward_per_item`
+still pass. Every response at every `--threads` value re-measured
+below was still byte-identical for the same fixed prompt/seed.
+
+**Re-measured the exact same table from #90's finding, same machine,
+same methodology, after the fix:**
+
+  | `--threads` | unbatched | `--continuous-batching`, before #92 | `--continuous-batching`, after #92 |
+  |---|---|---|---|
+  | 2 | 34.26s / 35.48s | 38.37s / 38.93s / 40.36s | 39.83s (unaffected — `t >= threads` already held here before the fix too, so this is the same code path, re-measured only to confirm nothing else moved) |
+  | 6 (`t >= threads` held even before the fix) | 20.45s | 24.62s / 25.61s | 24.86s (unaffected, for the same reason) |
+  | 12 (`t < threads` — the bug's exact trigger) | 21.78s / 23.90s | **57.95s / 62.20s** | **36.19s** |
+
+  `--threads 12` — the configuration #90 found catastrophically broken
+  — improved from ~60s to 36.19s, roughly **1.6–1.7x faster**, exactly
+  where the fix predicts it should matter and nowhere else (both other
+  values were already on the correct branch beforehand, and measured
+  unchanged within normal noise, confirming the fix didn't disturb
+  anything it wasn't meant to touch).
+
+**Honest bottom line, unchanged in conclusion, much better in
+degree:** `--continuous-batching` is *still* slower than plain
+unbatched concurrency at every `--threads` value tested, even after
+this fix — #92 removed a real, avoidable, and sometimes severe penalty
+(a genuine bug, now fixed, worth fixing on its own merits since it
+could have affected *any* future caller landing in the `1 < t <
+threads` band, not just this one), but it does not, by itself, make
+`--continuous-batching` faster than the alternative on this hardware
+for this model. The closest case remains `--threads` set to roughly
+the batch size (`--threads 6` here: 24.86s batched vs. 20.45s
+unbatched, ~22% slower) — better than this doc's original ~10–35%
+finding reported at the one `--threads` value tested back then, but
+not a reversal. Nothing left unidentified or unexplained here now; any
+further improvement would need a genuinely different approach (e.g. a
+dedicated, appropriately-sized thread pool for `forward_batch` instead
+of sharing the single global one with everything else), not another
+round of profiling the same mechanism.
 
 ## Why `--continuous-batching` stays opt-in, default off
 

@@ -192,13 +192,27 @@ unsafe fn dot_neon(a: &[f32], b: &[f32]) -> f32 {
 /// cache is warm) but, for prefill (t = prompt length, up to hundreds of
 /// rows), re-entered the thread pool hundreds of times per call and made
 /// generation several times *slower* with more threads instead of faster.
+/// That fix originally branched on `t >= threads` rather than `t > 1`
+/// below -- correct for decode (t=1) and prefill (t almost always >=
+/// threads for any reasonable `--threads`), but issue #90 found a third
+/// regime neither case anticipated: continuous batching's `t ==
+/// batch_size`, small but not 1, which can land on *either* side of that
+/// boundary depending on `--threads` alone -- and landing on the `else`
+/// side meant `t` separate dispatches again, measured catastrophically
+/// slower (issue #92). `t > 1` is the right question instead: whenever
+/// there's more than one row, `rows_per_chunk` below already degrades
+/// correctly even when `t < threads` (giving `rows_per_chunk == 1`, i.e.
+/// `t` one-row chunks handled by rayon's own work-stealing in a *single*
+/// dispatch, not `t` dispatches issued by this function itself).
 pub fn matmul(a: &[f32], w: &[f32], t: usize, n: usize, m: usize) -> Vec<f32> {
     let mut out = vec![0f32; t * m];
     let threads = rayon::current_num_threads().max(1);
-    if t >= threads {
-        // Prefill-shaped call (many rows): give each task a handful of
-        // whole rows, so the inner loop stays the cache-friendly "for each
-        // k, add to a contiguous run of columns" pattern.
+    if t > 1 {
+        // Prefill-shaped call (many rows), or a batched decode step
+        // (issue #64 -- several rows, but not necessarily >= threads):
+        // give each task a handful of whole rows, so the inner loop
+        // stays the cache-friendly "for each k, add to a contiguous run
+        // of columns" pattern.
         let rows_per_chunk = (t / threads).max(1);
         out.par_chunks_mut(rows_per_chunk * m).enumerate().for_each(|(c, out_chunk)| {
             let row0 = c * rows_per_chunk;
@@ -240,11 +254,12 @@ pub fn matmul(a: &[f32], w: &[f32], t: usize, n: usize, m: usize) -> Vec<f32> {
 /// layouts need genuinely different inner loops (a running sum spread
 /// across contiguous output columns here vs. a per-output-element dot
 /// product there), so this is a second function rather than a transposed
-/// call into the first.
+/// call into the first. Branches on `t > 1`, not `t >= threads` -- see
+/// `matmul`'s doc comment (issue #92) for why.
 pub fn matmul_wt(a: &[f32], w: &[f32], t: usize, n: usize, m: usize) -> Vec<f32> {
     let mut out = vec![0f32; t * m];
     let threads = rayon::current_num_threads().max(1);
-    if t >= threads {
+    if t > 1 {
         let rows_per_chunk = (t / threads).max(1);
         out.par_chunks_mut(rows_per_chunk * m).enumerate().for_each(|(c, out_chunk)| {
             let row0 = c * rows_per_chunk;

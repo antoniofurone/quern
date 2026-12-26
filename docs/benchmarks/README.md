@@ -59,8 +59,12 @@ exactly this distinction).
   in `matmul`/`matmul_wt` (predates #64/#88) that batching's
   `t == batch_size` calls expose when `--threads` exceeds the batch
   size — measured as catastrophically worse (not just somewhat worse)
-  in that specific configuration. Fix tracked separately as issue #92.
-  The GPU case (plausibly more favorable, per
+  in that specific configuration. Issue #92 fixed it and re-measured
+  the same table to confirm, not assume, it worked: the worst case
+  improved ~1.6–1.7x, but **the overall conclusion didn't flip** —
+  `--continuous-batching` is still slower than plain `--max-concurrent`
+  at every `--threads` value tested, just no longer catastrophically
+  so at any of them. The GPU case (plausibly more favorable, per
   `gpu-wired-forward-pass.md`'s own finding about per-call transfer
   cost) is untested, a real gap, not assumed either way.
 - `raw/` — the unedited log output `run_gpu_qualification.sh` downloads
