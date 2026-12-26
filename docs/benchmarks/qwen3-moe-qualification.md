@@ -237,6 +237,24 @@ numbers, still far below a similarly-active-param dense model. GPU
 helping is a real, measured result; GPU making this model *fast
 enough to be practical* is a separate claim this run does not make.
 
+**Caveat added 2026-12-26, after issue #84's own qualification**: this
+comparison's `--max 16` generation was almost certainly *already*
+running past the point where `GpuMatmul`'s weight cache saturates the
+device's VRAM — `gpu-weight-cache.md`'s own measurement found
+saturation happens in ~9 seconds, during the prefill of a 6-token
+prompt, far short of 16 decode steps. So this table was never
+comparing CPU against a cleanly-cached, nothing-evicted GPU path; both
+runs here likely already included some amount of the
+upload-fails-falls-back-to-CPU behavior #84 found and measured
+directly. That `--gpu` still came out ahead anyway, even partially
+degraded, is itself informative (the fallback path costs about what
+the CPU path alone would, since it calls `ops::matmul_wt` directly
+with no GPU dispatch overhead first) — but "won on every measure"
+should be read as "won even once partially cache-saturated," not as
+evidence of what an unsaturated cache would do. See
+`gpu-weight-cache.md` for the full finding and issue #96 for the
+follow-up (a bounded/LRU cache) this motivates.
+
 - Raw log: `raw/qwen3-moe-gpu-check-runpod-Qwen3-30B-A3B-20261225T095245Z.txt`
 
 ### Still open

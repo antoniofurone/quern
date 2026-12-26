@@ -79,9 +79,15 @@ exactly this distinction).
   correctness passed, and throughput is a real win, not just "less
   bad": `--gpu` now wins on *both* prefill (~2.5x) and decode (~4.4x,
   same pod/comparison), flipping `gpu-wired-forward-pass.md`'s own
-  decode-is-slower finding for this model. `Qwen3-30B-A3B` (the run
-  that answers the VRAM-risk question) is **not yet run** — see that
-  file.
+  decode-is-slower finding for this model. **`Qwen3-30B-A3B`: run, on
+  RunPod — the VRAM risk is real, and faster than expected**: the cache
+  saturates the RTX 4090's 24GB in ~9 seconds, during the prefill of a
+  6-token prompt — not gradually over a long session. The existing
+  per-call fallback path degrades gracefully once that happens (102,667
+  CPU fallbacks logged, no crash), but throughput reverts to roughly
+  CPU speed past that point. Motivated issue #96 (a shared, bounded
+  LRU cache for both this and the host-RAM weight cache) — see that
+  file for the full numbers.
 - `raw/` — the unedited log output `run_gpu_qualification.sh` downloads
   from each run, one file per run, timestamped and tagged by provider in
   the name (`-runpod-`, or `-gcp-`/untagged for the two kept for future
