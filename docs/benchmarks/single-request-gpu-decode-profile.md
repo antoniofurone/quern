@@ -24,7 +24,7 @@ run instead of two.
 
 ## Result: it's the host-RAM decode cache, not the GPU
 
-**`ram_cache_hits=0` for this entire run.** Not "low" — literally zero,
+**`ram_cache_hits=0` for this entire run.** Not "low" — effectively zero,
 from the first forward pass to the last (confirmed directly from the raw
 log: every `forward_batch breakdown` line shows `ram_cache_hits:0`). Every
 single weight tensor this model touches gets a full BF16→F32 decode, on
@@ -38,12 +38,23 @@ matches this model's own architecture precisely:
 |---|---|---|
 | embedding | 1 | 1 embedding tensor |
 | attention | 336 | 7 tensors (ln1, q, k, v, q_norm, k_norm, o) × 48 layers |
+| mlp_norm | 1 | 1 pre-MLP/MoE normalization tensor (`ln2_w`) × 48 layers |
 | router | 48 | 1 router tensor × 48 layers |
 | experts | 1152 | 8 active experts × 3 weights (gate/up/down) × 48 layers |
 | lm_head | 2 | final-norm weight + lm_head weight |
 
-That's **1,539 full tensor decodes per single generated token**, zero of
+That's **1,587 full tensor decodes per single generated token**, zero of
 which are ever reused from one token to the next.
+
+*(Correction, caught by an independent review of this document's first
+published version: that version's table omitted the `mlp_norm` row —
+`ln2_w` runs once per layer, right after the attention block's own
+category snapshot ends and before the router/experts category snapshots
+begin, a gap the instrumentation's first draft didn't cover. The table
+summed to 1,539, 48/step short of the raw log's own cumulative per-step
+miss count of 1,587. Fixed in `src/qwen3.rs` by giving `ln2_w` its own
+snapshotted category, and reconfirmed on real GPU hardware — see
+"Verifying the fix" below — before correcting the numbers here.)*
 
 Where the time goes (steady-state average over the last 16 of 19 decode
 steps, first 3 skipped as cold-cache warm-up — see the raw per-step table
@@ -112,13 +123,38 @@ each unaware of the other's contents.
 
 It's resolved, for this specific pod/config: the gap isn't GPU launch
 overhead, kernel dispatch, or device copy cost (all three are small
-single-digit-ms contributors) — it's ~1,539 single-threaded BF16→F32
+single-digit-ms contributors) — it's ~1,587 single-threaded BF16→F32
 tensor decodes per token on the host CPU, repeated in full every single
 token because the cache holding them has nowhere near enough room. The
 earlier #101 write-up's own guess list ("weight-cache lock/miss behavior,
 per-call host↔device bookkeeping... or something not yet profiled") named
 the right category (cache miss behavior) without the data to confirm it;
 this run supplies that data.
+
+## Verifying the fix
+
+Issue #109 (the per-category accounting gap above) was fixed and
+reconfirmed on real GPU hardware — a second RunPod run, same checkpoint
+and flags, different pod (a known source of run-to-run variance here, see
+"Why zero hits" above — this pod's own absolute numbers, e.g.
+`decode_tokens_per_sec=0.25` vs. the original run's `0.17`, differ from the
+first run for that reason, not because of this fix, which only adds
+bookkeeping and changes no numeric computation):
+
+```
+category    gpu_miss      gpu_MB    ram_miss      ram_MB
+   embed           0         0.0          16     19914.6
+    attn           0         0.0        5376     57989.1
+mlp_norm           0         0.0         768         6.3
+  router           0         0.0         768       805.3
+ experts        7646     48104.5       18432    115964.1
+ lm_head           0         0.0          32     19914.7
+```
+
+`(16 + 5376 + 768 + 768 + 18432 + 32) / 16 steps = 1,587` — matches the
+raw log's own per-step cumulative RAM-miss delta exactly, on this run and
+(by the same architecture-derived arithmetic) on the original run too.
+Full data: `docs/benchmarks/raw/qwen3-moe-profile-single-token-decode-runpod-Qwen3-30B-A3B-20261226T100445Z.txt`.
 
 ## Open follow-up
 

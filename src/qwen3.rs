@@ -660,6 +660,7 @@ impl Qwen3Model {
         let mut moe_ms = 0.0f64;
 
         let (mut attn_gpu_miss, mut attn_gpu_miss_bytes, mut attn_ram_miss, mut attn_ram_miss_bytes) = (0u64, 0u64, 0u64, 0u64);
+        let (mut mlp_norm_gpu_miss, mut mlp_norm_gpu_miss_bytes, mut mlp_norm_ram_miss, mut mlp_norm_ram_miss_bytes) = (0u64, 0u64, 0u64, 0u64);
         let (mut router_gpu_miss, mut router_gpu_miss_bytes, mut router_ram_miss, mut router_ram_miss_bytes) = (0u64, 0u64, 0u64, 0u64);
         let (mut experts_gpu_miss, mut experts_gpu_miss_bytes, mut experts_ram_miss, mut experts_ram_miss_bytes) = (0u64, 0u64, 0u64, 0u64);
 
@@ -770,8 +771,23 @@ impl Qwen3Model {
             // `moe_dispatch_grouped_by_expert`'s own doc comment for why
             // this is mathematically identical to the naive per-token loop
             // it replaces, modulo the usual floating-point reordering).
+            // `ln2_w` is its own category ("mlp_norm"), not folded into
+            // `attn` or `router`/`experts`: it runs unconditionally for
+            // both `Mlp::Dense` and `Mlp::Moe` layers, before either
+            // branch's own snapshot starts -- a gap an earlier version
+            // of this instrumentation missed (its per-category sum came
+            // up exactly 48/step short of the real cumulative RAM-miss
+            // count on a 48-layer model, i.e. exactly one missed tensor
+            // per layer, caught by an independent review of #103's own
+            // published numbers).
+            let (mlp_norm_gm0, mlp_norm_gb0, mlp_norm_rm0, mlp_norm_rb0) = cache_snapshot(&self.matmul, &self.tensors);
             let ln2_w = self.tensor(&layer.ln2_w);
             let h = rmsnorm(&x, total_tn, d, &ln2_w, self.cfg.eps, false);
+            let (mlp_norm_gm1, mlp_norm_gb1, mlp_norm_rm1, mlp_norm_rb1) = cache_snapshot(&self.matmul, &self.tensors);
+            mlp_norm_gpu_miss += mlp_norm_gm1 - mlp_norm_gm0;
+            mlp_norm_gpu_miss_bytes += mlp_norm_gb1 - mlp_norm_gb0;
+            mlp_norm_ram_miss += mlp_norm_rm1 - mlp_norm_rm0;
+            mlp_norm_ram_miss_bytes += mlp_norm_rb1 - mlp_norm_rb0;
             let down = match &layer.mlp {
                 Mlp::Dense(w) => self.swiglu(&h, total_tn, d, ff, w),
                 Mlp::Moe { router_w, experts } => {
@@ -867,6 +883,7 @@ impl Qwen3Model {
             ram_decode_ns = decode_ns, ram_lock_ns = lock_ns,
             embed_gpu_miss, embed_gpu_miss_bytes, embed_ram_miss, embed_ram_miss_bytes,
             attn_gpu_miss, attn_gpu_miss_bytes, attn_ram_miss, attn_ram_miss_bytes,
+            mlp_norm_gpu_miss, mlp_norm_gpu_miss_bytes, mlp_norm_ram_miss, mlp_norm_ram_miss_bytes,
             router_gpu_miss, router_gpu_miss_bytes, router_ram_miss, router_ram_miss_bytes,
             experts_gpu_miss, experts_gpu_miss_bytes, experts_ram_miss, experts_ram_miss_bytes,
             lm_head_gpu_miss, lm_head_gpu_miss_bytes, lm_head_ram_miss, lm_head_ram_miss_bytes,

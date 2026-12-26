@@ -123,6 +123,7 @@ PER_CALL_FIELDS = [
     "total_tn", "embed_ms", "attn_ms", "moe_ms", "lm_head_ms",
     "embed_gpu_miss", "embed_gpu_miss_bytes", "embed_ram_miss", "embed_ram_miss_bytes",
     "attn_gpu_miss", "attn_gpu_miss_bytes", "attn_ram_miss", "attn_ram_miss_bytes",
+    "mlp_norm_gpu_miss", "mlp_norm_gpu_miss_bytes", "mlp_norm_ram_miss", "mlp_norm_ram_miss_bytes",
     "router_gpu_miss", "router_gpu_miss_bytes", "router_ram_miss", "router_ram_miss_bytes",
     "experts_gpu_miss", "experts_gpu_miss_bytes", "experts_ram_miss", "experts_ram_miss_bytes",
     "lm_head_gpu_miss", "lm_head_gpu_miss_bytes", "lm_head_ram_miss", "lm_head_ram_miss_bytes",
@@ -228,7 +229,7 @@ if total_ms > 0:
 print("")
 print(f"Per-category cache misses, summed over the same {m} steady-state steps:")
 print(f'{"category":>10}  {"gpu_miss":>10}  {"gpu_MB":>10}  {"ram_miss":>10}  {"ram_MB":>10}')
-for cat in ("embed", "attn", "router", "experts", "lm_head"):
+for cat in ("embed", "attn", "mlp_norm", "router", "experts", "lm_head"):
     gm = sum(r.get(f"{cat}_gpu_miss", 0) for r in steady)
     gb = sum(r.get(f"{cat}_gpu_miss_bytes", 0) for r in steady)
     rm = sum(r.get(f"{cat}_ram_miss", 0) for r in steady)
