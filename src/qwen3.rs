@@ -430,18 +430,13 @@ impl Qwen3Model {
     /// since the math is identical either way (see this module's doc
     /// comment's "MoE" section).
     fn swiglu(&self, h: &[f32], rows: usize, d: usize, ff: usize, w: &SwiGluWeights) -> Vec<f32> {
-        let gate_w = self.tensor(&w.gate_w);
-        let mut gate = self.matmul.matmul_wt_cached(h, &w.gate_w, &gate_w, rows, d, ff);
-        drop(gate_w);
+        let mut gate = self.matmul.matmul_wt_cached(h, &w.gate_w, &|| self.tensor(&w.gate_w), rows, d, ff);
         for e in gate.iter_mut() {
             *e = silu(*e);
         }
-        let up_w = self.tensor(&w.up_w);
-        let up = self.matmul.matmul_wt_cached(h, &w.up_w, &up_w, rows, d, ff);
-        drop(up_w);
+        let up = self.matmul.matmul_wt_cached(h, &w.up_w, &|| self.tensor(&w.up_w), rows, d, ff);
         let fuse: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| g * u).collect();
-        let down_w = self.tensor(&w.down_w);
-        self.matmul.matmul_wt_cached(&fuse, &w.down_w, &down_w, rows, ff, d)
+        self.matmul.matmul_wt_cached(&fuse, &w.down_w, &|| self.tensor(&w.down_w), rows, ff, d)
     }
 
     /// For a single token (`total_tn == 1` in `forward_batch`'s caller --
@@ -486,20 +481,28 @@ impl Qwen3Model {
     /// recomputing the whole token from scratch in that rare case is
     /// simpler, and no more expensive, than threading whichever
     /// projection(s) did succeed back into the fallback loop.
-    fn moe_single_token_batched_gpu(&self, h_row: &[f32], d: usize, ff: usize, picks: &[(usize, f32)], experts: &[SwiGluWeights]) -> Option<Vec<Vec<f32>>> {
+    fn moe_single_token_batched_gpu<'s>(&'s self, h_row: &[f32], d: usize, ff: usize, picks: &[(usize, f32)], experts: &'s [SwiGluWeights]) -> Option<Vec<Vec<f32>>> {
         let a_batch: Vec<&[f32]> = picks.iter().map(|_| h_row).collect();
 
         let gate_keys: Vec<&str> = picks.iter().map(|&(e, _)| experts[e].gate_w.as_str()).collect();
-        let gate_views: Vec<_> = picks.iter().map(|&(e, _)| self.tensor(&experts[e].gate_w)).collect();
-        let gate_slices: Vec<&[f32]> = gate_views.iter().map(|v| &**v).collect();
-        let mut gate = self.matmul.try_matmul_wt_batched_cached(&a_batch, &gate_keys, &gate_slices, 1, d, ff)?;
-        drop(gate_views);
+        let gate_closures: Vec<Box<dyn Fn() -> TensorView<'s> + 's>> = picks
+            .iter()
+            .map(|&(e, _)| {
+                let name = experts[e].gate_w.as_str();
+                Box::new(move || self.tensor(name)) as Box<dyn Fn() -> TensorView<'s> + 's>
+            })
+            .collect();
+        let mut gate = self.matmul.try_matmul_wt_batched_cached(&a_batch, &gate_keys, &gate_closures, 1, d, ff)?;
 
         let up_keys: Vec<&str> = picks.iter().map(|&(e, _)| experts[e].up_w.as_str()).collect();
-        let up_views: Vec<_> = picks.iter().map(|&(e, _)| self.tensor(&experts[e].up_w)).collect();
-        let up_slices: Vec<&[f32]> = up_views.iter().map(|v| &**v).collect();
-        let up = self.matmul.try_matmul_wt_batched_cached(&a_batch, &up_keys, &up_slices, 1, d, ff)?;
-        drop(up_views);
+        let up_closures: Vec<Box<dyn Fn() -> TensorView<'s> + 's>> = picks
+            .iter()
+            .map(|&(e, _)| {
+                let name = experts[e].up_w.as_str();
+                Box::new(move || self.tensor(name)) as Box<dyn Fn() -> TensorView<'s> + 's>
+            })
+            .collect();
+        let up = self.matmul.try_matmul_wt_batched_cached(&a_batch, &up_keys, &up_closures, 1, d, ff)?;
 
         let fused: Vec<Vec<f32>> = gate
             .iter_mut()
@@ -513,11 +516,15 @@ impl Qwen3Model {
             .collect();
 
         let down_keys: Vec<&str> = picks.iter().map(|&(e, _)| experts[e].down_w.as_str()).collect();
-        let down_views: Vec<_> = picks.iter().map(|&(e, _)| self.tensor(&experts[e].down_w)).collect();
-        let down_weight_slices: Vec<&[f32]> = down_views.iter().map(|v| &**v).collect();
+        let down_closures: Vec<Box<dyn Fn() -> TensorView<'s> + 's>> = picks
+            .iter()
+            .map(|&(e, _)| {
+                let name = experts[e].down_w.as_str();
+                Box::new(move || self.tensor(name)) as Box<dyn Fn() -> TensorView<'s> + 's>
+            })
+            .collect();
         let fused_slices: Vec<&[f32]> = fused.iter().map(|v| v.as_slice()).collect();
-        let down = self.matmul.try_matmul_wt_batched_cached(&fused_slices, &down_keys, &down_weight_slices, 1, ff, d)?;
-        drop(down_views);
+        let down = self.matmul.try_matmul_wt_batched_cached(&fused_slices, &down_keys, &down_closures, 1, ff, d)?;
 
         Some(down)
     }
@@ -673,15 +680,9 @@ impl Qwen3Model {
             let ln1_w = self.tensor(&layer.ln1_w);
             let h = rmsnorm(&x, total_tn, d, &ln1_w, self.cfg.eps, false);
 
-            let q_w = self.tensor(&layer.q_w);
-            let mut q = self.matmul.matmul_wt_cached(&h, &layer.q_w, &q_w, total_tn, d, q_dim);
-            drop(q_w);
-            let k_w = self.tensor(&layer.k_w);
-            let mut k_new = self.matmul.matmul_wt_cached(&h, &layer.k_w, &k_w, total_tn, d, kv_dim);
-            drop(k_w);
-            let v_w = self.tensor(&layer.v_w);
-            let v_new = self.matmul.matmul_wt_cached(&h, &layer.v_w, &v_w, total_tn, d, kv_dim);
-            drop(v_w);
+            let mut q = self.matmul.matmul_wt_cached(&h, &layer.q_w, &|| self.tensor(&layer.q_w), total_tn, d, q_dim);
+            let mut k_new = self.matmul.matmul_wt_cached(&h, &layer.k_w, &|| self.tensor(&layer.k_w), total_tn, d, kv_dim);
+            let v_new = self.matmul.matmul_wt_cached(&h, &layer.v_w, &|| self.tensor(&layer.v_w), total_tn, d, kv_dim);
 
             // QK-Norm: one head_dim-sized RMSNorm applied per head, before
             // RoPE (see this module's doc comment) -- still row-independent
@@ -751,8 +752,7 @@ impl Qwen3Model {
                 att[off * q_dim..(off + tn) * q_dim].copy_from_slice(&part);
             }
 
-            let o_w = self.tensor(&layer.o_w);
-            let proj = self.matmul.matmul_wt_cached(&att, &layer.o_w, &o_w, total_tn, q_dim, d);
+            let proj = self.matmul.matmul_wt_cached(&att, &layer.o_w, &|| self.tensor(&layer.o_w), total_tn, q_dim, d);
             add_in_place(&mut x, &proj);
             attn_ms += attn_start.elapsed().as_secs_f64() * 1000.0;
             let (attn_gm1, attn_gb1, attn_rm1, attn_rb1) = cache_snapshot(&self.matmul, &self.tensors);
@@ -793,13 +793,11 @@ impl Qwen3Model {
                 Mlp::Moe { router_w, experts } => {
                     let moe = self.cfg.moe.as_ref().expect("Mlp::Moe layer without a MoeConfig -- load()'s own invariant");
                     let (router_gm0, router_gb0, router_rm0, router_rb0) = cache_snapshot(&self.matmul, &self.tensors);
-                    let router_w_view = self.tensor(router_w);
                     // Router logits are row-independent (same weight
                     // matrix for every token), same reasoning as every
                     // other projection in this file -- one batched call
                     // over every token instead of one call per token.
-                    let router_logits = self.matmul.matmul_wt_cached(&h, router_w, &router_w_view, total_tn, d, experts.len());
-                    drop(router_w_view);
+                    let router_logits = self.matmul.matmul_wt_cached(&h, router_w, &|| self.tensor(router_w), total_tn, d, experts.len());
                     let (router_gm1, router_gb1, router_rm1, router_rb1) = cache_snapshot(&self.matmul, &self.tensors);
                     router_gpu_miss += router_gm1 - router_gm0;
                     router_gpu_miss_bytes += router_gb1 - router_gb0;
@@ -851,8 +849,7 @@ impl Qwen3Model {
             let tn = tns[i];
             last_rows[i * d..(i + 1) * d].copy_from_slice(&x[(off + tn - 1) * d..(off + tn) * d]);
         }
-        let lm_head = self.tensor(&self.lm_head_name);
-        let logits = self.matmul.matmul_wt_cached(&last_rows, &self.lm_head_name, &lm_head, items.len(), d, self.cfg.vocab);
+        let logits = self.matmul.matmul_wt_cached(&last_rows, &self.lm_head_name, &|| self.tensor(&self.lm_head_name), items.len(), d, self.cfg.vocab);
         let lm_head_ms = lm_head_start.elapsed().as_secs_f64() * 1000.0;
         let (lm_head_gm1, lm_head_gb1, lm_head_rm1, lm_head_rb1) = cache_snapshot(&self.matmul, &self.tensors);
         let lm_head_gpu_miss = lm_head_gm1 - lm_head_gm0;

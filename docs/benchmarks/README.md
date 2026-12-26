@@ -163,6 +163,19 @@ exactly this distinction).
   reconfirmed on real hardware.) Opened issues #106 (skip the RAM decode on
   a GPU cache hit) and #107 (size the RAM budget against the model's
   real working set instead of a flat percentage).
+- `gpu-cache-hit-skips-ram-decode.md` — issue #106's fix: `gpu.rs`'s
+  cached-matmul functions (single-call and batched) now take `w` as a
+  closure, only invoked on an actual GPU cache miss, instead of an
+  already-materialized slice the RAM decode had to produce
+  unconditionally on every call. **Run, on RunPod, same setup as
+  #103/#109 — confirmed, not just estimated**: steady-state step time
+  dropped from ~6,049ms to ~3,028ms (~2.0x), and per-category RAM
+  misses dropped roughly in proportion to each category's own GPU
+  hit rate — `router` eliminated entirely (48→0/step), `experts` (the
+  dominant category) roughly halved (1,152→478/step), `attn` down
+  ~2.3x for its GPU-dispatched tensors specifically, while categories
+  with no GPU path at all (`embed`, `mlp_norm`) were correctly
+  unaffected. Total RAM misses/step: 1,587→672, ~2.4x fewer.
 - `raw/` — the unedited log output `run_gpu_qualification.sh` downloads
   from each run, one file per run, timestamped and tagged by provider in
   the name (`-runpod-`, or `-gcp-`/untagged for the two kept for future

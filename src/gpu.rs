@@ -234,7 +234,16 @@ impl Matmul {
     /// CPU path -- there's no device upload to cache there in the first
     /// place -- so a caller can always pass it, including on a machine
     /// with no GPU at all.
-    pub fn matmul_wt_cached(&self, a: &[f32], key: &str, w: &[f32], t: usize, n: usize, m: usize) -> Vec<f32> {
+    ///
+    /// `w` is a closure, not an already-materialized slice (issue #106):
+    /// on a GPU cache *hit*, it is never called at all, so a caller whose
+    /// `w()` does real work (`qwen3.rs`'s `tensor()`, a host-RAM decode
+    /// on a miss there too) only pays that cost when the GPU cache
+    /// didn't already have this tensor resident. See
+    /// `docs/benchmarks/single-request-gpu-decode-profile.md` for the
+    /// real-hardware measurement that found the RAM-side decode running
+    /// unconditionally, before this fix, even on a GPU hit.
+    pub fn matmul_wt_cached<W: std::ops::Deref<Target = [f32]>>(&self, a: &[f32], key: &str, w: &dyn Fn() -> W, t: usize, n: usize, m: usize) -> Vec<f32> {
         #[cfg(feature = "gpu")]
         if let Some(gpu) = &self.gpu {
             match gpu.matmul_wt_cached(a, key, w, t, n, m) {
@@ -244,7 +253,8 @@ impl Matmul {
         }
         #[cfg(not(feature = "gpu"))]
         let _ = key;
-        crate::ops::matmul_wt(a, w, t, n, m)
+        let w_val = w();
+        crate::ops::matmul_wt(a, &w_val, t, n, m)
     }
 
     /// GPU-only batched variant (issue #101) of [`Matmul::matmul_wt_cached`]:
@@ -258,7 +268,14 @@ impl Matmul {
     /// GPU call in this module) -- either way, the caller's job is to
     /// fall back to its own per-item sequential path on `None`, the same
     /// result it would have produced before this method existed.
-    pub fn try_matmul_wt_batched_cached(&self, a_batch: &[&[f32]], keys: &[&str], w_batch: &[&[f32]], t: usize, n: usize, m: usize) -> Option<Vec<Vec<f32>>> {
+    /// `w_batch[i]` is a closure, not an already-materialized slice
+    /// (issue #106, same reasoning as [`Matmul::matmul_wt_cached`]'s own
+    /// doc comment) -- boxed (`Box<dyn Fn() -> W>`), since each batch
+    /// index's closure closes over a *different* expert's tensor name
+    /// and so has its own distinct, unnameable type; a plain `&[impl Fn()
+    /// -> W]` can't hold a mix of those. `w_batch[i]` is only ever
+    /// called when `keys[i]` misses the GPU weight cache.
+    pub fn try_matmul_wt_batched_cached<W: std::ops::Deref<Target = [f32]>>(&self, a_batch: &[&[f32]], keys: &[&str], w_batch: &[Box<dyn Fn() -> W + '_>], t: usize, n: usize, m: usize) -> Option<Vec<Vec<f32>>> {
         #[cfg(feature = "gpu")]
         if let Some(gpu) = &self.gpu {
             match gpu.matmul_wt_batched_cached(a_batch, keys, w_batch, t, n, m) {
@@ -461,8 +478,12 @@ impl GpuMatmul {
     /// Same math as [`GpuMatmul::matmul_wt`], but `w`'s upload is cached
     /// on the device under `key` across calls (issue #84) instead of
     /// being re-uploaded every time -- see this module's doc comment for
-    /// the caching contract and its known limits.
-    pub fn matmul_wt_cached(&self, a: &[f32], key: &str, w: &[f32], t: usize, n: usize, m: usize) -> Result<Vec<f32>, String> {
+    /// the caching contract and its known limits. `w` is a closure, not
+    /// an already-materialized slice (issue #106): it's only called on
+    /// an actual cache miss, so a GPU cache hit skips the host-side
+    /// decode (e.g. BF16->F32) that producing `w`'s value would
+    /// otherwise require every single call, hit or not.
+    pub fn matmul_wt_cached<W: std::ops::Deref<Target = [f32]>>(&self, a: &[f32], key: &str, w: &dyn Fn() -> W, t: usize, n: usize, m: usize) -> Result<Vec<f32>, String> {
         let stream = self.ctx.default_stream();
         let w_dev = self.cached_upload(&stream, key, w)?;
         let a_dev = stream.clone_htod(a).map_err(|e| format!("host->device copy (a) failed: {e:?}"))?;
@@ -514,12 +535,17 @@ impl GpuMatmul {
     /// narrows, rather than eliminates, the gap between this cache's own
     /// `used_bytes` bookkeeping and the real VRAM genuinely resident at
     /// any instant.
-    fn cached_upload(&self, stream: &Arc<CudaStream>, key: &str, w: &[f32]) -> Result<Arc<CudaSlice<f32>>, String> {
+    fn cached_upload<W: std::ops::Deref<Target = [f32]>>(&self, stream: &Arc<CudaStream>, key: &str, w: &dyn Fn() -> W) -> Result<Arc<CudaSlice<f32>>, String> {
         use std::sync::atomic::Ordering::Relaxed;
         if let Some(cached) = self.weight_cache.lock().unwrap().get(key) {
             self.cache_hits.fetch_add(1, Relaxed);
             return Ok(cached);
         }
+        // Only reached on a genuine miss -- `w()` is where the caller's
+        // own host-side decode (if any) actually happens, deferred until
+        // here so a cache hit above never pays for it (issue #106).
+        let w_val = w();
+        let w: &[f32] = &w_val;
         let bytes = std::mem::size_of_val(w) as u64;
         let upload_start = std::time::Instant::now();
         let uploaded = Arc::new(stream.clone_htod(w).map_err(|e| format!("host->device copy (w) failed: {e:?}"))?);
@@ -561,11 +587,11 @@ impl GpuMatmul {
     /// from equality for caching purposes, see `matmul_wt_cached`'s own
     /// doc comment on `qwen3.rs`'s `tensor()` returning a fresh
     /// allocation each call under RAM pressure).
-    pub fn matmul_wt_batched_cached(
+    pub fn matmul_wt_batched_cached<W: std::ops::Deref<Target = [f32]>>(
         &self,
         a_batch: &[&[f32]],
         keys: &[&str],
-        w_batch: &[&[f32]],
+        w_batch: &[Box<dyn Fn() -> W + '_>],
         t: usize,
         n: usize,
         m: usize,
@@ -604,7 +630,7 @@ impl GpuMatmul {
 
         let mut w_dev: Vec<Arc<CudaSlice<f32>>> = Vec::with_capacity(batch_size);
         for i in 0..batch_size {
-            w_dev.push(self.cached_upload(&stream, keys[i], w_batch[i])?);
+            w_dev.push(self.cached_upload(&stream, keys[i], w_batch[i].as_ref())?);
         }
 
         let mut c_dev: Vec<CudaSlice<f32>> = Vec::with_capacity(batch_size);
@@ -796,11 +822,45 @@ mod tests {
         for _ in 0..2 {
             let a: Vec<f32> = (0..t * n).map(|_| rng.uniform() * 2.0 - 1.0).collect();
             let expected = crate::ops::matmul_wt(&a, &w, t, n, m);
-            let actual = gpu.matmul_wt_cached(&a, "shared.weight", &w, t, n, m).expect("gemm should succeed on a real device");
+            let actual = gpu.matmul_wt_cached(&a, "shared.weight", &|| w.as_slice(), t, n, m).expect("gemm should succeed on a real device");
             for (e, g) in expected.iter().zip(actual.iter()) {
                 assert!((e - g).abs() < 1e-3, "expected {e}, got {g}");
             }
         }
         assert_eq!(gpu.weight_cache.lock().unwrap().len(), 1, "both calls used the same key, so only one upload should be cached");
+    }
+
+    #[test]
+    #[cfg(feature = "gpu")]
+    fn matmul_wt_cached_skips_the_closure_entirely_on_a_cache_hit() {
+        // Issue #106: a GPU cache hit must never call `w` at all -- that's
+        // the whole point (skipping the host-side decode a real caller's
+        // closure would otherwise redo on every call, hit or not).
+        if !available() {
+            eprintln!("skipping: no CUDA device available");
+            return;
+        }
+        let (t, n, m) = (4, 6, 2);
+        let mut rng = crate::rng::Rng::new(100);
+        let w: Vec<f32> = (0..m * n).map(|_| rng.uniform() * 2.0 - 1.0).collect();
+        let gpu = GpuMatmul::new(DEFAULT_MAX_VRAM_PCT).expect("device available per the check above");
+        let calls = std::sync::atomic::AtomicU64::new(0);
+        let a: Vec<f32> = (0..t * n).map(|_| rng.uniform() * 2.0 - 1.0).collect();
+
+        gpu.matmul_wt_cached(&a, "only.weight", &|| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            w.as_slice()
+        }, t, n, m)
+            .expect("gemm should succeed on a real device");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1, "first call is a miss, so the closure must run exactly once");
+
+        for _ in 0..3 {
+            gpu.matmul_wt_cached(&a, "only.weight", &|| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                w.as_slice()
+            }, t, n, m)
+                .expect("gemm should succeed on a real device");
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1, "every later call is a cache hit, so the closure must never run again");
     }
 }
