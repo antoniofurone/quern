@@ -193,6 +193,75 @@ fn join(dir: &str, file: &str) -> String {
     format!("{}/{}", dir.trim_end_matches('/'), file)
 }
 
+/// The MoE MLP block's routing/dispatch/combine logic (issue #99),
+/// factored out of `forward_batch`'s `Mlp::Moe` match arm as a free
+/// function so it's unit-testable without a real checkpoint: `h` (`total_tn
+/// x d`, pre-computed) and `router_logits` (`total_tn x num_experts`,
+/// already batched over every token -- see the caller) are plain data, and
+/// `apply_expert(expert_idx, gathered_rows, num_rows)` stands in for
+/// "run this expert's SwiGLU over these rows", real tensors and all, in
+/// `forward_batch` itself.
+///
+/// Each token picks its own top-k experts (`ops::moe_topk`, unchanged from
+/// the per-token loop this replaces) -- only *when* each expert actually
+/// runs is different: once per distinct expert touched by this batch, over
+/// every token assigned to it at once (gathered into one contiguous `rows x
+/// d` buffer), rather than once per (token, expert) pair. `ops::matmul_wt`'s
+/// own per-row computation (`dot(a_row, w_row)`, see its doc comment)
+/// depends only on that row's own data, never on how many other rows share
+/// the call -- so each individual expert's output row is numerically
+/// unaffected by grouping. The one thing grouping *does* change: a given
+/// token's selected experts get summed into its output in ascending
+/// `expert_idx` order here, instead of the per-token loop's
+/// weight-descending `moe_topk` order -- the same mathematical sum, but a
+/// different floating-point addition order, which can differ by a few ULPs
+/// once a token has more than 2 selected experts (floating-point addition
+/// is commutative but not associative). Not a correctness bug, just the
+/// usual floating-point reordering already implicit everywhere else in this
+/// codebase's own `rayon`-chunked reductions -- see this function's own
+/// test for a tolerance-based (not bit-exact) check against that naive
+/// per-token loop. Grouping is most valuable as the batch grows, e.g. under
+/// `--continuous-batching`; a single-token decode step has nothing to group
+/// and runs through the exact same code, just with every expert touched by
+/// at most one token.
+#[allow(clippy::too_many_arguments)]
+fn moe_dispatch_grouped_by_expert(
+    h: &[f32],
+    total_tn: usize,
+    d: usize,
+    router_logits: &[f32],
+    num_experts: usize,
+    num_experts_per_tok: usize,
+    norm_topk_prob: bool,
+    mut apply_expert: impl FnMut(usize, &[f32], usize) -> Vec<f32>,
+) -> Vec<f32> {
+    let mut assignments: Vec<Vec<(usize, f32)>> = vec![Vec::new(); num_experts];
+    for t in 0..total_tn {
+        let logits_t = &router_logits[t * num_experts..(t + 1) * num_experts];
+        for (expert_idx, weight) in moe_topk(logits_t, num_experts_per_tok, norm_topk_prob) {
+            assignments[expert_idx].push((t, weight));
+        }
+    }
+
+    let mut out = vec![0f32; total_tn * d];
+    for (expert_idx, tokens) in assignments.into_iter().enumerate() {
+        if tokens.is_empty() {
+            continue;
+        }
+        let mut gathered = vec![0f32; tokens.len() * d];
+        for (row, &(t, _)) in tokens.iter().enumerate() {
+            gathered[row * d..(row + 1) * d].copy_from_slice(&h[t * d..(t + 1) * d]);
+        }
+        let expert_out = apply_expert(expert_idx, &gathered, tokens.len());
+        for (row, &(t, weight)) in tokens.iter().enumerate() {
+            for i in 0..d {
+                out[t * d + i] += weight * expert_out[row * d + i];
+            }
+        }
+    }
+    out
+}
+
 impl Qwen3Model {
     /// Loads model and tokenizer from a folder downloaded from Hugging
     /// Face (e.g. `Qwen/Qwen3-0.6B`, ungated). `max_ram_pct` caps how much
@@ -417,16 +486,17 @@ impl Qwen3Model {
     ///   item's own rows out of the concatenated q/k/v and copying the
     ///   result back into the concatenated attention-output buffer at the
     ///   same offset.
-    /// - **MoE routing** (`Mlp::Moe`): already per-token, not per-batch,
-    ///   even for a single sequence (see this module's doc comment's
-    ///   "MoE" section -- different tokens route to different experts,
-    ///   so there's no shared weight matrix to batch against regardless
-    ///   of how many sequences contributed those tokens). Concatenating
-    ///   items still helps here, just differently: it's one call to
-    ///   `forward_batch` (and so one pass over `self.layers`) processing
-    ///   every item's tokens, instead of one call to `forward` per item --
-    ///   fewer small per-token expert matmuls' *scheduling* overhead, not
-    ///   fewer matmuls themselves.
+    /// - **MoE routing** (`Mlp::Moe`): each token picks its own top-k
+    ///   experts, so which rows feed which expert's `swiglu` call isn't
+    ///   known until every token's router logits and top-k choice are
+    ///   computed -- unlike every other per-layer op here, which batches
+    ///   unconditionally because every row always takes the same path.
+    ///   The MoE branch below batches what it can up front (router
+    ///   logits, one matmul over every token) and then groups tokens by
+    ///   selected expert so each expert's `swiglu` still runs once per
+    ///   batch instead of once per token (issue #99) -- concatenating
+    ///   items helps this grouping too, since more tokens in one batch
+    ///   means more chances several of them share an expert.
     pub fn forward_batch(&self, items: &mut [BatchItem]) -> Vec<Vec<f32>> {
         let d = self.cfg.d;
         let heads = self.cfg.heads;
@@ -547,10 +617,13 @@ impl Qwen3Model {
 
             // MLP block (pre-norm + residual): SwiGLU, silu(gate) * up --
             // either one dense MLP over every item's rows concatenated, or
-            // (MoE) each token across every item routed independently to
-            // its own top-k experts (see this method's and this module's
-            // doc comments for why MoE can't batch across tokens the way
-            // the dense path batches across rows).
+            // (MoE) every token's own top-k experts, grouped by expert
+            // across the whole batch so each expert's swiglu runs once
+            // over every token routed to it instead of once per
+            // (token, expert) pair (issue #99 -- see
+            // `moe_dispatch_grouped_by_expert`'s own doc comment for why
+            // this is mathematically identical to the naive per-token loop
+            // it replaces, modulo the usual floating-point reordering).
             let ln2_w = self.tensor(&layer.ln2_w);
             let h = rmsnorm(&x, total_tn, d, &ln2_w, self.cfg.eps, false);
             let down = match &layer.mlp {
@@ -558,18 +631,15 @@ impl Qwen3Model {
                 Mlp::Moe { router_w, experts } => {
                     let moe = self.cfg.moe.as_ref().expect("Mlp::Moe layer without a MoeConfig -- load()'s own invariant");
                     let router_w_view = self.tensor(router_w);
-                    let mut out = vec![0f32; total_tn * d];
-                    for t in 0..total_tn {
-                        let h_t = &h[t * d..(t + 1) * d];
-                        let router_logits = self.matmul.matmul_wt_cached(h_t, router_w, &router_w_view, 1, d, experts.len());
-                        for (expert_idx, weight) in moe_topk(&router_logits, moe.num_experts_per_tok, moe.norm_topk_prob) {
-                            let expert_out = self.swiglu(h_t, 1, d, moe.moe_ff, &experts[expert_idx]);
-                            for i in 0..d {
-                                out[t * d + i] += weight * expert_out[i];
-                            }
-                        }
-                    }
-                    out
+                    // Router logits are row-independent (same weight
+                    // matrix for every token), same reasoning as every
+                    // other projection in this file -- one batched call
+                    // over every token instead of one call per token.
+                    let router_logits = self.matmul.matmul_wt_cached(&h, router_w, &router_w_view, total_tn, d, experts.len());
+                    drop(router_w_view);
+                    moe_dispatch_grouped_by_expert(&h, total_tn, d, &router_logits, experts.len(), moe.num_experts_per_tok, moe.norm_topk_prob, |expert_idx, gathered, rows| {
+                        self.swiglu(gathered, rows, d, moe.moe_ff, &experts[expert_idx])
+                    })
                 }
             };
             add_in_place(&mut x, &down);
@@ -599,6 +669,67 @@ impl Qwen3Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Row-independent, expert-dependent, and deliberately not just a
+    /// scale, so a gather/scatter indexing bug in
+    /// `moe_dispatch_grouped_by_expert` would show up as a mismatch
+    /// instead of accidentally cancelling out. Stands in for "run this
+    /// expert's real SwiGLU" in
+    /// `moe_dispatch_grouped_by_expert_matches_naive_per_token_dispatch`
+    /// below -- the property under test is the dispatch/gather/scatter
+    /// bookkeeping, not SwiGLU's own math (already covered elsewhere by
+    /// `ops::tests`).
+    fn synthetic_expert_transform(expert_idx: usize, gathered: &[f32], rows: usize, d: usize) -> Vec<f32> {
+        let scale = expert_idx as f32 + 1.0;
+        (0..rows * d).map(|i| gathered[i] * scale + (i % d) as f32 * 0.1).collect()
+    }
+
+    /// Issue #99's core correctness property: grouping tokens by selected
+    /// expert must give each token the same MoE output (modulo the
+    /// floating-point reordering `moe_dispatch_grouped_by_expert`'s own doc
+    /// comment explains) as the naive per-token loop it replaces -- fast
+    /// and synthetic, no real checkpoint needed, since
+    /// `moe_dispatch_grouped_by_expert` only takes plain data and a
+    /// closure. `num_experts_per_tok = 3` (more than 2) is deliberate: it's
+    /// exactly the case where summation order changes (floating-point
+    /// addition is commutative but not associative), which is also why
+    /// this compares with a tolerance instead of exact equality.
+    #[test]
+    fn moe_dispatch_grouped_by_expert_matches_naive_per_token_dispatch() {
+        let total_tn = 7;
+        let d = 4;
+        let num_experts = 5;
+        let num_experts_per_tok = 3;
+        let norm_topk_prob = true;
+
+        // Deterministic, not random -- same reasoning as `ops::tests`'
+        // `moe_topk` fixtures: reproducible without needing a seeded RNG.
+        let h: Vec<f32> = (0..total_tn * d).map(|i| ((i % 13) as f32) * 0.37 - 2.0).collect();
+        let router_logits: Vec<f32> = (0..total_tn * num_experts).map(|i| ((i * 7 % 11) as f32) * 0.53 - 2.5).collect();
+
+        let grouped = moe_dispatch_grouped_by_expert(&h, total_tn, d, &router_logits, num_experts, num_experts_per_tok, norm_topk_prob, |e, g, r| {
+            synthetic_expert_transform(e, g, r, d)
+        });
+
+        // Naive reference: exactly the per-token loop issue #99 replaced,
+        // calling the very same expert transform one token at a time.
+        let mut naive = vec![0f32; total_tn * d];
+        for t in 0..total_tn {
+            let logits_t = &router_logits[t * num_experts..(t + 1) * num_experts];
+            for (expert_idx, weight) in moe_topk(logits_t, num_experts_per_tok, norm_topk_prob) {
+                let h_t = &h[t * d..(t + 1) * d];
+                let expert_out = synthetic_expert_transform(expert_idx, h_t, 1, d);
+                for i in 0..d {
+                    naive[t * d + i] += weight * expert_out[i];
+                }
+            }
+        }
+
+        assert_eq!(grouped.len(), naive.len());
+        for (g, n) in grouped.iter().zip(naive.iter()) {
+            assert!((g - n).abs() < 1e-4, "mismatch: grouped={g} naive={n}");
+        }
+    }
 
     /// Requires `models/Qwen3-0.6B` (see `scripts/fetch_hf_model.py` --
     /// ungated, no token needed), not committed to the repo, so this test
