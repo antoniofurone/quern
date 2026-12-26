@@ -662,10 +662,15 @@ pre-existing dispatch-heuristic mismatch in `ops.rs`'s `matmul`/
 expose — when `--threads` exceeds the batch size, every matmul call
 pays for `t` separate rayon dispatches instead of one, which measured
 as *catastrophically* slower (`--threads 12`: 58–62s vs. 25s at
-`--threads 6`, same 6-way load — see
-`docs/benchmarks/continuous-batching.md`'s "Follow-up: issue #90" for
-the full numbers). The fix itself is tracked separately (issue #92) —
-until it lands, `--continuous-batching` is opt-in, default off, and
+`--threads 6`, same 6-way load). Issue #92 fixed it (`matmul`/
+`matmul_wt` now branch on `t > 1` instead of `t >= threads`) and
+re-measured, not assumed, that it worked: `--threads 12` improved from
+~60s to 36.19s, roughly 1.6–1.7x faster. But the overall conclusion
+didn't flip — `--continuous-batching` is still slower than plain
+`--max-concurrent` at every `--threads` value tested, just no longer
+*catastrophically* so at any of them (see
+`docs/benchmarks/continuous-batching.md`'s "Follow-up: issue #92" for
+every number). `--continuous-batching` stays opt-in, default off, and
 this README isn't recommending it. Without it, measured directly on
 `Qwen3-0.6B`/`--threads 2`: 3 requests one at a time
 (`--max-concurrent 1`) took ~14.2s total (~4.3–5.4s each, full CPU share);
@@ -775,8 +780,12 @@ cause: the gap barely moved. Issue #90 then found the actual cause by
 instrumenting the code instead of guessing again: a pre-existing
 dispatch-heuristic mismatch in `matmul`/`matmul_wt` themselves, exposed
 by batching's `t == batch_size` calls landing in a regime that
-heuristic was never exercised against before — the fix is its own
-follow-up, issue #92. What's still genuinely ahead: prefix/prompt
+heuristic was never exercised against before. Issue #92 fixed it and
+re-measured the fix rather than assuming it worked: the worst-case
+configuration improved ~1.6–1.7x, but `--continuous-batching` is still
+slower than plain `--max-concurrent` at every `--threads` value tested
+— a genuine, fixed bug, not the whole explanation for why batching
+doesn't pay off here yet. What's still genuinely ahead: prefix/prompt
 caching across requests (issue #21). A scripted
 correctness/behavior test battery for qualifying any of this on real
 checkpoints and rented/company hardware, not just one-off manual runs, is
