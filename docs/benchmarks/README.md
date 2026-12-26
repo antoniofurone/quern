@@ -176,6 +176,18 @@ exactly this distinction).
   ~2.3x for its GPU-dispatched tensors specifically, while categories
   with no GPU path at all (`embed`, `mlp_norm`) were correctly
   unaffected. Total RAM misses/step: 1,587→672, ~2.4x fewer.
+- `embed-row-only-decode.md` — issue #112's fix: the embedding lookup
+  now reads/decodes just the one row a token actually needs
+  (`SafeTensors::get_f32_row`, bypassing `ModelWeights::Cached`'s
+  whole-tensor cache entirely) instead of the whole embedding matrix.
+  **Built and locally verified** (three new tests, including one that
+  asserts the RAM cache registers zero hits/misses for a row read; the
+  full real-model battery; clippy — actually *improved* the warning
+  baseline by 1, fixing two pre-existing lints in code this patch
+  already touched). No dedicated real-hardware re-profile: #106's own
+  run already measured `embed`'s remaining cost (~630ms/step) closely
+  enough that this fix's effect is implied by those numbers rather
+  than needing a fresh cloud run to re-confirm from scratch.
 - `raw/` — the unedited log output `run_gpu_qualification.sh` downloads
   from each run, one file per run, timestamped and tagged by provider in
   the name (`-runpod-`, or `-gcp-`/untagged for the two kept for future

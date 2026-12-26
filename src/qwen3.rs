@@ -418,6 +418,16 @@ impl Qwen3Model {
         self.tensors.get_f32_view(name).unwrap_or_else(|e| panic!("tensore '{name}' risolto a load() ma non a forward(): {e}"))
     }
 
+    /// Resolves just one `row_len`-wide row of a weight tensor (issue
+    /// #112) -- same panic contract as [`Qwen3Model::tensor`], since
+    /// `name`/`row`/`row_len` are all under this module's own control
+    /// (never user input), not a resource that can validly be absent.
+    fn tensor_row(&self, name: &str, row: usize, row_len: usize) -> TensorView<'_> {
+        self.tensors
+            .get_f32_row(name, row, row_len)
+            .unwrap_or_else(|e| panic!("riga {row} di '{name}' risolta a load() ma non a forward(): {e}"))
+    }
+
     /// Creates an empty KV cache, one entry per layer, for a new sequence.
     pub fn new_cache(&self) -> KvCache {
         KvCache { layers: (0..self.cfg.layers).map(|_| LayerCache { k: Vec::new(), v: Vec::new() }).collect() }
@@ -638,14 +648,18 @@ impl Qwen3Model {
 
         let embed_start = Instant::now();
         let (embed_gm0, embed_gb0, embed_rm0, embed_rb0) = cache_snapshot(&self.matmul, &self.tensors);
-        let embed = self.tensor("model.embed_tokens.weight");
+        // Issue #112: only the current token's own row is ever read out
+        // of the embedding matrix -- `tensor_row` decodes/reads just that
+        // row's bytes, instead of `tensor`'s whole-matrix fetch (and,
+        // for a BF16 model, a whole-matrix RAM-cache entry) for a single
+        // row's worth of real use.
         let mut x = vec![0f32; total_tn * d];
         for (item, &off) in items.iter().zip(&offsets) {
             for (i, &tok) in item.new_toks.iter().enumerate() {
-                x[(off + i) * d..(off + i + 1) * d].copy_from_slice(&embed[tok * d..(tok + 1) * d]);
+                let row = self.tensor_row("model.embed_tokens.weight", tok, d);
+                x[(off + i) * d..(off + i + 1) * d].copy_from_slice(&row);
             }
         }
-        drop(embed);
         let embed_ms = embed_start.elapsed().as_secs_f64() * 1000.0;
         let (embed_gm1, embed_gb1, embed_rm1, embed_rb1) = cache_snapshot(&self.matmul, &self.tensors);
         let embed_gpu_miss = embed_gm1 - embed_gm0;
