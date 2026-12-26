@@ -168,6 +168,90 @@ before taking its own lock, and never holds both locks at once — so
 there's no fixed lock ordering between the two methods to get wrong,
 and therefore no deadlock risk regardless of which cache misses first.
 
+## Second real-hardware bug: the shared VRAM budget ratchets towards 100%
+
+The device-side widening kernel above *was* run on real hardware
+(RunPod, RTX 4090) once it was implemented, and the run confirmed the
+cuBLAS fix works -- zero `CUBLAS_STATUS_NOT_SUPPORTED` anywhere in the
+log -- but surfaced a second, different, also-real failure:
+`CUDA_ERROR_OUT_OF_MEMORY` 47,832 times over a 20-token generation,
+cascading almost the entire run to full CPU fallback
+(`decode_tokens_per_sec: 0.27`, worse than #106's own 0.32 on the same
+scenario, since by this point nearly every GPU call was failing and
+falling back).
+
+The root cause is a bug in `live_combined_budget_bytes` itself (the
+mechanism the previous section describes), found by re-deriving its
+math rather than by another cloud run: the formula was
+
+```
+budget = already_used_by_both + free_bytes * max_vram_pct / 100
+```
+
+which looks like "however much is already spent, plus `max_vram_pct`%
+of what's left" -- but as the two caches grow, `already_used_by_both`
+rises and `free_bytes` falls by roughly the same amount, and this
+formula *adds the former back on top of a fresh percentage of the
+latter* instead of letting the two cancel. Substituting
+`free_bytes ≈ total_bytes - already_used_by_both` makes the drift
+explicit:
+
+```
+budget ≈ already_used_by_both + pct * (total_bytes - already_used_by_both)
+        = already_used_by_both * (1 - pct) + pct * total_bytes
+```
+
+With `pct = 0.8`, the ceiling creeps from `0.8 * total_bytes` (caches
+empty) towards `total_bytes` itself (caches full) as `already_used_by_both`
+grows -- a self-reinforcing ratchet, not a stable cap. This bug didn't
+exist before #111: #96/#97's single cache computed its budget *once*,
+at construction, and never recomputed it live, so it could never
+ratchet; the live recomputation #111 introduced to let two caches
+share one budget is exactly where this crept in.
+
+The real run's own numbers confirm it precisely. At startup, with
+23,224 MiB free out of 23,651 MiB total, the one-time construction-time
+budget (computed the old way, from free alone) was 18,579 MiB -- a
+sane ~80% of free. But by the end of just the prefill step, the two
+caches' *cumulative* uploaded bytes had already reached 20,059,783,168
+(≈18.7 GiB) -- more than that entire starting budget -- and by the
+first decode step, 23,218,094,080 (≈21.6 GiB), **96.1% of the device's
+total 23,651 MiB capacity**, confirmed from the real run's own
+`forward_batch breakdown` log lines. From that point on `gpu_cache_misses`
+and `gpu_cache_miss_bytes` stayed exactly flat (6338 misses,
+23,218,094,080 bytes) for the remaining 18 decode steps: every further
+upload attempt -- on either cache, and the widening kernel's own
+scratch buffer -- failed outright, because there was no VRAM left to
+fail gracefully into; the formula's own ceiling had already let the
+caches consume essentially the whole device.
+
+The fix is the mathematically stable version of the same intent:
+
+```
+budget = (free_bytes + already_used_by_both) * max_vram_pct / 100
+```
+
+If nothing *other* than these two caches is allocating or freeing
+VRAM, `free_bytes + already_used_by_both` stays equal to the device's
+fixed total capacity (minus whatever fixed overhead existed before
+either cache touched anything) regardless of how large the caches
+grow, so the budget stays pinned at `max_vram_pct`% of that fixed
+figure instead of creeping upward. It still reacts the way #111
+actually wanted when something *else* changes how much VRAM is free --
+a concurrent request's own activation buffers, this issue's own
+widening-kernel scratch buffer, or another process on the same device
+-- because that shows up as `free_bytes` moving without
+`already_used_by_both` moving to compensate, which does change the sum.
+
+Pulled out into a small pure function, `combined_budget_bytes(free_bytes,
+already_used_by_both, max_vram_pct)`, specifically so the *math* is
+unit-tested without needing a real device: an empty-cache case (matches
+the one-time construction-time figure), a no-ratchet case (budget stays
+constant as usage grows and free shrinks in lockstep), a reacts-to-
+other-usage case (budget shrinks when something *outside* these two
+caches' own accounting takes VRAM), and a `max_vram_pct > 100` clamp
+case.
+
 ## The fix, concretely
 
 - `SafeTensors::get_bf16_bits`/`ModelWeights::get_bf16_bits`: returns a
@@ -211,6 +295,11 @@ and therefore no deadlock risk regardless of which cache misses first.
   threshold purely as a side effect (`Qwen3Model` holds a `Matmul`
   by value). Boxing keeps `Matmul`'s own size a pointer regardless of
   how large `GpuMatmul` grows, without touching `generate.rs` at all.
+- `GpuMatmul::live_combined_budget_bytes` now delegates its arithmetic
+  to the free function `combined_budget_bytes` (the fix for the second
+  real-hardware bug above), instead of computing
+  `already_used_by_both + free_bytes * pct / 100` inline.
+
 
 ## Verification
 
@@ -218,10 +307,13 @@ and therefore no deadlock risk regardless of which cache misses first.
   no-CUDA dev machine, confirming the `"nvrtc"` feature addition
   really does stay build-anywhere under `"dynamic-loading"` as
   expected, not just assumed from reading `cudarc`'s `build.rs`.
-- `cargo test --bin quern`: 143/143, unchanged by this rework (the
-  conversion-kernel work is entirely behind `#[cfg(feature = "gpu")]`).
-- `cargo test --bin quern --features gpu`: 150/150 (up from 149) — one
-  new GPU-only test,
+- `cargo test --bin quern`: 147/147 (up from 143) — the four new
+  `combined_budget_bytes` tests run even without the `gpu` feature,
+  since that function is deliberately kept unconditionally compiled
+  (only its real caller, `GpuMatmul`, needs a device).
+- `cargo test --bin quern --features gpu`: 154/154 (up from 149) —
+  the same four `combined_budget_bytes` tests, plus one new GPU-only
+  test,
   `bf16_to_f32_kernel_is_available_and_widens_bit_patterns_correctly`,
   which exercises `GpuMatmul::bf16_to_f32` directly (bypassing
   `matmul_wt_bf16_cached` entirely) against a non-block-size-aligned
@@ -253,21 +345,32 @@ and therefore no deadlock risk regardless of which cache misses first.
 
 ## Real-hardware verification
 
-The first attempt above (raw `cublasGemmEx` FFI) *was* run on real
-hardware and is exactly what surfaced the `CUBLAS_STATUS_NOT_SUPPORTED`
-failure this document now explains — so "real-hardware verification"
-for *that* approach is done, and conclusively negative. The rework
-(device-side widening kernel) has not yet been run on real hardware —
-only locally, where every GPU-only test (including the new kernel
-correctness test) skips gracefully for lack of a CUDA device. A RunPod
-run against `Qwen3-30B-A3B`, repeating the same scenario as the first
-attempt's own run, would confirm: the BF16 `gemmEx` failure and its
-OOM/VRAM-pressure cascade are genuinely gone (zero `CUBLAS_STATUS_NOT_SUPPORTED`
-and zero BF16-cache-related `CUDA_ERROR_OUT_OF_MEMORY` in the log,
-where the first attempt had 24,332 and 7,203 respectively), correctness
-(generated text identical to the `f32`-only path, same prompt/seed),
-the actual cache-miss rate this path now avoids a *host* decode for
-(expected close to #103's own measured 38%, the complement of its 62%
-GPU-hit rate — now paid for by a GPU-side kernel launch instead), and
-whether the per-tensor VRAM reduction measurably changes eviction
-pressure against the same scenario #84 first found saturating.
+Two real-hardware runs so far (RunPod, RTX 4090, Qwen3-30B-A3B), both
+conclusive, neither yet a clean pass.
+
+Run 1 (raw cublasGemmEx FFI, the first attempt above): confirmed
+CUBLAS_STATUS_NOT_SUPPORTED (24,332 occurrences), the finding that led
+to the device-side widening kernel.
+
+Run 2 (the widening kernel, before the budget-ratchet fix above):
+confirmed the cuBLAS fix itself works (zero CUBLAS_STATUS_NOT_SUPPORTED
+anywhere in the log), but surfaced the second bug this document now
+explains: CUDA_ERROR_OUT_OF_MEMORY 47,832 times, the two caches'
+cumulative uploaded bytes reaching 96.1% of the device's total VRAM by
+the first decode step, and the run degrading to
+decode_tokens_per_sec=0.27 (full CPU fallback for almost everything,
+worse than #106's own 0.32 on the same scenario).
+
+Run 3, verifying the budget-ratchet fix itself, has not happened yet,
+only local verification so far (build, tests, clippy, the real-model
+battery above), same caveat as before: every GPU-only test, including
+the four new combined_budget_bytes ones, is pure arithmetic and runs
+without a device, so none of them can by themselves confirm what a
+real device's mem_get_info actually reports once the fix is live. A
+third RunPod run, repeating the same scenario, would confirm:
+CUDA_ERROR_OUT_OF_MEMORY is gone or at least no longer dominates the
+run, the two caches' combined resident VRAM stays near the intended
+80%-of-free ceiling instead of climbing towards 100%, correctness
+(generated text identical to the f32-only path, same prompt/seed), and
+whatever decode throughput results once both the cuBLAS fix and the
+budget fix are actually in effect together for the first time.

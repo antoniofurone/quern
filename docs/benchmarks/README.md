@@ -201,13 +201,24 @@ exactly this distinction).
   pressure the user spotted on the RunPod console) — cuBLAS's own
   BF16 support requires both input operands to share the type, which
   research confirmed from multiple independent sources. The device-side
-  widening kernel above is the fix that followed from that finding; it
-  has been **built and locally verified** (1 new GPU-only test beyond
-  the pre-existing three, clippy confirmed unchanged from `main`'s own
-  current baseline) but not yet run on real hardware. Scoped to the
-  single-call GPU path only (q/k/v/o, router, `lm_head`, `swiglu`'s
-  three calls) — the batched MoE expert-matmul path is split off into
-  issue #116. Real-hardware verification (RunPod) still pending.
+  widening kernel above is the fix that followed from that finding.
+  Run on real hardware, it confirmed the cuBLAS fix itself works (zero
+  `CUBLAS_STATUS_NOT_SUPPORTED`), but surfaced a *second* real bug:
+  `CUDA_ERROR_OUT_OF_MEMORY` 47,832 times, from a ratchet in the
+  shared-VRAM-budget formula #111 itself introduced, found by
+  re-deriving the math rather than another cloud run: `already_used_by_both
+  + free_bytes * pct / 100` drifts the effective VRAM ceiling from
+  `pct`% of total towards *all* of it as the two caches grow, instead
+  of staying pinned; the fix, `(free_bytes + already_used_by_both) *
+  pct / 100`, is stable under the caches' own growth but still reacts
+  to everything else that changes how much VRAM is free. **Locally
+  verified** (4 new unit tests for the corrected formula, runnable
+  without a device; 1 new GPU-only kernel test; clippy confirmed
+  unchanged from `main`'s own current baseline) but a third real-
+  hardware run, verifying this specific fix, is still pending. Scoped
+  to the single-call GPU path only (q/k/v/o, router, `lm_head`,
+  `swiglu`'s three calls); the batched MoE expert-matmul path is
+  split off into issue #116.
 - `raw/` — the unedited log output `run_gpu_qualification.sh` downloads
   from each run, one file per run, timestamped and tagged by provider in
   the name (`-runpod-`, or `-gcp-`/untagged for the two kept for future

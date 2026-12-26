@@ -222,6 +222,19 @@ pub fn available() -> bool {
     }
 }
 
+/// The pure arithmetic behind [`GpuMatmul::live_combined_budget_bytes`],
+/// pulled out so it's testable without a real device -- see that
+/// method's own doc comment for why this exact formula (and not the
+/// simpler-looking `already_used_by_both + free_bytes * pct / 100`) is
+/// the one that doesn't ratchet towards 100% of VRAM as the caches grow.
+/// `GpuMatmul` (its only real caller) only exists under the `gpu`
+/// feature, but this stays unconditionally compiled so the tests below
+/// exercise the actual formula even in a no-GPU `cargo test`.
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+fn combined_budget_bytes(free_bytes: u64, already_used_by_both: u64, max_vram_pct: u8) -> u64 {
+    (free_bytes + already_used_by_both) * max_vram_pct.min(100) as u64 / 100
+}
+
 /// Per-model GPU/CPU matmul dispatcher (issue #77) -- the one thing a
 /// model's forward pass needs to hold and call instead of
 /// `ops::matmul_wt` directly to pick up GPU offload, without a
@@ -644,12 +657,36 @@ impl GpuMatmul {
     ///
     /// `already_used_by_both` is however many bytes the caller's own
     /// `used_bytes()` plus the *other* cache's `used_bytes()` already
-    /// account for -- added back on top of the live free-VRAM figure,
-    /// since the driver's own `mem_get_info` already counts that memory
-    /// as *not* free (it's genuinely resident device memory), and this
-    /// function's whole point is "how much, in total, may both caches
-    /// use" -- not "how much more is there in addition to what's
-    /// already spent", which `free_bytes` alone would answer.
+    /// account for.
+    ///
+    /// The budget is `max_vram_pct` of "however much VRAM this process
+    /// could have in total if neither cache had grown" --
+    /// `free_bytes + already_used_by_both` -- not `already_used_by_both
+    /// + max_vram_pct% of free_bytes` (an earlier, buggy version of this
+    /// function). That earlier formula ratchets: as the caches grow,
+    /// `already_used_by_both` rises and `free_bytes` falls by roughly the
+    /// same amount, but the formula *adds* the former to a fresh
+    /// `max_vram_pct%` of the latter instead of letting the two cancel,
+    /// so the effective ceiling drifts from `max_vram_pct%` of total VRAM
+    /// (when the caches are empty) towards *all* of it (as they grow) --
+    /// confirmed on real hardware in issue #111's second qualification
+    /// run, where the two caches' combined resident bytes climbed to
+    /// ~96% of the device's total VRAM before every further upload
+    /// started failing with `CUDA_ERROR_OUT_OF_MEMORY`.
+    ///
+    /// This version is stable under the caches' own growth: if nothing
+    /// *else* on the device is allocating or freeing memory,
+    /// `free_bytes + already_used_by_both` stays equal to the device's
+    /// total capacity (minus whatever fixed overhead existed before
+    /// either cache touched anything) regardless of how large the caches
+    /// grow, so the budget stays pinned at `max_vram_pct%` of that fixed
+    /// figure rather than creeping upward. It still reacts the way #111
+    /// wanted it to when something *other* than these two caches changes
+    /// how much VRAM is free -- a concurrent request's activation
+    /// buffers, this call's own scratch buffer (issue #111's BF16->F32
+    /// widening kernel), or another process on the same device -- because
+    /// that shows up as `free_bytes` moving without `already_used_by_both`
+    /// moving to compensate, which does change the sum.
     ///
     /// On a `mem_get_info` query failure, falls back to
     /// `already_used_by_both` alone -- refusing any *further* growth
@@ -657,7 +694,7 @@ impl GpuMatmul {
     /// pass over a diagnostic-only VRAM query.
     fn live_combined_budget_bytes(&self, already_used_by_both: u64) -> u64 {
         match self.ctx.mem_get_info() {
-            Ok((free_bytes, _total_bytes)) => already_used_by_both + free_bytes as u64 * self.max_vram_pct.min(100) as u64 / 100,
+            Ok((free_bytes, _total_bytes)) => combined_budget_bytes(free_bytes as u64, already_used_by_both, self.max_vram_pct),
             Err(_) => already_used_by_both,
         }
     }
@@ -1107,6 +1144,58 @@ mod tests {
     fn available_is_false_without_the_gpu_feature() {
         #[cfg(not(feature = "gpu"))]
         assert!(!available());
+    }
+
+    /// An empty cache (`already_used_by_both = 0`) should get exactly
+    /// `max_vram_pct%` of whatever's free -- the same figure
+    /// `GpuMatmul::new`'s own one-time startup budget computes, since at
+    /// that point the caches are equally empty.
+    #[test]
+    fn combined_budget_bytes_on_an_empty_cache_is_pct_of_free() {
+        let total = 24_000_000_000u64;
+        assert_eq!(combined_budget_bytes(total, 0, 80), total * 80 / 100);
+    }
+
+    /// The property the earlier, buggy formula lacked: as the two
+    /// caches' own tracked usage grows while nothing else on the device
+    /// changes (so `free_bytes` shrinks by exactly as much as
+    /// `already_used_by_both` grows), the budget must stay constant, not
+    /// climb towards the device's full capacity.
+    #[test]
+    fn combined_budget_bytes_does_not_ratchet_as_the_caches_grow() {
+        let total = 24_000_000_000u64;
+        let empty_budget = combined_budget_bytes(total, 0, 80);
+        for used in [1_000_000_000u64, 10_000_000_000, 19_000_000_000, 23_999_999_999] {
+            let free = total - used;
+            assert_eq!(
+                combined_budget_bytes(free, used, 80),
+                empty_budget,
+                "budget drifted at used={used} (free={free})"
+            );
+        }
+    }
+
+    /// The reactivity #111 actually wanted: if some *other* consumer on
+    /// the same device (another process, a concurrent request's own
+    /// scratch buffers) takes VRAM without either cache's own
+    /// `used_bytes()` reflecting it, the shared budget must shrink in
+    /// response, not stay pinned at the device's original full capacity.
+    #[test]
+    fn combined_budget_bytes_shrinks_when_something_else_uses_vram() {
+        let total = 24_000_000_000u64;
+        let baseline = combined_budget_bytes(total, 0, 80);
+        let other_process_bytes = 4_000_000_000u64;
+        let shrunk = combined_budget_bytes(total - other_process_bytes, 0, 80);
+        assert!(shrunk < baseline);
+        assert_eq!(shrunk, (total - other_process_bytes) * 80 / 100);
+    }
+
+    /// `max_vram_pct` over 100 must still behave as a hard cap at the
+    /// full combined total, not overflow or exceed it.
+    #[test]
+    fn combined_budget_bytes_clamps_pct_over_100() {
+        let total = 24_000_000_000u64;
+        assert_eq!(combined_budget_bytes(total, 0, 150), combined_budget_bytes(total, 0, 100));
     }
 
     /// `Matmul::new(true)` must still produce a *working* dispatcher on
