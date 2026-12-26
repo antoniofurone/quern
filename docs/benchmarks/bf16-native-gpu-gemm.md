@@ -252,6 +252,55 @@ other-usage case (budget shrinks when something *outside* these two
 caches' own accounting takes VRAM), and a `max_vram_pct > 100` clamp
 case.
 
+## Third real-hardware bug: each cache applied the combined ceiling as its own
+
+The ratchet fix above was run on real hardware (RunPod, RTX 4090,
+Qwen3-30B-A3B) and the ratchet itself was gone, but
+CUDA_ERROR_OUT_OF_MEMORY was still there, 42,188 times, barely fewer
+than the 47,832 the ratchet bug itself produced, and the run still
+degraded to decode_tokens_per_sec=0.3.
+
+The fix above corrected live_combined_budget_bytes's own arithmetic:
+what it returns is now a stable figure, pinned at max_vram_pct% of the
+device's real total capacity rather than drifting towards all of it.
+But a second, independent bug sat one level up, in how its return
+value was used: cached_upload/cached_upload_bf16 each called
+cache.set_budget_bytes(combined_budget) on their own cache with that
+combined figure unchanged, and BoundedCache::insert_if_idle only ever
+compares that cache's own used_bytes() against whatever
+set_budget_bytes gave it, with no idea the other cache exists. Handing
+a cache the combined ceiling as if it were its own lets that cache
+alone grow to the entire shared allowance, independently of whatever
+the other cache already holds, so the F32 cache could grow to
+max_vram_pct% of total on its own, and the BF16 cache could also grow
+to max_vram_pct% of total on its own, summing to as much as 2 times
+max_vram_pct% of total VRAM, not bounded by max_vram_pct% at all. The
+real run's own numbers confirm it: cumulative bytes uploaded across
+the run reached 27,628,404,736 (about 25.7 GiB) against a device with
+only 25,252 MiB (about 24.7 GiB) of total VRAM -- more was uploaded
+over the run than the device could hold at all, let alone within the
+intended 80% ceiling.
+
+The fix is the missing subtraction: each cache's own budget is the
+combined ceiling minus whatever the other cache already holds, not the
+combined ceiling itself --
+cache.set_budget_bytes(combined_budget.saturating_sub(other_cache_used))
+in both cached_upload and cached_upload_bf16. This is exactly what
+#111's own design intended from the start (the module doc comment
+already described "how much, in total, may both caches use" as the
+goal); the bug was in the two call sites applying that shared total
+without ever subtracting the other cache's share back out of it, not
+in the budget formula itself. Fixing the ratchet first, on its own,
+improved nothing here, since the two bugs are independent and either
+alone is enough to blow the VRAM budget.
+
+Guarded with a new assertion in the existing
+f32_and_bf16_weight_caches_share_one_live_vram_budget GPU-only test
+(previously it only checked that each cache recorded its own upload,
+never that the two caches' budgets were related to each other at all)
+and a new test-only BoundedCache::budget_bytes() getter to make that
+assertion possible.
+
 ## The fix, concretely
 
 - `SafeTensors::get_bf16_bits`/`ModelWeights::get_bf16_bits`: returns a
@@ -307,13 +356,17 @@ case.
   no-CUDA dev machine, confirming the `"nvrtc"` feature addition
   really does stay build-anywhere under `"dynamic-loading"` as
   expected, not just assumed from reading `cudarc`'s `build.rs`.
-- `cargo test --bin quern`: 147/147 (up from 143) — the four new
-  `combined_budget_bytes` tests run even without the `gpu` feature,
-  since that function is deliberately kept unconditionally compiled
-  (only its real caller, `GpuMatmul`, needs a device).
-- `cargo test --bin quern --features gpu`: 154/154 (up from 149) —
-  the same four `combined_budget_bytes` tests, plus one new GPU-only
-  test,
+- `cargo test --bin quern`: 147/147, unchanged by the double-booking
+  fix (it's entirely behind `#[cfg(feature = "gpu")]`) — the four
+  `combined_budget_bytes` tests from the ratchet fix still run even
+  without the `gpu` feature, since that function is deliberately kept
+  unconditionally compiled (only its real caller, `GpuMatmul`, needs a
+  device).
+- `cargo test --bin quern --features gpu`: 154/154, unchanged count —
+  the double-booking fix's own regression guard is a new assertion
+  inside the *existing*
+  `f32_and_bf16_weight_caches_share_one_live_vram_budget` test, not a
+  new test function, plus one new GPU-only test,
   `bf16_to_f32_kernel_is_available_and_widens_bit_patterns_correctly`,
   which exercises `GpuMatmul::bf16_to_f32` directly (bypassing
   `matmul_wt_bf16_cached` entirely) against a non-block-size-aligned
@@ -345,8 +398,8 @@ case.
 
 ## Real-hardware verification
 
-Two real-hardware runs so far (RunPod, RTX 4090, Qwen3-30B-A3B), both
-conclusive, neither yet a clean pass.
+Three real-hardware runs so far (RunPod, RTX 4090, Qwen3-30B-A3B), all
+conclusive, none yet a clean pass.
 
 Run 1 (raw cublasGemmEx FFI, the first attempt above): confirmed
 CUBLAS_STATUS_NOT_SUPPORTED (24,332 occurrences), the finding that led
@@ -361,16 +414,18 @@ the first decode step, and the run degrading to
 decode_tokens_per_sec=0.27 (full CPU fallback for almost everything,
 worse than #106's own 0.32 on the same scenario).
 
-Run 3, verifying the budget-ratchet fix itself, has not happened yet,
+Run 3 (the ratchet fix, before the double-booking fix above): the
+ratchet itself was gone, but CUDA_ERROR_OUT_OF_MEMORY was still there,
+42,188 times, and the run still degraded to decode_tokens_per_sec=0.3,
+the finding that led to the double-booking fix above.
+
+Run 4, verifying the double-booking fix itself, has not happened yet,
 only local verification so far (build, tests, clippy, the real-model
-battery above), same caveat as before: every GPU-only test, including
-the four new combined_budget_bytes ones, is pure arithmetic and runs
-without a device, so none of them can by themselves confirm what a
-real device's mem_get_info actually reports once the fix is live. A
-third RunPod run, repeating the same scenario, would confirm:
-CUDA_ERROR_OUT_OF_MEMORY is gone or at least no longer dominates the
-run, the two caches' combined resident VRAM stays near the intended
-80%-of-free ceiling instead of climbing towards 100%, correctness
-(generated text identical to the f32-only path, same prompt/seed), and
-whatever decode throughput results once both the cuBLAS fix and the
-budget fix are actually in effect together for the first time.
+battery above). A fourth RunPod run, repeating the same scenario,
+would confirm: CUDA_ERROR_OUT_OF_MEMORY is gone or at least no longer
+dominates the run, the two caches' combined resident VRAM stays near
+the intended 80%-of-free ceiling instead of exceeding the device's
+total capacity, correctness (generated text identical to the
+f32-only path, same prompt/seed), and whatever decode throughput
+results once all three fixes (cuBLAS, ratchet, double-booking) are
+actually in effect together for the first time.

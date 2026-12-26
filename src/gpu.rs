@@ -833,8 +833,17 @@ impl GpuMatmul {
             // perspective (it *did* decode/upload `w`), already counted.
             return Ok(cached);
         }
-        let budget = self.live_combined_budget_bytes(cache.used_bytes() + bf16_used);
-        cache.set_budget_bytes(budget);
+        let combined_budget = self.live_combined_budget_bytes(cache.used_bytes() + bf16_used);
+        // `combined_budget` is how much *both* caches together may hold,
+        // not this cache's own ceiling. `insert_if_idle` below only ever
+        // looks at *this* cache's own `used_bytes()` against whatever
+        // `set_budget_bytes` gives it, so handing it `combined_budget`
+        // directly would let this cache alone grow to the *entire* shared
+        // allowance regardless of how much `weight_cache_bf16` already
+        // holds, summing to as much as twice the intended ceiling.
+        // Subtracting what the other cache already holds turns that
+        // shared ceiling into this cache's own.
+        cache.set_budget_bytes(combined_budget.saturating_sub(bf16_used));
         cache.insert_if_idle(key.to_string(), Arc::clone(&uploaded), bytes, |v| Arc::strong_count(v) <= 1);
         Ok(uploaded)
     }
@@ -869,8 +878,12 @@ impl GpuMatmul {
         if let Some(cached) = cache.get(key) {
             return Ok(cached);
         }
-        let budget = self.live_combined_budget_bytes(cache.used_bytes() + f32_used);
-        cache.set_budget_bytes(budget);
+        let combined_budget = self.live_combined_budget_bytes(cache.used_bytes() + f32_used);
+        // Same reasoning as `cached_upload`'s own mirror-image line above:
+        // `combined_budget` bounds the two caches *together*, so this
+        // cache's own ceiling is that figure minus whatever the other
+        // cache already holds, not the combined figure itself.
+        cache.set_budget_bytes(combined_budget.saturating_sub(f32_used));
         cache.insert_if_idle(key.to_string(), Arc::clone(&uploaded), bytes, |v| Arc::strong_count(v) <= 1);
         Ok(uploaded)
     }
@@ -1449,5 +1462,9 @@ mod tests {
         assert!(bf16_used > 0, "the bf16 cache should have recorded its own upload");
         assert_eq!(bf16_used, (m * n * std::mem::size_of::<u16>()) as u64, "the bf16 cache's own entry should cost half as many bytes as the same-shaped f32 one");
         assert_eq!(f32_used, (m * n * std::mem::size_of::<f32>()) as u64);
+
+        let f32_budget = gpu.weight_cache.lock().unwrap().budget_bytes();
+        let bf16_budget = gpu.weight_cache_bf16.lock().unwrap().budget_bytes();
+        assert_eq!(f32_budget, bf16_budget + f32_used, "the bf16 cache's own ceiling must already have the f32 cache's usage subtracted out of the same shared total the f32 cache's own ceiling was computed from -- otherwise each cache could grow to the full shared allowance independently, summing to twice the intended VRAM ceiling (the real bug found on real hardware in issue #111's second qualification run)");
     }
 }

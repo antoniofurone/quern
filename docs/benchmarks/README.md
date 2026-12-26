@@ -211,14 +211,23 @@ exactly this distinction).
   `pct`% of total towards *all* of it as the two caches grow, instead
   of staying pinned; the fix, `(free_bytes + already_used_by_both) *
   pct / 100`, is stable under the caches' own growth but still reacts
-  to everything else that changes how much VRAM is free. **Locally
-  verified** (4 new unit tests for the corrected formula, runnable
-  without a device; 1 new GPU-only kernel test; clippy confirmed
-  unchanged from `main`'s own current baseline) but a third real-
-  hardware run, verifying this specific fix, is still pending. Scoped
-  to the single-call GPU path only (q/k/v/o, router, `lm_head`,
-  `swiglu`'s three calls); the batched MoE expert-matmul path is
-  split off into issue #116.
+  to everything else that changes how much VRAM is free. That fix was
+  itself run on real hardware and surfaced a third real bug, this one
+  independent of the first two: each of the two caches applied the
+  combined ceiling as if it were its own, letting either cache alone
+  grow to the full shared allowance regardless of what the other
+  already held, so the two could sum to roughly double the intended
+  ceiling, confirmed from that run's own numbers (27.6 GiB uploaded
+  cumulatively against a 24.7 GiB device). Fixed by subtracting the
+  other cache's current usage before handing a cache its own budget.
+  **Locally verified** (4 new unit tests for the ratchet formula,
+  runnable without a device; a new regression assertion in the
+  existing shared-budget GPU-only test; clippy confirmed unchanged
+  from `main`'s own current baseline) but a fourth real-hardware run,
+  verifying this latest fix, is still pending. Scoped to the
+  single-call GPU path only (q/k/v/o, router, `lm_head`, `swiglu`'s
+  three calls); the batched MoE expert-matmul path is split off into
+  issue #116.
 - `raw/` — the unedited log output `run_gpu_qualification.sh` downloads
   from each run, one file per run, timestamped and tagged by provider in
   the name (`-runpod-`, or `-gcp-`/untagged for the two kept for future

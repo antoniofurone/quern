@@ -201,6 +201,17 @@ impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
     pub(crate) fn set_budget_bytes(&mut self, budget_bytes: u64) {
         self.budget_bytes = budget_bytes;
     }
+
+    /// This cache's own current byte budget -- test-only, to confirm a
+    /// caller computed the right *per-cache* figure (e.g. a combined
+    /// multi-cache budget minus the other cache's own `used_bytes()`,
+    /// issue #111's own double-booking bug) rather than asserting on
+    /// `used_bytes()`/eviction behavior alone, which a wrong budget can
+    /// still pass under light enough load to not yet overflow real VRAM.
+    #[cfg(test)]
+    pub(crate) fn budget_bytes(&self) -> u64 {
+        self.budget_bytes
+    }
 }
 
 #[cfg(test)]
