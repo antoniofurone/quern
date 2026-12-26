@@ -68,13 +68,39 @@
 //! entry's `Arc<CudaSlice<f32>>` frees the real device memory, with no
 //! extra code needed for that part, since it falls out of `CudaSlice`'s
 //! own `Drop` impl.
+//!
+//! [`GpuMatmul::matmul_wt_batched_cached`] (issue #101) targets a
+//! different cost than any of the above: #99 groups tokens that share a
+//! selected MoE expert *within one `forward_batch` call*, but a single
+//! request's own decode step (`total_tn == 1`, nothing else to group
+//! against) still has to run its own `num_experts_per_tok` selected
+//! experts' SwiGLU as separate sequential matmul calls, each paying its
+//! own cuBLAS kernel-launch/dispatch overhead for a small amount of real
+//! compute. This batches those into one cuBLAS call per projection via
+//! `cublasSgemmBatched` -- the *pointer-array* batched GEMM, not
+//! `cublasSgemmStridedBatched` (already safely wrapped by `cudarc` as
+//! [`Gemm::gemm_strided_batched`]): the strided variant needs every
+//! batch index's operand at a fixed byte stride inside *one* contiguous
+//! device buffer, which [`GpuMatmul::weight_cache`]'s entries don't
+//! have (each expert's weight is its own independent upload, with no
+//! guaranteed adjacency to its neighbors) -- recreating that contiguity
+//! would mean either re-uploading experts every call (defeating #96/#97's
+//! whole point) or a separate device-side gather step before every
+//! batched call. `cublasSgemmBatched` takes an array of independent
+//! device *pointers* instead (one per batch index, each free to live
+//! anywhere), which is exactly the shape the existing weight cache
+//! already produces -- no restructuring needed. Not wrapped by `cudarc`
+//! at all (only the strided variant is) -- called via its raw
+//! `cudarc::cublas::sys::cublasSgemmBatched` binding instead, same
+//! `unsafe`-with-a-safety-comment posture `matmul_wt`/`matmul_wt_cached`
+//! already use for their own single-call `gemm`.
 
 #[cfg(feature = "gpu")]
-use cudarc::cublas::sys::cublasOperation_t;
+use cudarc::cublas::sys::{cublasOperation_t, cublasSgemmBatched};
 #[cfg(feature = "gpu")]
 use cudarc::cublas::{CudaBlas, Gemm, GemmConfig};
 #[cfg(feature = "gpu")]
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
+use cudarc::driver::{CudaContext, CudaSlice, CudaStream, DevicePtr, DevicePtrMut};
 #[cfg(feature = "gpu")]
 use std::sync::{Arc, Mutex};
 
@@ -219,6 +245,32 @@ impl Matmul {
         #[cfg(not(feature = "gpu"))]
         let _ = key;
         crate::ops::matmul_wt(a, w, t, n, m)
+    }
+
+    /// GPU-only batched variant (issue #101) of [`Matmul::matmul_wt_cached`]:
+    /// runs `a_batch.len()` independent matmuls in one cuBLAS call via
+    /// [`GpuMatmul::matmul_wt_batched_cached`] when a GPU is active, or
+    /// returns `None` otherwise -- no GPU, and no CPU equivalent either:
+    /// batching only helps amortize a *kernel-launch* cost that doesn't
+    /// exist on the CPU path in the first place, so there's nothing for
+    /// this to do there. `None` also on a GPU call that itself failed
+    /// (logged here, same "degrade, don't crash" posture as every other
+    /// GPU call in this module) -- either way, the caller's job is to
+    /// fall back to its own per-item sequential path on `None`, the same
+    /// result it would have produced before this method existed.
+    pub fn try_matmul_wt_batched_cached(&self, a_batch: &[&[f32]], keys: &[&str], w_batch: &[&[f32]], t: usize, n: usize, m: usize) -> Option<Vec<Vec<f32>>> {
+        #[cfg(feature = "gpu")]
+        if let Some(gpu) = &self.gpu {
+            match gpu.matmul_wt_batched_cached(a_batch, keys, w_batch, t, n, m) {
+                Ok(y) => return Some(y),
+                Err(e) => tracing::warn!(error = %e, "GPU batched matmul failed for this call; falling back to the CPU per-item path"),
+            }
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            let _ = (a_batch, keys, w_batch, t, n, m);
+        }
+        None
     }
 }
 
@@ -377,6 +429,174 @@ impl GpuMatmul {
         }
         cache.insert_if_idle(key.to_string(), Arc::clone(&uploaded), bytes, |v| Arc::strong_count(v) <= 1);
         Ok(uploaded)
+    }
+
+    /// Runs `batch_size = a_batch.len()` independent `matmul_wt`-shaped
+    /// GEMMs -- same `(t, n, m)` shape, independent data -- in one
+    /// `cublasSgemmBatched` call (issue #101) instead of `batch_size`
+    /// separate `matmul_wt_cached` calls. See this module's own doc
+    /// comment for why the *pointer-array* batched GEMM was picked over
+    /// `cublasSgemmStridedBatched`: every `w_batch[i]` comes from
+    /// [`GpuMatmul::cached_upload`] (issue #96/#97's own weight cache),
+    /// whose entries are independent device allocations with no
+    /// guaranteed stride between them -- exactly what this variant
+    /// allows and the strided one does not.
+    ///
+    /// `a_batch`, `keys` and `w_batch` must all have the same length;
+    /// `keys[i]` is `w_batch[i]`'s cache key (same contract as
+    /// [`GpuMatmul::matmul_wt_cached`]'s own `key`). `a_batch[i]` may
+    /// repeat the same slice across multiple `i` -- every expert's
+    /// gate/up projection in one token's own `swiglu` call reads the
+    /// same hidden-state row -- in which case its host->device upload
+    /// happens only once (by host pointer identity, not by value: two
+    /// different allocations holding equal bytes are *not* deduplicated,
+    /// matching this project's existing stance on distinguishing identity
+    /// from equality for caching purposes, see `matmul_wt_cached`'s own
+    /// doc comment on `qwen3.rs`'s `tensor()` returning a fresh
+    /// allocation each call under RAM pressure).
+    pub fn matmul_wt_batched_cached(
+        &self,
+        a_batch: &[&[f32]],
+        keys: &[&str],
+        w_batch: &[&[f32]],
+        t: usize,
+        n: usize,
+        m: usize,
+    ) -> Result<Vec<Vec<f32>>, String> {
+        let batch_size = a_batch.len();
+        if keys.len() != batch_size || w_batch.len() != batch_size {
+            return Err(format!(
+                "matmul_wt_batched_cached: mismatched batch lengths (a={batch_size}, keys={}, w={})",
+                keys.len(),
+                w_batch.len()
+            ));
+        }
+        if batch_size == 0 {
+            return Ok(Vec::new());
+        }
+        let stream = self.ctx.default_stream();
+
+        // Upload each distinct `a` slice (by host pointer identity) once,
+        // reusing its device allocation for every batch index that
+        // shares it -- see this method's own doc comment.
+        let mut a_by_ptr: Vec<(usize, Arc<CudaSlice<f32>>)> = Vec::new();
+        let mut a_dev: Vec<Arc<CudaSlice<f32>>> = Vec::with_capacity(batch_size);
+        for &a in a_batch {
+            let ptr = a.as_ptr() as usize;
+            let reused = a_by_ptr.iter().find(|(p, _)| *p == ptr).map(|(_, s)| Arc::clone(s));
+            let slice = match reused {
+                Some(s) => s,
+                None => {
+                    let uploaded = Arc::new(stream.clone_htod(a).map_err(|e| format!("host->device copy (a) failed: {e:?}"))?);
+                    a_by_ptr.push((ptr, Arc::clone(&uploaded)));
+                    uploaded
+                }
+            };
+            a_dev.push(slice);
+        }
+
+        let mut w_dev: Vec<Arc<CudaSlice<f32>>> = Vec::with_capacity(batch_size);
+        for i in 0..batch_size {
+            w_dev.push(self.cached_upload(&stream, keys[i], w_batch[i])?);
+        }
+
+        let mut c_dev: Vec<CudaSlice<f32>> = Vec::with_capacity(batch_size);
+        for _ in 0..batch_size {
+            c_dev.push(stream.alloc_zeros::<f32>(t * m).map_err(|e| format!("device alloc failed: {e:?}"))?);
+        }
+
+        // Collect each batch index's raw device address for the A
+        // (weight), B (activation) and C (output) pointer arrays --
+        // cuBLAS's "A"/"B" naming here matches `matmul_wt`'s own single-
+        // call `gemm` (its `w_dev` is passed as the first/"A" argument,
+        // `a_dev` as the second/"B"), not this method's own parameter
+        // names. `_records` holds every `SyncOnDrop` guard alive until
+        // after the raw FFI call below is issued to the stream -- same
+        // "drop after the call that uses the pointer" contract
+        // `cudarc`'s own `Gemm` impls follow (see `matmul_wt`'s comment
+        // on this), just collected across the whole batch instead of one
+        // call's worth.
+        let mut records = Vec::with_capacity(batch_size * 3);
+        let mut weight_ptrs: Vec<u64> = Vec::with_capacity(batch_size);
+        let mut act_ptrs: Vec<u64> = Vec::with_capacity(batch_size);
+        let mut out_ptrs: Vec<u64> = Vec::with_capacity(batch_size);
+        // `c_dev.iter_mut()` (not indexing `c_dev[i]` in a loop), so each
+        // `device_ptr_mut` call's mutable borrow is of a genuinely
+        // disjoint element, not a fresh borrow of the whole `Vec` every
+        // iteration -- the latter is what indexing would do, and the
+        // borrow checker can't see that those borrows don't actually
+        // overlap each other the way it can for `iter_mut`'s items.
+        for ((w, a), c) in w_dev.iter().zip(a_dev.iter()).zip(c_dev.iter_mut()) {
+            let (wp, rw) = w.device_ptr(&stream);
+            let (ap, ra) = a.device_ptr(&stream);
+            let (cp, rc) = c.device_ptr_mut(&stream);
+            weight_ptrs.push(wp);
+            act_ptrs.push(ap);
+            out_ptrs.push(cp);
+            records.push(rw);
+            records.push(ra);
+            records.push(rc);
+        }
+
+        // Each pointer array is itself just data from cuBLAS's point of
+        // view (an array of addresses) -- upload it like any other `u64`
+        // buffer, then hand cuBLAS *its own* device address, reinterpreted
+        // as an array of `f32` pointers (`CUdeviceptr` is a `u64` on every
+        // platform CUDA targets, so this bit pattern is already a valid
+        // pointer value; only its *type* is being corrected here, not its
+        // bits).
+        let weight_ptr_arr = stream.clone_htod(&weight_ptrs).map_err(|e| format!("host->device copy (weight pointer array) failed: {e:?}"))?;
+        let act_ptr_arr = stream.clone_htod(&act_ptrs).map_err(|e| format!("host->device copy (activation pointer array) failed: {e:?}"))?;
+        let out_ptr_arr = stream.clone_htod(&out_ptrs).map_err(|e| format!("host->device copy (output pointer array) failed: {e:?}"))?;
+        let (weight_arr_addr, _rwa) = weight_ptr_arr.device_ptr(&stream);
+        let (act_arr_addr, _raa) = act_ptr_arr.device_ptr(&stream);
+        let (out_arr_addr, _roa) = out_ptr_arr.device_ptr(&stream);
+
+        let alpha: f32 = 1.0;
+        let beta: f32 = 0.0;
+        // Safety: `cublasSgemmBatched` trusts the caller's claimed
+        // dimensions/strides and pointer-array contents match the real
+        // buffers -- `m`/`n`/`k`/`lda`/`ldb`/`ldc` below are derived
+        // entirely from `t`/`n`/`m` themselves (not from untrusted
+        // input, same reasoning as `matmul_wt`'s own safety comment), and
+        // `weight_arr_addr`/`act_arr_addr`/`out_arr_addr` each point to a
+        // device buffer of exactly `batch_size` addresses, each of which
+        // was itself just allocated/uploaded to exactly the size this
+        // call's `m`/`n`/`k` imply. `records` (held alive above, not yet
+        // dropped) keeps every one of those addresses valid for the
+        // duration of this call.
+        let status = unsafe {
+            cublasSgemmBatched(
+                *self.blas.handle(),
+                cublasOperation_t::CUBLAS_OP_T,
+                cublasOperation_t::CUBLAS_OP_N,
+                m as i32,
+                t as i32,
+                n as i32,
+                &alpha as *const f32,
+                weight_arr_addr as *const *const f32,
+                n as i32,
+                act_arr_addr as *const *const f32,
+                n as i32,
+                &beta as *const f32,
+                out_arr_addr as *const *mut f32,
+                m as i32,
+                batch_size as i32,
+            )
+        };
+        status.result().map_err(|e| format!("cuBLAS gemmBatched failed: {e:?}"))?;
+        // Dropped explicitly, now that the call they guard has been
+        // issued to the stream -- not just left to drop at the end of
+        // the function, which would otherwise overlap this scope's own
+        // later immutable borrows of `c_dev` below (`device_ptr_mut`'s
+        // mutable borrow is tied to each `SyncOnDrop`'s lifetime).
+        drop(records);
+
+        let mut out = Vec::with_capacity(batch_size);
+        for c in &c_dev {
+            out.push(stream.clone_dtoh(c).map_err(|e| format!("device->host copy failed: {e:?}"))?);
+        }
+        Ok(out)
     }
 }
 
