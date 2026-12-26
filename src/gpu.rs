@@ -48,17 +48,26 @@
 //! weights are routinely re-selected across consecutive decode steps) but
 //! is not MoE-specific -- any repeated call with the same name benefits,
 //! which is why the dense path's own projections are switched to it too.
-//! Unbounded: nothing ever evicts a cached tensor, so a long-running
-//! server will eventually have every distinct tensor name it's been
-//! asked for resident on the device at once. Fine, even desirable, for a
-//! model whose full weight set fits in the target GPU's VRAM; untested,
-//! and not expected to go well, for one that doesn't (e.g.
-//! `Qwen3-30B-A3B`'s ~57GB of bf16 weights against an RTX 4090's 24GB,
-//! the GPU this project's own cloud runs have used so far) -- no eviction
-//! policy is implemented, on the same "don't build it until there's
-//! evidence it's needed" basis as the rest of this project, but that
-//! means this is a real, currently-unguarded OOM risk for a large enough
-//! model, not a hypothetical one.
+//!
+//! Issue #84's first version of this cache was unconditional: nothing
+//! ever evicted an entry, so a long-running server would eventually have
+//! every distinct tensor name it's been asked for resident on the device
+//! at once. Confirmed on real hardware (`docs/benchmarks/gpu-weight-cache.md`)
+//! to be a real, not just hypothetical, problem: `Qwen3-30B-A3B`'s ~57GB
+//! of bf16 weights against an RTX 4090's 24GB saturated the device's
+//! VRAM in roughly 9 seconds (a handful of MoE prefill tokens' routing
+//! decisions already touch most of the model's 6,144 distinct per-layer
+//! experts), after which every further upload failed with
+//! `CUDA_ERROR_OUT_OF_MEMORY` -- handled gracefully by the existing
+//! per-call fallback to the CPU, but at a real throughput cost from then
+//! on. [`GpuMatmul::weight_cache`] (issue #96) is the fix: a
+//! [`crate::cache::BoundedCache`] sized to a fraction of the device's
+//! *free* VRAM at construction time (via `cudarc`'s `mem_get_info`, see
+//! [`GpuMatmul::new`]), evicting the least-recently-used tensor first
+//! once a new upload would exceed that budget -- dropping the evicted
+//! entry's `Arc<CudaSlice<f32>>` frees the real device memory, with no
+//! extra code needed for that part, since it falls out of `CudaSlice`'s
+//! own `Drop` impl.
 
 #[cfg(feature = "gpu")]
 use cudarc::cublas::sys::cublasOperation_t;
@@ -67,9 +76,20 @@ use cudarc::cublas::{CudaBlas, Gemm, GemmConfig};
 #[cfg(feature = "gpu")]
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 #[cfg(feature = "gpu")]
-use std::collections::HashMap;
-#[cfg(feature = "gpu")]
 use std::sync::{Arc, Mutex};
+
+#[cfg(feature = "gpu")]
+use crate::cache::BoundedCache;
+
+/// Default for `--max-vram-pct` when the flag isn't passed: higher than
+/// `--max-ram-pct`'s own default of 50, because a GPU's VRAM -- unlike
+/// host RAM -- isn't normally shared with an entire operating system or
+/// other processes; the remaining headroom below 100 is for per-call
+/// activation buffers (`a_dev`/`y_dev` in `GpuMatmul::matmul_wt`/
+/// `matmul_wt_cached`), which are never cached and are allocated fresh on
+/// every call, plus margin for concurrent requests under
+/// `--continuous-batching`.
+pub const DEFAULT_MAX_VRAM_PCT: u8 = 80;
 
 /// Whether a CUDA device is actually available and could be initialized --
 /// not just "some NVIDIA driver file exists" the way `hw::gpu_summary`'s
@@ -120,8 +140,10 @@ impl Matmul {
     /// where no device actually initializes, falls back to the CPU path
     /// too, logging why once here rather than failing outright -- same
     /// "degrade, don't crash" posture as every other hardware-detection
-    /// path in this project (see `hw.rs`).
-    pub fn new(use_gpu: bool) -> Self {
+    /// path in this project (see `hw.rs`). `max_vram_pct` (issue #96) is
+    /// passed through to [`GpuMatmul::new`] to size the weight-upload
+    /// cache's budget; ignored (along with `use_gpu`) on the CPU path.
+    pub fn new(use_gpu: bool, max_vram_pct: u8) -> Self {
         #[cfg(feature = "gpu")]
         {
             if !use_gpu {
@@ -131,7 +153,7 @@ impl Matmul {
                 tracing::warn!("--gpu requested but no CUDA device is available; using the CPU");
                 return Self { gpu: None };
             }
-            match GpuMatmul::new() {
+            match GpuMatmul::new(max_vram_pct) {
                 Ok(g) => {
                     tracing::info!("GPU active for matmul (cuBLAS)");
                     Self { gpu: Some(g) }
@@ -144,6 +166,7 @@ impl Matmul {
         }
         #[cfg(not(feature = "gpu"))]
         {
+            let _ = max_vram_pct;
             if use_gpu {
                 tracing::warn!("--gpu requested but this binary wasn't built with the 'gpu' feature; using the CPU");
             }
@@ -207,8 +230,10 @@ pub struct GpuMatmul {
     /// name (see this module's doc comment for why a name and not `w`'s
     /// host pointer). `Arc` because `CudaSlice` itself isn't `Clone` --
     /// a lookup hit clones the `Arc` (a refcount bump) rather than the
-    /// underlying device buffer.
-    weight_cache: Mutex<HashMap<String, Arc<CudaSlice<f32>>>>,
+    /// underlying device buffer. Bounded and LRU-evicting (issue #96,
+    /// see `cache.rs`'s own doc comment), sized to `max_vram_pct` percent
+    /// of the device's free VRAM at construction time.
+    weight_cache: Mutex<BoundedCache<String, Arc<CudaSlice<f32>>>>,
 }
 
 #[cfg(feature = "gpu")]
@@ -221,11 +246,30 @@ impl GpuMatmul {
     /// `Err`, when `libcuda.so` can't even be found to load (see
     /// `available`'s own doc comment) -- `available` is the one safe probe
     /// for that case, this constructor is not.
-    pub fn new() -> Result<Self, String> {
+    ///
+    /// `max_vram_pct` sizes the weight cache's budget as that percentage
+    /// of the device's *free* VRAM right now, via `mem_get_info` -- not
+    /// 100%, deliberately: the per-call activation buffers
+    /// (`a_dev`/`y_dev` in `matmul_wt`/`matmul_wt_cached`) are never
+    /// cached and are allocated fresh on every single call, so headroom
+    /// below the cache's own budget has to be left for those (and for any
+    /// concurrent call's own activations under `--continuous-batching`/
+    /// `--max-concurrent`) or caching weights "successfully" up to 100%
+    /// would just move the `CUDA_ERROR_OUT_OF_MEMORY` failure from the
+    /// weight upload to the very next activation allocation instead.
+    pub fn new(max_vram_pct: u8) -> Result<Self, String> {
         let ctx = CudaContext::new(0).map_err(|e| format!("CUDA device init failed: {e:?}"))?;
         let stream = ctx.default_stream();
         let blas = CudaBlas::new(stream).map_err(|e| format!("cuBLAS init failed: {e:?}"))?;
-        Ok(Self { ctx, blas, weight_cache: Mutex::new(HashMap::new()) })
+        let (free_bytes, total_bytes) = ctx.mem_get_info().map_err(|e| format!("VRAM query failed: {e:?}"))?;
+        let budget_bytes = free_bytes as u64 * max_vram_pct.min(100) as u64 / 100;
+        tracing::info!(
+            free_mb = free_bytes / 1_000_000,
+            total_mb = total_bytes / 1_000_000,
+            budget_mb = budget_bytes / 1_000_000,
+            "GPU weight cache budget"
+        );
+        Ok(Self { ctx, blas, weight_cache: Mutex::new(BoundedCache::new(budget_bytes)) })
     }
 
     /// Same contract as `ops::matmul_wt`: y(t,m) = a(t,n) @ w(m,n)^T, `w`
@@ -302,20 +346,37 @@ impl GpuMatmul {
     }
 
     /// Returns `key`'s cached device upload, uploading `w` and inserting
-    /// it first if this is the first call with this `key`. The lock is
-    /// held only for the `HashMap` lookup/insert, never across the
-    /// actual device upload, so two threads racing to upload the same
-    /// new `key` is possible -- both would upload byte-identical data
-    /// (the same host tensor), so `entry().or_insert()` keeping whichever
-    /// one lands first and discarding the other's upload is correct, if
-    /// one upload's worth of wasted work in that narrow race.
+    /// it first if this is the first call with this `key` (or if it was
+    /// evicted since). The lock is held only for each `BoundedCache`
+    /// lookup/insert, never across the actual device upload, so two
+    /// threads racing to upload the same new `key` is possible -- both
+    /// would upload byte-identical data (the same host tensor), and the
+    /// re-check between the upload and the insert below keeps whichever
+    /// one lands first, discarding the other's upload (one wasted upload
+    /// in that narrow race, not a correctness problem: both are the same
+    /// bytes under the same key).
+    ///
+    /// Eviction, when the cache's budget is full, prefers an entry no
+    /// other thread currently holds a clone of (`Arc::strong_count(v) <=
+    /// 1`, i.e. only this cache itself references it) over one some other
+    /// thread is still mid-call on under `--continuous-batching`/
+    /// `--max-concurrent` -- see `cache.rs`'s own doc comment and
+    /// [`crate::cache::BoundedCache::insert_if_idle`] for why this
+    /// narrows, rather than eliminates, the gap between this cache's own
+    /// `used_bytes` bookkeeping and the real VRAM genuinely resident at
+    /// any instant.
     fn cached_upload(&self, stream: &Arc<CudaStream>, key: &str, w: &[f32]) -> Result<Arc<CudaSlice<f32>>, String> {
         if let Some(cached) = self.weight_cache.lock().unwrap().get(key) {
-            return Ok(Arc::clone(cached));
+            return Ok(cached);
         }
         let uploaded = Arc::new(stream.clone_htod(w).map_err(|e| format!("host->device copy (w) failed: {e:?}"))?);
+        let bytes = std::mem::size_of_val(w) as u64;
         let mut cache = self.weight_cache.lock().unwrap();
-        Ok(Arc::clone(cache.entry(key.to_string()).or_insert(uploaded)))
+        if let Some(cached) = cache.get(key) {
+            return Ok(cached);
+        }
+        cache.insert_if_idle(key.to_string(), Arc::clone(&uploaded), bytes, |v| Arc::strong_count(v) <= 1);
+        Ok(uploaded)
     }
 }
 
@@ -347,7 +408,7 @@ mod tests {
         let expected = crate::ops::matmul_wt(&a, &w, t, n, m);
 
         for use_gpu in [false, true] {
-            let dispatcher = Matmul::new(use_gpu);
+            let dispatcher = Matmul::new(use_gpu, DEFAULT_MAX_VRAM_PCT);
             let actual = dispatcher.matmul_wt(&a, &w, t, n, m);
             for (e, g) in expected.iter().zip(actual.iter()) {
                 assert!((e - g).abs() < 1e-3, "use_gpu={use_gpu}: expected {e}, got {g}");
@@ -375,7 +436,7 @@ mod tests {
         let w: Vec<f32> = (0..m * n).map(|_| rng.uniform() * 2.0 - 1.0).collect();
 
         let expected = crate::ops::matmul_wt(&a, &w, t, n, m);
-        let gpu = GpuMatmul::new().expect("device available per the check above");
+        let gpu = GpuMatmul::new(DEFAULT_MAX_VRAM_PCT).expect("device available per the check above");
         let actual = gpu.matmul_wt(&a, &w, t, n, m).expect("gemm should succeed on a real device");
 
         for (e, g) in expected.iter().zip(actual.iter()) {
@@ -399,7 +460,7 @@ mod tests {
         let (t, n, m) = (5, 7, 3);
         let mut rng = crate::rng::Rng::new(99);
         let w: Vec<f32> = (0..m * n).map(|_| rng.uniform() * 2.0 - 1.0).collect();
-        let gpu = GpuMatmul::new().expect("device available per the check above");
+        let gpu = GpuMatmul::new(DEFAULT_MAX_VRAM_PCT).expect("device available per the check above");
 
         for _ in 0..2 {
             let a: Vec<f32> = (0..t * n).map(|_| rng.uniform() * 2.0 - 1.0).collect();

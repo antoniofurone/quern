@@ -7,6 +7,7 @@
 use crate::bpe::Bpe;
 use crate::chat::{self, ChatTemplate};
 use crate::gemma::GemmaModel;
+use crate::gpu;
 use crate::hw;
 use crate::json;
 use crate::llama::LlamaModel;
@@ -54,13 +55,14 @@ impl LoadedModel {
     /// project's behavior before any other family existed (and GPT-2's
     /// own HF checkpoints do always set it, so this only matters for a
     /// hand-written `config.json` missing the field entirely).
-    /// `use_gpu` is threaded through only to `Qwen3Model::load` today --
-    /// GPU offload (issue #77) is wired into `qwen3.rs` first and the
-    /// other families still ignore it, matching #77's own scope. It's a
-    /// request, not a guarantee: `gpu::Matmul::new` itself falls back to
-    /// the CPU (logging why) when the `gpu` feature isn't built in, no
-    /// CUDA device is available, or GPU init fails.
-    pub(crate) fn load(dir: &str, max_ram_pct: u8, quantize: bool, use_gpu: bool) -> Result<LoadedModel, String> {
+    /// `use_gpu`/`max_vram_pct` are threaded through only to
+    /// `Qwen3Model::load` today -- GPU offload (issue #77) is wired into
+    /// `qwen3.rs` first and the other families still ignore both, matching
+    /// #77's own scope. `use_gpu` is a request, not a guarantee:
+    /// `gpu::Matmul::new` itself falls back to the CPU (logging why) when
+    /// the `gpu` feature isn't built in, no CUDA device is available, or
+    /// GPU init fails -- in which case `max_vram_pct` is simply unused.
+    pub(crate) fn load(dir: &str, max_ram_pct: u8, quantize: bool, use_gpu: bool, max_vram_pct: u8) -> Result<LoadedModel, String> {
         let config_path = format!("{}/config.json", dir.trim_end_matches('/'));
         let config_src = fs::read_to_string(&config_path).map_err(|e| format!("{config_path}: {e}"))?;
         let config = json::parse(&config_src)?;
@@ -97,7 +99,7 @@ impl LoadedModel {
             // ever reaching `Qwen3Model::load`. `Qwen3Model::load` itself
             // still decides dense vs. MoE per layer from `num_experts`'s
             // presence in config.json (see qwen3.rs's module docs).
-            "qwen3" | "qwen3_moe" => Qwen3Model::load(dir, max_ram_pct, quantize, use_gpu).map(|(m, t)| LoadedModel::Qwen3(m, t)),
+            "qwen3" | "qwen3_moe" => Qwen3Model::load(dir, max_ram_pct, quantize, use_gpu, max_vram_pct).map(|(m, t)| LoadedModel::Qwen3(m, t)),
             _ => Gpt2Model::load(dir, max_ram_pct, quantize).map(|(m, t)| LoadedModel::Gpt2(m, t)),
         }
     }
@@ -517,8 +519,9 @@ fn apply_top_k_top_p(p: &mut [f32], top_k: usize, top_p: f32) {
 fn usage() -> ! {
     eprintln!(
         "uso: quern --model-dir DIR [--seed N] [--temp X] [--max N] [--max-ram-pct N]\n\
-         [--quantize] [--gpu] [--threads N] [--top-k N] [--top-p X] [--frequency-penalty X]\n\
-         [--presence-penalty X] [--chat [--system TEXT] [--no-think] [--tools FILE]]\n\
+         [--quantize] [--gpu] [--max-vram-pct N] [--threads N] [--top-k N] [--top-p X]\n\
+         [--frequency-penalty X] [--presence-penalty X]\n\
+         [--chat [--system TEXT] [--no-think] [--tools FILE]]\n\
          \"prompt\"\n\n\
          DIR deve contenere config.json, vocab.json, merges.txt, model.safetensors\n\
          (vedi scripts/fetch_hf_model.py per scaricarli da Hugging Face).\n\n\
@@ -557,6 +560,11 @@ fn usage() -> ! {
          'cargo build --features gpu' e un device CUDA reale; altrimenti\n\
          ricade sulla CPU con un avviso nei log, non un errore. Default\n\
          disattivato.\n\n\
+         --max-vram-pct N: percentuale (1-100) della VRAM libera, misurata al\n\
+         momento dell'inizializzazione, usabile per la cache dei pesi caricati\n\
+         sulla GPU (issue #96); oltre quella soglia i tensori usati meno di\n\
+         recente vengono evinti per fare spazio ai nuovi. Nessun effetto senza\n\
+         --gpu. Default 80.\n\n\
          --threads N: thread usati per parallelizzare matmul. Default 0 (auto:\n\
          min(core rilevati, 4) -- oltre 4-6 thread le prestazioni peggiorano sui\n\
          modelli piccoli, vedi README; con modelli piu' grandi puo' convenire un\n\
@@ -583,6 +591,7 @@ pub fn run(mut args: impl Iterator<Item = String>) {
     let mut max_ram_pct = 50u8;
     let mut quantize = false;
     let mut use_gpu = false;
+    let mut max_vram_pct = gpu::DEFAULT_MAX_VRAM_PCT;
     let mut threads = 0usize;
     let mut top_k = 0usize;
     let mut top_p = 1.0f32;
@@ -603,6 +612,7 @@ pub fn run(mut args: impl Iterator<Item = String>) {
             "--max-ram-pct" => max_ram_pct = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
             "--quantize" => quantize = true,
             "--gpu" => use_gpu = true,
+            "--max-vram-pct" => max_vram_pct = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
             "--threads" => threads = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
             "--top-k" => top_k = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
             "--top-p" => top_p = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
@@ -641,6 +651,9 @@ pub fn run(mut args: impl Iterator<Item = String>) {
     if max_ram_pct == 0 || max_ram_pct > 100 {
         usage();
     }
+    if max_vram_pct == 0 || max_vram_pct > 100 {
+        usage();
+    }
     let sampling = SamplingParams { temp, top_k, top_p, frequency_penalty, presence_penalty };
 
     // Auto default is capped, not simply "use every detected core": measured
@@ -654,7 +667,7 @@ pub fn run(mut args: impl Iterator<Item = String>) {
     tracing::info!(simd = hw::simd_tier(), gpu = hw::gpu_summary(), "hardware");
 
     let load_start = Instant::now();
-    let model = LoadedModel::load(&model_dir, max_ram_pct, quantize, use_gpu).unwrap_or_else(|e| {
+    let model = LoadedModel::load(&model_dir, max_ram_pct, quantize, use_gpu, max_vram_pct).unwrap_or_else(|e| {
         tracing::error!(error = %e, "errore caricamento modello");
         process::exit(1);
     });
@@ -964,7 +977,7 @@ mod tests {
         )
         .unwrap();
 
-        let err = match LoadedModel::load(dir.to_str().unwrap(), 50, false, false) {
+        let err = match LoadedModel::load(dir.to_str().unwrap(), 50, false, false, gpu::DEFAULT_MAX_VRAM_PCT) {
             Err(e) => e,
             Ok(_) => panic!("expected an error (no model.safetensors exists in the fixture dir)"),
         };

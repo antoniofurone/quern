@@ -88,6 +88,24 @@ exactly this distinction).
   CPU speed past that point. Motivated issue #96 (a shared, bounded
   LRU cache for both this and the host-RAM weight cache) — see that
   file for the full numbers.
+- `gpu-weight-cache-lru-eviction.md` — issue #96's GPU-side fix: a
+  generic `BoundedCache` (new `src/cache.rs`, not an `lru`-crate
+  dependency — see its own doc comment for why) replacing the
+  unconditional growth `gpu-weight-cache.md` found above, sized to
+  `--max-vram-pct` percent of the device's free VRAM via `cudarc`'s
+  `mem_get_info`. Also documents a real concurrency hazard raised and
+  addressed mid-implementation (not found after the fact): a cache hit
+  hands a caller a cloned `Arc`, so a second thread can legally evict
+  that same entry while the first is still mid-call on it under
+  `--continuous-batching`/`--max-concurrent` — memory-safe either way
+  (the `Arc` itself keeps the device buffer alive), but it can make
+  this cache's own budget bookkeeping undercount what's genuinely
+  resident. `insert_if_idle`'s `Arc::strong_count`-based eviction
+  preference narrows, not eliminates, that gap. **Built and
+  locally verified (unit tests, the full real-model battery, clippy);
+  not yet re-run on real GPU hardware** — whether VRAM now actually
+  plateaus near the configured budget on `Qwen3-30B-A3B`, instead of
+  saturating as it did before this fix, is still open.
 - `raw/` — the unedited log output `run_gpu_qualification.sh` downloads
   from each run, one file per run, timestamped and tagged by provider in
   the name (`-runpod-`, or `-gcp-`/untagged for the two kept for future

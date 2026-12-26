@@ -10,6 +10,7 @@
 //! (BPE tokenization -> forward -> sampling).
 
 mod bpe;
+mod cache;
 mod chat;
 mod gemma;
 mod generate;
