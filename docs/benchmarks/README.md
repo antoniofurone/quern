@@ -231,6 +231,30 @@ exactly this distinction).
   #106's own 0.32 baseline). Scoped to the single-call GPU path only
   (q/k/v/o, router, `lm_head`, `swiglu`'s three calls); the batched
   MoE expert-matmul path is split off into issue #116.
+- `moe-batched-native-bf16-gemm.md` — issue #116's extension of #111's
+  own fix to the *batched* MoE expert-matmul path (#101), deliberately
+  left out of #111 itself since the batched equivalent of the cuBLAS
+  call that issue found broken for mixed BF16/F32 wasn't confirmed
+  safe. Reuses the existing `cublasSgemmBatched` call unchanged and
+  widens each batch index's BF16 bits on-device first, instead of
+  risking a fourth unverified cuBLAS entry point. **Confirmed on real
+  hardware, three times**: two RTX 4090 runs (`moe_ms` dropped ~22x,
+  overall throughput ~14-15x vs. #111's own baseline, `experts`
+  category RAM-misses confirmed at zero on every run — the mechanism
+  proof) and one H100 80GB run (`decode_tokens_per_sec=8.34`, *lower*
+  than either 4090 run, and `moe_ms` essentially unchanged despite
+  H100's far higher raw compute — evidence `moe`'s remaining cost
+  isn't compute-bound). All three runs generated identical,
+  deterministic, factually-correct text on the same prompt/seed,
+  including one 60-token run. A real VRAM-size confound between the
+  compared runs (RunPod doesn't guarantee a fixed VRAM size per
+  `--gpu-id`) and a token-count mismatch on the H100 run are both
+  called out explicitly in that file, not glossed over — the
+  headline multipliers above are real but not from a fully controlled
+  A/B. `attn_ms` is now the next-largest category (30-43% of the
+  step) and its own weight cache shows zero misses, meaning it's
+  CPU-bound compute (RoPE/QK-norm/attention), not something this
+  issue's own fix touches.
 - `raw/` — the unedited log output `run_gpu_qualification.sh` downloads
   from each run, one file per run, timestamped and tagged by provider in
   the name (`-runpod-`, or `-gcp-`/untagged for the two kept for future

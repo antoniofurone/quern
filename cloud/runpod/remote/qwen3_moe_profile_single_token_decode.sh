@@ -13,13 +13,17 @@
 # this issue's own PR adds.
 set -euo pipefail
 
-BRANCH="${1:?usage: qwen3_moe_profile_single_token_decode.sh <branch-or-commit> [hf-repo]}"
+BRANCH="${1:?usage: qwen3_moe_profile_single_token_decode.sh <branch-or-commit> [hf-repo] [max-tokens]}"
 MODEL_REPO="${2:-Qwen/Qwen3-30B-A3B}"
 MODEL_DIR_NAME="$(basename "$MODEL_REPO")"
 MODEL_DIR="$HOME/models/$MODEL_DIR_NAME"
 RESULT_FILE="$HOME/quern-moe-profile-result.txt"
 LOG_FILE="$HOME/quern-moe-profile-run.log"
-MAX_TOKENS=20
+# 20 by default (unchanged from before this became overridable) -- a
+# longer run gives the steady-state average (see the warm-up skip
+# below) more steps to average over, and exercises a longer-growing
+# KV cache, at the cost of a longer/costlier cloud run.
+MAX_TOKENS="${3:-20}"
 PROMPT="Tell me a short fact about the planet Mars."
 # See docs/benchmarks/moe-single-token-batched-gemm.md's "A real problem
 # found and fixed along the way": the default 50% budget reproducibly
