@@ -34,15 +34,42 @@
 //! for any given model/sequence length -- see
 //! `docs/benchmarks/gpu-wired-forward-pass.md` for where that measurement
 //! is tracked once rented hardware is used for it.
+//!
+//! [`GpuMatmul::matmul_wt_cached`] (issue #84) is a second entry point for
+//! callers that can name their weight tensor: unlike `matmul_wt`, which
+//! re-uploads `w` to the device on *every* call even though a model's
+//! weights never change between calls, this one uploads a given tensor
+//! once per [`GpuMatmul`] (keyed by the caller-supplied name, not by `w`'s
+//! host pointer -- `qwen3.rs`'s own `tensor()` can return a freshly
+//! allocated `Vec<f32>` with a different address each call when the RAM
+//! budget forces decode-on-demand, even though the bytes are identical
+//! every time) and keeps it resident on the device for every later call
+//! with that same name. This helps the MoE path most (the same expert's
+//! weights are routinely re-selected across consecutive decode steps) but
+//! is not MoE-specific -- any repeated call with the same name benefits,
+//! which is why the dense path's own projections are switched to it too.
+//! Unbounded: nothing ever evicts a cached tensor, so a long-running
+//! server will eventually have every distinct tensor name it's been
+//! asked for resident on the device at once. Fine, even desirable, for a
+//! model whose full weight set fits in the target GPU's VRAM; untested,
+//! and not expected to go well, for one that doesn't (e.g.
+//! `Qwen3-30B-A3B`'s ~57GB of bf16 weights against an RTX 4090's 24GB,
+//! the GPU this project's own cloud runs have used so far) -- no eviction
+//! policy is implemented, on the same "don't build it until there's
+//! evidence it's needed" basis as the rest of this project, but that
+//! means this is a real, currently-unguarded OOM risk for a large enough
+//! model, not a hypothetical one.
 
 #[cfg(feature = "gpu")]
 use cudarc::cublas::sys::cublasOperation_t;
 #[cfg(feature = "gpu")]
 use cudarc::cublas::{CudaBlas, Gemm, GemmConfig};
 #[cfg(feature = "gpu")]
-use cudarc::driver::CudaContext;
+use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 #[cfg(feature = "gpu")]
-use std::sync::Arc;
+use std::collections::HashMap;
+#[cfg(feature = "gpu")]
+use std::sync::{Arc, Mutex};
 
 /// Whether a CUDA device is actually available and could be initialized --
 /// not just "some NVIDIA driver file exists" the way `hw::gpu_summary`'s
@@ -131,6 +158,16 @@ impl Matmul {
     /// poisoning every subsequent call in this model's generation --
     /// not expected to actually happen in practice, but a wrong answer
     /// from a hard crash here would be worse than one slow call.
+    ///
+    /// Not currently called by any model's forward pass -- `qwen3.rs`
+    /// (the only family holding a `Matmul` so far) always has a stable
+    /// tensor name available and uses [`Matmul::matmul_wt_cached`]
+    /// instead (issue #84). Kept, with `allow(dead_code)`, as the one a
+    /// future caller with no stable name to key on (not true of any
+    /// tensor in this codebase today) would use instead of caching
+    /// nothing under a made-up key; `matmul_dispatches_correctly_regardless_of_use_gpu`
+    /// below keeps exercising it directly either way.
+    #[allow(dead_code)]
     pub fn matmul_wt(&self, a: &[f32], w: &[f32], t: usize, n: usize, m: usize) -> Vec<f32> {
         #[cfg(feature = "gpu")]
         if let Some(gpu) = &self.gpu {
@@ -141,12 +178,37 @@ impl Matmul {
         }
         crate::ops::matmul_wt(a, w, t, n, m)
     }
+
+    /// Same contract as [`Matmul::matmul_wt`], but for a caller that can
+    /// name its weight tensor so the GPU path (issue #84) can cache the
+    /// upload instead of repeating it every call. `key` is ignored on the
+    /// CPU path -- there's no device upload to cache there in the first
+    /// place -- so a caller can always pass it, including on a machine
+    /// with no GPU at all.
+    pub fn matmul_wt_cached(&self, a: &[f32], key: &str, w: &[f32], t: usize, n: usize, m: usize) -> Vec<f32> {
+        #[cfg(feature = "gpu")]
+        if let Some(gpu) = &self.gpu {
+            match gpu.matmul_wt_cached(a, key, w, t, n, m) {
+                Ok(y) => return y,
+                Err(e) => tracing::warn!(error = %e, "GPU matmul failed for this call; falling back to the CPU"),
+            }
+        }
+        #[cfg(not(feature = "gpu"))]
+        let _ = key;
+        crate::ops::matmul_wt(a, w, t, n, m)
+    }
 }
 
 #[cfg(feature = "gpu")]
 pub struct GpuMatmul {
     ctx: Arc<CudaContext>,
     blas: CudaBlas,
+    /// Device-resident weight uploads, keyed by the caller-supplied tensor
+    /// name (see this module's doc comment for why a name and not `w`'s
+    /// host pointer). `Arc` because `CudaSlice` itself isn't `Clone` --
+    /// a lookup hit clones the `Arc` (a refcount bump) rather than the
+    /// underlying device buffer.
+    weight_cache: Mutex<HashMap<String, Arc<CudaSlice<f32>>>>,
 }
 
 #[cfg(feature = "gpu")]
@@ -163,7 +225,7 @@ impl GpuMatmul {
         let ctx = CudaContext::new(0).map_err(|e| format!("CUDA device init failed: {e:?}"))?;
         let stream = ctx.default_stream();
         let blas = CudaBlas::new(stream).map_err(|e| format!("cuBLAS init failed: {e:?}"))?;
-        Ok(Self { ctx, blas })
+        Ok(Self { ctx, blas, weight_cache: Mutex::new(HashMap::new()) })
     }
 
     /// Same contract as `ops::matmul_wt`: y(t,m) = a(t,n) @ w(m,n)^T, `w`
@@ -206,6 +268,54 @@ impl GpuMatmul {
         // just allocated/copied to exactly those sizes above.
         unsafe { self.blas.gemm(cfg, &w_dev, &a_dev, &mut y_dev) }.map_err(|e| format!("cuBLAS gemm failed: {e:?}"))?;
         stream.clone_dtoh(&y_dev).map_err(|e| format!("device->host copy failed: {e:?}"))
+    }
+
+    /// Same math as [`GpuMatmul::matmul_wt`], but `w`'s upload is cached
+    /// on the device under `key` across calls (issue #84) instead of
+    /// being re-uploaded every time -- see this module's doc comment for
+    /// the caching contract and its known limits.
+    pub fn matmul_wt_cached(&self, a: &[f32], key: &str, w: &[f32], t: usize, n: usize, m: usize) -> Result<Vec<f32>, String> {
+        let stream = self.ctx.default_stream();
+        let w_dev = self.cached_upload(&stream, key, w)?;
+        let a_dev = stream.clone_htod(a).map_err(|e| format!("host->device copy (a) failed: {e:?}"))?;
+        let mut y_dev = stream.alloc_zeros::<f32>(t * m).map_err(|e| format!("device alloc failed: {e:?}"))?;
+        let cfg = GemmConfig::<f32> {
+            transa: cublasOperation_t::CUBLAS_OP_T,
+            transb: cublasOperation_t::CUBLAS_OP_N,
+            m: m as i32,
+            n: t as i32,
+            k: n as i32,
+            alpha: 1.0,
+            lda: n as i32,
+            ldb: n as i32,
+            beta: 0.0,
+            ldc: m as i32,
+        };
+        // Safety: same justification as `matmul_wt` above -- `cfg` is
+        // derived entirely from `t`/`n`/`m`, and `w_dev`/`a_dev`/`y_dev`
+        // were allocated/copied to exactly those sizes (a cache hit's
+        // `w_dev` was itself uploaded with this same `n`/`m` the first
+        // time this `key` was seen, since a tensor's shape never changes
+        // between calls).
+        unsafe { self.blas.gemm(cfg, &*w_dev, &a_dev, &mut y_dev) }.map_err(|e| format!("cuBLAS gemm failed: {e:?}"))?;
+        stream.clone_dtoh(&y_dev).map_err(|e| format!("device->host copy failed: {e:?}"))
+    }
+
+    /// Returns `key`'s cached device upload, uploading `w` and inserting
+    /// it first if this is the first call with this `key`. The lock is
+    /// held only for the `HashMap` lookup/insert, never across the
+    /// actual device upload, so two threads racing to upload the same
+    /// new `key` is possible -- both would upload byte-identical data
+    /// (the same host tensor), so `entry().or_insert()` keeping whichever
+    /// one lands first and discarding the other's upload is correct, if
+    /// one upload's worth of wasted work in that narrow race.
+    fn cached_upload(&self, stream: &Arc<CudaStream>, key: &str, w: &[f32]) -> Result<Arc<CudaSlice<f32>>, String> {
+        if let Some(cached) = self.weight_cache.lock().unwrap().get(key) {
+            return Ok(Arc::clone(cached));
+        }
+        let uploaded = Arc::new(stream.clone_htod(w).map_err(|e| format!("host->device copy (w) failed: {e:?}"))?);
+        let mut cache = self.weight_cache.lock().unwrap();
+        Ok(Arc::clone(cache.entry(key.to_string()).or_insert(uploaded)))
     }
 }
 
@@ -271,5 +381,34 @@ mod tests {
         for (e, g) in expected.iter().zip(actual.iter()) {
             assert!((e - g).abs() < 1e-3, "expected {e}, got {g}");
         }
+    }
+
+    /// `matmul_wt_cached` (issue #84) must still match the CPU, both on
+    /// the first call for a `key` (upload-and-cache) and on a later call
+    /// reusing it (cache hit) -- and a cache hit must also tolerate a
+    /// *different* `a` than the one passed on the first call, since only
+    /// `w` is meant to be cached. Same skip/availability posture as
+    /// `matmul_wt_matches_cpu_on_random_input` above.
+    #[test]
+    #[cfg(feature = "gpu")]
+    fn matmul_wt_cached_matches_cpu_and_reuses_the_upload_on_a_hit() {
+        if !available() {
+            eprintln!("skipping: no CUDA device available");
+            return;
+        }
+        let (t, n, m) = (5, 7, 3);
+        let mut rng = crate::rng::Rng::new(99);
+        let w: Vec<f32> = (0..m * n).map(|_| rng.uniform() * 2.0 - 1.0).collect();
+        let gpu = GpuMatmul::new().expect("device available per the check above");
+
+        for _ in 0..2 {
+            let a: Vec<f32> = (0..t * n).map(|_| rng.uniform() * 2.0 - 1.0).collect();
+            let expected = crate::ops::matmul_wt(&a, &w, t, n, m);
+            let actual = gpu.matmul_wt_cached(&a, "shared.weight", &w, t, n, m).expect("gemm should succeed on a real device");
+            for (e, g) in expected.iter().zip(actual.iter()) {
+                assert!((e - g).abs() < 1e-3, "expected {e}, got {g}");
+            }
+        }
+        assert_eq!(gpu.weight_cache.lock().unwrap().len(), 1, "both calls used the same key, so only one upload should be cached");
     }
 }

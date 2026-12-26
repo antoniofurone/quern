@@ -67,6 +67,15 @@ exactly this distinction).
   so at any of them. The GPU case (plausibly more favorable, per
   `gpu-wired-forward-pass.md`'s own finding about per-call transfer
   cost) is untested, a real gap, not assumed either way.
+- `gpu-weight-cache.md` — issue #84's device-side weight cache
+  (`src/gpu.rs`'s `GpuMatmul::matmul_wt_cached`, `qwen3.rs`'s only entry
+  point into the GPU path as of this change): does a cache hit still
+  match the CPU, does skipping the repeated `w` upload actually move
+  throughput on either `Qwen3-0.6B` or `Qwen3-30B-A3B`, and does the
+  cache's unbounded growth actually threaten VRAM on the MoE
+  checkpoint? **Not yet run** on real hardware — correctness confirmed
+  only via this no-GPU machine's CPU fallback path and the unchanged
+  real-model battery; see that file for what's still open.
 - `raw/` — the unedited log output `run_gpu_qualification.sh` downloads
   from each run, one file per run, timestamped and tagged by provider in
   the name (`-runpod-`, or `-gcp-`/untagged for the two kept for future
