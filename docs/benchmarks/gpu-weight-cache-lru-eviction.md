@@ -1,17 +1,16 @@
 # GPU weight cache eviction: does `--max-vram-pct` actually prevent the saturation seen in #84? (issue #96, GPU side)
 
-**Status: implemented and locally verified (build, unit tests, real-model
-regression battery); not yet re-run on real GPU hardware.** `gpu-weight-cache.md`
-(issue #84) found the GPU weight-upload cache's original unconditional growth
-genuinely saturates an RTX 4090's 24GB VRAM in roughly 9 seconds against
-`Qwen3-30B-A3B`'s MoE experts. This is the fix: a generic, budget-bounded,
-least-recently-used-evicting cache (`src/cache.rs`'s `BoundedCache`), sized to
-`--max-vram-pct` percent of the device's free VRAM at startup. The real-hardware
-question this still needs to answer — does VRAM actually plateau under the
-configured budget this time, instead of climbing to ~97% and triggering a mass
-fallback storm — is left open below, pending a decision on spending another
-RunPod run to re-verify it (the same model/prompt/scenario `gpu-weight-cache.md`
-already ran once).
+**Status: implemented, locally verified, and confirmed on real GPU hardware.**
+`gpu-weight-cache.md` (issue #84) found the GPU weight-upload cache's original
+unconditional growth genuinely saturates an RTX 4090's 24GB VRAM in roughly 9
+seconds against `Qwen3-30B-A3B`'s MoE experts. This is the fix: a generic,
+budget-bounded, least-recently-used-evicting cache (`src/cache.rs`'s
+`BoundedCache`), sized to `--max-vram-pct` percent of the device's free VRAM
+at startup. Re-run on the same model/prompt/scenario `gpu-weight-cache.md`
+already used once, on RunPod: VRAM plateaus at the configured budget instead
+of saturating, and the fallback storm is gone entirely (0 events vs. 102,667)
+— see "Real hardware (RunPod, RTX 4090): confirmed" below for the full
+numbers.
 
 ## Question being answered
 
@@ -98,17 +97,39 @@ doc comment for why that caps what can be confirmed here)
 - `cargo clippy --all-targets` / `--all-targets --features gpu`: both at the
   established baseline of 21 warnings, none in `cache.rs` or `gpu.rs`.
 
-## What real hardware would still need to confirm
+## Real hardware (RunPod, RTX 4090): confirmed
 
-- That `GpuMatmul::new`'s logged `budget_mb` is actually honored — VRAM usage,
-  sampled the same way `gpu-weight-cache.md`'s own `nvidia-smi` time series
-  was, should plateau near that figure on `Qwen3-30B-A3B` instead of climbing
-  to ~97% as it did before this fix.
-- Whether preventing the fallback storm changes `gpu-weight-cache.md`'s own
-  "throughput reverts to roughly CPU speed past the saturation point" finding
-  — plausible that it would, not yet measured.
+Re-ran `cloud/runpod/run_qwen3_moe_gpu_vram_qualification.sh` on this branch —
+the exact same model/prompt/scenario `gpu-weight-cache.md`'s own run used to
+originally find the pre-fix saturation (`--gpu`, `Qwen3-30B-A3B`, `--max
+200`, `nvidia-smi` sampled every 3s) — raw logs in
+`docs/benchmarks/raw/qwen3-moe-gpu-vram-{check,memlog}-runpod-Qwen3-30B-A3B-20261226T064731Z.{txt,csv}`.
+
+- **Budget honored**: `GpuMatmul::new` logged `free_mb=24825, total_mb=25252,
+  budget_mb=19860` (80% of free VRAM) at startup.
+- **VRAM plateaus instead of saturating**: observed usage climbed once to
+  **21,304 MiB** (out of 24,564 MiB total) and then stayed exactly there —
+  confirmed flat across every single one of the ~400 samples taken over the
+  full ~20-minute run, never climbing further. The ~1,444 MiB above the
+  19,860 MiB weight budget is the uncached per-call activation buffers
+  (`a_dev`/`y_dev`) plus CUDA/cuBLAS context overhead — accounted for by
+  design (see "What changed" above), not unexplained headroom.
+- **Zero fallback events, for the entire run**: `fallback_count=0` — a
+  complete elimination of `gpu-weight-cache.md`'s own 102,667-event fallback
+  storm on this identical scenario, not just an improvement.
+- **Generation completed normally**: `finish_reason: "length"`, all 200
+  tokens produced, text coherent throughout (European capitals, one per
+  sentence, no repetition or corruption).
+- **Throughput**: `prefill_tokens_per_sec=0.42`, `decode_tokens_per_sec=0.18`,
+  `load_ms=71747.12` (~71.7s to load ~57GB of weights). Both throughput
+  figures are in the same ~0.1–0.4 tok/s range already documented for this
+  MoE checkpoint pre-fix — eliminating the fallback storm did **not** turn
+  out to meaningfully change absolute throughput here, unlike the
+  "plausible" guess this section previously made. The real, separate
+  bottleneck (many small per-(token, expert) matmul calls instead of few
+  large ones) is tracked by issue #99, not this one.
 - The cuBLAS-path correctness tests (`matmul_wt_matches_cpu_on_random_input`,
-  `matmul_wt_cached_matches_cpu_and_reuses_the_upload_on_a_hit`) only ever run
-  on a machine with a real CUDA device — confirmed passing once already for
-  the pre-eviction cache (#84's own run); not yet re-confirmed against this
-  change specifically.
+  `matmul_wt_cached_matches_cpu_and_reuses_the_upload_on_a_hit`) aren't
+  re-confirmed by this particular run (it doesn't run the test suite, only
+  the CLI) — still only confirmed on real CUDA hardware for the pre-eviction
+  cache (#84's own run), not re-run against this change specifically.

@@ -103,10 +103,12 @@ exactly this distinction).
   this cache's own budget bookkeeping undercount what's genuinely
   resident. `insert_if_idle`'s `Arc::strong_count`-based eviction
   preference narrows, not eliminates, that gap. **Built and
-  locally verified (unit tests, the full real-model battery, clippy);
-  not yet re-run on real GPU hardware** — whether VRAM now actually
-  plateaus near the configured budget on `Qwen3-30B-A3B`, instead of
-  saturating as it did before this fix, is still open.
+  locally verified (unit tests, the full real-model battery, clippy)
+  and confirmed on real GPU hardware (RunPod, RTX 4090)**: VRAM
+  plateaus at 21,304 MiB (the configured budget plus uncached
+  activation buffers/context overhead) instead of saturating, and the
+  fallback storm is gone entirely (0 events vs. #84's 102,667) across
+  a full 200-token run.
 - `raw/` — the unedited log output `run_gpu_qualification.sh` downloads
   from each run, one file per run, timestamped and tagged by provider in
   the name (`-runpod-`, or `-gcp-`/untagged for the two kept for future
