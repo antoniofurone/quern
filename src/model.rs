@@ -29,7 +29,7 @@
 use crate::bpe::Bpe;
 use crate::hw;
 use crate::json;
-use crate::ops::{add_bias, gelu, layernorm, matmul, softmax};
+use crate::ops::{add_bias, add_in_place, gelu, layernorm, matmul, softmax};
 use crate::safetensors::ModelWeights;
 use std::fs;
 
@@ -235,9 +235,7 @@ impl Gpt2Model {
             let proj_b = self.tensor(&layer.proj_b);
             let mut proj = matmul(&att, &proj_w, tn, d, d);
             add_bias(&mut proj, &proj_b, tn, d);
-            for i in 0..tn * d {
-                x[i] += proj[i];
-            }
+            add_in_place(&mut x, &proj);
 
             // MLP block (pre-norm + residual).
             let ln2_w = self.tensor(&layer.ln2_w);
@@ -254,9 +252,7 @@ impl Gpt2Model {
             let fc2_b = self.tensor(&layer.fc2_b);
             let mut m = matmul(&u, &fc2_w, tn, ff, d);
             add_bias(&mut m, &fc2_b, tn, d);
-            for i in 0..tn * d {
-                x[i] += m[i];
-            }
+            add_in_place(&mut x, &m);
         }
 
         let ln_f_w = self.tensor("transformer.ln_f.weight");

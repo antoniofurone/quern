@@ -39,7 +39,7 @@
 
 use crate::hw;
 use crate::json;
-use crate::ops::{apply_rope, causal_gqa_attention, gelu, matmul_wt, rmsnorm};
+use crate::ops::{add_in_place, apply_rope, causal_gqa_attention, gelu, matmul_wt, rmsnorm};
 use crate::safetensors::ModelWeights;
 use crate::sp_bpe::SentencePieceBpe;
 use std::fs;
@@ -222,9 +222,7 @@ impl GemmaModel {
             let att = causal_gqa_attention(&q, &lc.k, &lc.v, tn, heads, kv_heads, hd, start_pos);
             let o_w = self.tensor(&layer.o_w);
             let proj = matmul_wt(&att, &o_w, tn, q_dim, d);
-            for i in 0..tn * d {
-                x[i] += proj[i];
-            }
+            add_in_place(&mut x, &proj);
 
             // MLP block (pre-norm + residual): GeGLU, gelu_tanh(gate) * up.
             let ln2_w = self.tensor(&layer.ln2_w);
@@ -241,9 +239,7 @@ impl GemmaModel {
             let fuse: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| g * u).collect();
             let down_w = self.tensor(&layer.down_w);
             let down = matmul_wt(&fuse, &down_w, tn, ff, d);
-            for i in 0..tn * d {
-                x[i] += down[i];
-            }
+            add_in_place(&mut x, &down);
         }
 
         let norm_w = self.tensor("model.norm.weight");

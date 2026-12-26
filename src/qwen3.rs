@@ -91,7 +91,7 @@ use crate::bpe::Bpe;
 use crate::gpu;
 use crate::hw;
 use crate::json;
-use crate::ops::{apply_rope, causal_gqa_attention, moe_topk, rmsnorm, silu};
+use crate::ops::{add_in_place, apply_rope, causal_gqa_attention, moe_topk, rmsnorm, silu};
 use crate::safetensors::ModelWeights;
 use rayon::prelude::*;
 use std::fs;
@@ -540,9 +540,7 @@ impl Qwen3Model {
 
             let o_w = self.tensor(&layer.o_w);
             let proj = self.matmul.matmul_wt(&att, &o_w, total_tn, q_dim, d);
-            for i in 0..total_tn * d {
-                x[i] += proj[i];
-            }
+            add_in_place(&mut x, &proj);
 
             // MLP block (pre-norm + residual): SwiGLU, silu(gate) * up --
             // either one dense MLP over every item's rows concatenated, or
@@ -571,9 +569,7 @@ impl Qwen3Model {
                     out
                 }
             };
-            for i in 0..total_tn * d {
-                x[i] += down[i];
-            }
+            add_in_place(&mut x, &down);
         }
 
         let norm_w = self.tensor("model.norm.weight");

@@ -1,13 +1,16 @@
 # Continuous batching: correctness + CPU throughput (issue #64)
 
-**Status: measured, on this project's own dev machine, 2026-12-26.**
-Correctness: **pass** — identical output, batched vs. unbatched, across
-18 total requests (3-way and 6-way concurrent, each run twice). CPU
-throughput: **regression, reproducible, not noise** — `--continuous-
-batching` makes concurrent decode *slower* than plain unbatched
-concurrency (issue #20) for `Qwen3-0.6B` under this load. Root cause
-identified; fixing it is out of scope here, tracked separately (issue
-#88).
+**Status: measured, on this project's own dev machine, 2026-12-26,
+updated the same day after issue #88 landed.** Correctness: **pass** —
+identical output, batched vs. unbatched, across every request in every
+run below. CPU throughput: **regression, reproducible, not noise** —
+`--continuous-batching` makes concurrent decode *slower* than plain
+unbatched concurrency (issue #20) for `Qwen3-0.6B` under this load.
+#88 parallelized the elementwise kernels this doc's original root-cause
+analysis pointed at — correctly, and without regressing the unbatched
+baseline (a real regression risk found and fixed along the way, see
+below) — but it did **not** meaningfully close this gap. The remaining
+bottleneck is still open; see "Follow-up: issue #88" below.
 
 ## Question being answered
 
@@ -123,6 +126,77 @@ accepted.
   each individual host↔device round trip already is. Worth a real
   RunPod run before drawing any conclusion either way, not assumed from
   this CPU result.
+
+## Follow-up: issue #88 (parallelizing `ops.rs`'s elementwise kernels)
+
+**What changed:** `ops::rmsnorm`/`layernorm`/`add_bias` now split `t`
+rows across the current rayon thread pool the same way `matmul`/
+`matmul_wt` already do (new private `rows_per_chunk` helper), and a new
+`ops::add_in_place(dst, src)` replaced every model family's identical
+hand-rolled residual-add loop (`model.rs`, `gemma.rs`, `qwen2.rs`,
+`llama.rs`, `qwen3.rs` — ten call sites, two per family), parallelized
+across the whole flat buffer rather than by row (nothing here reduces
+across rows the way rmsnorm's mean/RMS does, so there's no row boundary
+to respect).
+
+**A real regression found and fixed before this ever reached a
+benchmark run:** a single row (`t == 1`, the shape of every plain,
+unbatched decode step) always collapses to exactly one chunk under this
+split — dispatching that single chunk through rayon's parallel-iterator
+machinery is pure scheduling overhead for zero actual parallelism, paid
+on *every* decode step regardless of batching. Caught by re-measuring
+the plain `--max-concurrent` (unbatched) baseline after the first pass
+of this change and finding the 6-way case had drifted to ~37.3s from
+the ~33.4–34.7s in the "Result" section above — not what #88 was
+supposed to touch at all. Root-caused to two places making the same
+mistake: `rmsnorm`/`layernorm`/`add_bias` now take an explicit
+sequential fast path whenever `t < 2`, and `add_in_place` takes one
+whenever its chunk size would already cover its whole buffer (its
+floor, `MIN_ADD_CHUNK = 16384`, is deliberately much higher than
+matmul's own `MIN_MATMUL_CHUNK = 256` — a plain add costs O(1) per
+element, not O(n) like a dot product, so a chunk sized for matmul's
+dispatch overhead to pay off is nowhere near big enough to pay off for
+a trivial add). After both fixes, the unbatched baseline measured back
+in its original range — confirmed below, not assumed.
+
+**Result, same machine, same methodology as above, re-measured after
+both fixes** (`--threads 2 --max-ram-pct 80`, deterministic
+`temperature: 0, seed: 42`, `qwen3::tests::batched_forward_matches_
+sequential_forward_per_item` plus every family's own
+`incremental_forward_matches_single_pass_forward` real-model test
+re-run and still passing, confirming zero correctness regression):
+
+  | concurrent requests | unbatched (issue #20) | `--continuous-batching` |
+  |---|---|---|
+  | 3 | 19.92s | 27.02s |
+  | 6 | 34.26s / 35.48s (two runs) | 38.37s / 38.93s (two runs) |
+
+  Unbatched is back in its original range (19.00s / 33.4–34.7s) — the
+  fast-path fixes above genuinely undid the regression #88 would
+  otherwise have introduced. But `--continuous-batching` is still
+  **~11–36% slower** than unbatched, essentially unchanged from before
+  #88 (was ~10–35% slower). Batching itself was confirmed still
+  working at full strength throughout — `RUST_LOG=debug` on the 6-way
+  run showed *every one* of 40 `forward_batch` calls hit the full
+  `batch_size: 6` (even cleaner than this doc's original 39-of-41) — so
+  this isn't an artifact of the batching window failing to collect a
+  full batch.
+
+**Honest conclusion:** the elementwise kernels were a real, verified
+inefficiency (single-threaded while matmul wasn't) and are now
+correctly parallelized — but they were not, in fact, the dominant cost
+behind `--continuous-batching`'s CPU regression. Something else is. No
+new hypothesis is asserted here without profiling to back it up — a
+plausible candidate, *not confirmed*, is the fixed per-step cost of
+`generate::run_batcher`'s cross-thread channel round trip (one
+`mpsc` send + receive pair per in-flight request per decode step,
+something unbatched concurrency's direct-call path never pays), but
+this needs actual instrumentation (`Instant::now()` spans around the
+collection window, the channel round trip, and `forward_batch` itself,
+or a profiler) to confirm rather than another guess-and-measure pass.
+Tracked as a new, separate issue rather than reopening #88 (whose own,
+correctly-scoped fix is done and verified) or further scope-creeping
+this PR.
 
 ## Why `--continuous-batching` stays opt-in, default off
 
