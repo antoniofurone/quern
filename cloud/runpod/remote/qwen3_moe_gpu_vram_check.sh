@@ -76,15 +76,27 @@ if [[ "$FETCH_EXIT" -ne 0 ]]; then
   exit "$FETCH_EXIT"
 fi
 
+echo "== free -h (after download, before load -- this run's own cgroup/host RAM, for comparison against qwen3-moe-qualification.md's own run history) ==" | tee -a "$RESULT_FILE"
+free -h | tee -a "$RESULT_FILE"
+
 echo "== Starting background GPU memory sampler (every 3s, nvidia-smi --query-gpu, csv) ==" | tee -a "$RESULT_FILE"
+# Both stdout *and* stderr redirected away from this script's own fds --
+# found the hard way (2026-12-26, first run of this script): leaving
+# stderr attached (only stdout was redirected to $MEM_LOG) kept the SSH
+# session that invoked this whole script from ever closing, even well
+# after this script itself had finished and written its own
+# RESULT_MARKER line, because the backgrounded subshell's inherited
+# stderr fd was still open on that channel. `disown` on top so the
+# shell's own job table doesn't hold a reference either.
 (
   echo "timestamp,memory.used_mib,memory.total_mib,utilization.gpu_pct"
   while true; do
     echo "$(date -u +%FT%T.%3NZ),$(nvidia-smi --query-gpu=memory.used,memory.total,utilization.gpu --format=csv,noheader,nounits | tr -d ' ')"
     sleep 3
   done
-) > "$MEM_LOG" &
+) > "$MEM_LOG" 2>&1 &
 SAMPLER_PID=$!
+disown "$SAMPLER_PID" 2>/dev/null || true
 trap 'kill "$SAMPLER_PID" 2>/dev/null || true' EXIT
 
 echo "== CLI run: --gpu, --max $MAX_TOKENS (long enough to statistically touch many of the 128 experts/layer) ==" | tee -a "$RESULT_FILE"

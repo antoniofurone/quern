@@ -42,7 +42,17 @@ cleanup() {
 }
 trap cleanup EXIT
 
-SSH="ssh -i $KEY_FILE -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 -p $SSH_PORT"
+# ServerAlive* on top of every other script's own SSH options here: this
+# one starts a background process on the remote end (the GPU memory
+# sampler, see remote/qwen3_moe_gpu_vram_check.sh's own comment on a real
+# stderr-fd bug that caused this exact session to hang for ~15 minutes
+# past the remote script's actual completion, 2026-12-26) -- redirecting
+# that process's fds fixes the known cause, but a keepalive is cheap
+# insurance against *any* silently-stale connection (a real possibility
+# independent of that fix) rather than relying on a human noticing and
+# killing the hung ssh process by hand, which is what actually happened
+# that first time.
+SSH="ssh -i $KEY_FILE -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -p $SSH_PORT"
 
 echo "== Uploading remote/qwen3_moe_gpu_vram_check.sh ==" >&2
 scp -i "$KEY_FILE" -o StrictHostKeyChecking=accept-new -P "$SSH_PORT" -q \
