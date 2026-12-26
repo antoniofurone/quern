@@ -173,6 +173,45 @@ impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
+
+    /// How many bytes this cache's own entries currently count against
+    /// its budget -- cross-module (`gpu.rs`, issue #111), not test-only:
+    /// a caller holding *two* separate `BoundedCache` instances that
+    /// together draw on one real, shared resource (e.g. one GPU's VRAM,
+    /// split between an F32 weight cache and a BF16 one) needs this to
+    /// compute a combined live budget before calling
+    /// [`BoundedCache::set_budget_bytes`]/`insert_if_idle` on either one
+    /// -- see `gpu.rs`'s `GpuMatmul::live_combined_budget_bytes`.
+    pub(crate) fn used_bytes(&self) -> u64 {
+        self.used_bytes
+    }
+
+    /// Overrides this cache's own byte budget, effective starting with
+    /// its *next* eviction/insert decision (issue #111) -- for a caller
+    /// that wants a live, externally recomputed figure (e.g. real free
+    /// VRAM queried fresh via `cudarc`'s `mem_get_info`, shared across
+    /// two independent `BoundedCache` instances) instead of the fixed
+    /// value given to [`BoundedCache::new`] once at construction, which
+    /// can't see any pressure that arises afterward (another cache's own
+    /// growth, a concurrent request's activation buffers, another
+    /// process on the same device, ...). Doesn't itself evict anything:
+    /// a lower budget than what's currently resident only takes effect
+    /// the next time `insert`/`insert_if_idle` actually runs, exactly
+    /// like the construction-time budget always did.
+    pub(crate) fn set_budget_bytes(&mut self, budget_bytes: u64) {
+        self.budget_bytes = budget_bytes;
+    }
+
+    /// This cache's own current byte budget -- test-only, to confirm a
+    /// caller computed the right *per-cache* figure (e.g. a combined
+    /// multi-cache budget minus the other cache's own `used_bytes()`,
+    /// issue #111's own double-booking bug) rather than asserting on
+    /// `used_bytes()`/eviction behavior alone, which a wrong budget can
+    /// still pass under light enough load to not yet overflow real VRAM.
+    #[cfg(test)]
+    pub(crate) fn budget_bytes(&self) -> u64 {
+        self.budget_bytes
+    }
 }
 
 #[cfg(test)]
@@ -301,5 +340,31 @@ mod tests {
         cache.insert_if_idle("c", 3, 10, |_| false);
         assert_eq!(cache.get(&"a"), Some(1), "a should survive: it was busy, nothing else to evict");
         assert_eq!(cache.get(&"c"), Some(3), "c must still be cached even though the budget is now exceeded");
+    }
+
+    #[test]
+    fn used_bytes_tracks_insertions_and_evictions() {
+        let mut cache: BoundedCache<&str, u32> = BoundedCache::new(100);
+        assert_eq!(cache.used_bytes(), 0);
+        cache.insert("a", 1, 10);
+        assert_eq!(cache.used_bytes(), 10);
+        cache.insert("b", 2, 20);
+        assert_eq!(cache.used_bytes(), 30);
+    }
+
+    #[test]
+    fn set_budget_bytes_only_takes_effect_on_the_next_insert() {
+        let mut cache: BoundedCache<&str, u32> = BoundedCache::new(100);
+        cache.insert("a", 1, 90);
+        // Shrink the budget below what's already resident -- nothing is
+        // evicted just by calling this; a is still over the new budget
+        // but untouched until the next insert actually runs.
+        cache.set_budget_bytes(10);
+        assert_eq!(cache.get(&"a"), Some(1), "lowering the budget alone evicts nothing");
+        // Now an insert runs against the new, lower budget: a (the only
+        // entry, least-recently-used by definition) must go to make room.
+        cache.insert("b", 2, 10);
+        assert_eq!(cache.get(&"a"), None, "a should have been evicted once an insert ran under the new budget");
+        assert_eq!(cache.get(&"b"), Some(2));
     }
 }

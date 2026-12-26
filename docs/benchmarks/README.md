@@ -188,6 +188,49 @@ exactly this distinction).
   run already measured `embed`'s remaining cost (~630ms/step) closely
   enough that this fix's effect is implied by those numbers rather
   than needing a fresh cloud run to re-confirm from scratch.
+- `bf16-native-gpu-gemm.md` — issue #111's fix: a BF16-on-disk weight is
+  uploaded to the GPU as its raw 16-bit pattern (halving that weight's
+  VRAM footprint once cached), widened to `f32` with a tiny CUDA kernel
+  compiled at runtime via `nvrtc` and run **on the device itself**, then
+  fed through the same `f32` `cublasGemm` call the rest of this module
+  already uses — for the ~38% of calls that are a genuine GPU cache
+  miss, the complement of #106's own ~62% cache-hit fix. **The first
+  attempt (raw `cublasGemmEx` FFI with a mixed BF16/F32 operand pair)
+  was run on real hardware and failed outright**
+  (`CUBLAS_STATUS_NOT_SUPPORTED` on every call, cascading to a VRAM/OOM
+  pressure the user spotted on the RunPod console) — cuBLAS's own
+  BF16 support requires both input operands to share the type, which
+  research confirmed from multiple independent sources. The device-side
+  widening kernel above is the fix that followed from that finding.
+  Run on real hardware, it confirmed the cuBLAS fix itself works (zero
+  `CUBLAS_STATUS_NOT_SUPPORTED`), but surfaced a *second* real bug:
+  `CUDA_ERROR_OUT_OF_MEMORY` 47,832 times, from a ratchet in the
+  shared-VRAM-budget formula #111 itself introduced, found by
+  re-deriving the math rather than another cloud run: `already_used_by_both
+  + free_bytes * pct / 100` drifts the effective VRAM ceiling from
+  `pct`% of total towards *all* of it as the two caches grow, instead
+  of staying pinned; the fix, `(free_bytes + already_used_by_both) *
+  pct / 100`, is stable under the caches' own growth but still reacts
+  to everything else that changes how much VRAM is free. That fix was
+  itself run on real hardware and surfaced a third real bug, this one
+  independent of the first two: each of the two caches applied the
+  combined ceiling as if it were its own, letting either cache alone
+  grow to the full shared allowance regardless of what the other
+  already held, so the two could sum to roughly double the intended
+  ceiling, confirmed from that run's own numbers (27.6 GiB uploaded
+  cumulatively against a 24.7 GiB device). Fixed by subtracting the
+  other cache's current usage before handing a cache its own budget.
+  **Locally verified** (4 new unit tests for the ratchet formula,
+  runnable without a device; a new regression assertion in the
+  existing shared-budget GPU-only test; clippy confirmed unchanged
+  from `main`'s own current baseline). **Confirmed fixed on real
+  hardware**: a fourth RunPod run against the same scenario was a
+  clean pass -- zero `CUDA_ERROR_OUT_OF_MEMORY`, zero
+  `CUBLAS_STATUS_NOT_SUPPORTED`, and `decode_tokens_per_sec=0.69`, the
+  best result on this scenario of any run in this chain (better than
+  #106's own 0.32 baseline). Scoped to the single-call GPU path only
+  (q/k/v/o, router, `lm_head`, `swiglu`'s three calls); the batched
+  MoE expert-matmul path is split off into issue #116.
 - `raw/` — the unedited log output `run_gpu_qualification.sh` downloads
   from each run, one file per run, timestamped and tagged by provider in
   the name (`-runpod-`, or `-gcp-`/untagged for the two kept for future

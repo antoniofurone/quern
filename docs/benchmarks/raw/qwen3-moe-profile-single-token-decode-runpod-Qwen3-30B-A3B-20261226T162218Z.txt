@@ -1,0 +1,126 @@
+== 2026-12-26T16:25:07Z ==
+== nvidia-smi ==
+Sat Dec 26 16:25:07 2026       
++-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 595.112.13             Driver Version: 595.112.13     CUDA Version: 13.2     |
++-----------------------------------------+------------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|                                         |                        |               MIG M. |
+|=========================================+========================+======================|
+|   0  NVIDIA GeForce RTX 4090        On  |   00000000:C1:00.0 Off |                  Off |
+|  0%   26C    P8             15W /  450W |       1MiB /  24564MiB |      0%      Default |
+|                                         |                        |                  N/A |
++-----------------------------------------+------------------------+----------------------+
+
++-----------------------------------------------------------------------------------------+
+| Processes:                                                                              |
+|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |
+|        ID   ID                                                               Usage      |
+|=========================================================================================|
+|  No running processes found                                                             |
++-----------------------------------------------------------------------------------------+
+== Checking for cuBLAS runtime (matches quern's pinned cuda-12000 feature) ==
+libcublas.so already present -- skipping install
+== Installing Rust (rustup, stable) ==
+rustc 1.101.0 (4fe83d837 2026-12-22)
+== Cloning quern @ bf16-native-gpu-gemm ==
+67f7bceed8ad24d80b0c0f5dad6deb9d2cee59e1
+== cargo build --release --features gpu ==
+   Compiling chunked_transfer v1.5.0
+   Compiling minijinja v3.1.0
+   Compiling either v1.19.0
+   Compiling smallvec v1.16.7
+   Compiling httpdate v1.0.4
+   Compiling ascii v1.1.0
+   Compiling nu-ansi-term v0.50.3
+   Compiling regex-automata v0.4.19
+   Compiling memmap2 v0.9.12
+   Compiling tiny_http v0.12.0
+   Compiling rayon v1.12.0
+   Compiling sysinfo v0.40.5
+   Compiling tracing-serde v0.2.1
+   Compiling matchers v0.2.0
+   Compiling minijinja-contrib v3.1.0
+   Compiling tracing-attributes v0.1.32
+   Compiling tracing v0.1.45
+   Compiling tracing-subscriber v0.3.24
+   Compiling quern v0.1.0 (/root/quern)
+    Finished `release` profile [optimized] target(s) in 15.13s
+== Downloading Qwen/Qwen3-30B-A3B (sharded, ~61GB) ==
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/config.json -> /root/models/Qwen3-30B-A3B/config.json
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/vocab.json -> /root/models/Qwen3-30B-A3B/vocab.json
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/merges.txt -> /root/models/Qwen3-30B-A3B/merges.txt
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/tokenizer.json -> /root/models/Qwen3-30B-A3B/tokenizer.json
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/tokenizer_config.json -> /root/models/Qwen3-30B-A3B/tokenizer_config.json
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model.safetensors.index.json -> /root/models/Qwen3-30B-A3B/model.safetensors.index.json
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00001-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00001-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00002-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00002-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00003-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00003-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00004-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00004-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00005-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00005-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00006-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00006-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00007-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00007-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00008-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00008-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00009-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00009-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00010-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00010-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00011-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00011-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00012-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00012-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00013-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00013-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00014-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00014-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00015-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00015-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00016-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00016-of-00016.safetensors
+fatto: modello pronto in /root/models/Qwen3-30B-A3B
+== Generation (20 tokens, RUST_LOG=debug) ==
+== Generated text ==
+{"timestamp":"2026-12-26T16:29:18.828421Z","level":"INFO","fields":{"message":"GPU active for matmul (cuBLAS)"},"target":"quern::gpu"}
+{"timestamp":"2026-12-26T16:29:19.262286Z","level":"INFO","fields":{"message":"model weights loaded","load_ms":68878.23},"target":"quern::generate"}
+{"timestamp":"2026-12-26T16:29:19.262361Z","level":"INFO","fields":{"message":"model loaded","family":"qwen3","layers":48,"d":2048,"heads":32,"kv_heads":4,"vocab":151936,"ctx":40960},"target":"quern::generate"}
+ its{"timestamp":"2026-12-26T16:29:50.532492Z","level":"INFO","fields":{"message":"generation complete","prefill_tokens":10,"prefill_ms":2479.68,"prefill_tokens_per_sec":4.03,"decode_tokens":20,"decode_ms":28790.06,"decode_tokens_per_sec":0.69,"context_len":29,"finish_reason":"length"},"target":"quern::generate"}
+
+== Per-decode-step breakdown (prefill excluded) ==
+n=19 decode steps
+
+        step       attn_ms        moe_ms      embed_ms    lm_head_ms   gpu_gemm_ns   gpu_dtoh_ns  ram_decode_ns   ram_lock_ns      gpu_miss      ram_miss
+           1         98.64       2454.47         0.006          4.90      11469348      26310556    1389971379      56000930          1197          1137
+           2         26.09       1687.14         0.005          4.90       9954262      26661921     912897080      37858138          1152           843
+           3         27.01       1485.25         0.005          4.89       9567556      26550316     802667871      35587480          1152           747
+           4         27.73       1208.44         0.005          4.89       9582246      26614759     551190126      27843075          1152           513
+           5         28.43       1406.94         0.005          4.99       9827084      26649715     661994510      31759488          1152           606
+           6         28.63       1362.99         0.005          4.89       9764237      26685432     663450733      33465143          1152           612
+           7         29.57       1453.44         0.005          4.89       9619291      26681481     737006395      36979995          1152           675
+           8         29.73       1488.04         0.005          4.90       9779861      26686842     830831409      42868874          1152           768
+           9         31.13       1813.51         0.005          4.90      10279495      26839010     942417823      51418476          1152           837
+          10         32.27       1446.21         0.005          4.89      10413417      26756838     687662124      38845012          1152           609
+          11         31.70       1145.94         0.005          4.89      10284095      26687421     402286620      22832830          1152           366
+          12         33.98       1336.72         0.005          4.89      10660649      26971803     542678730      35973450          1152           474
+          13         32.13       1289.96         0.004          4.89       9986388      26664144     576511918      30559192          1152           531
+          14         34.88       1179.61         0.005          4.89       9929030      26739255     399855808      20660686          1152           360
+          15         34.33       1547.21         0.005          4.90      10168145      26642454     706774390      32954978          1152           633
+          16         33.09       1383.15         0.005          4.90       9916971      26558853     705232138      32919709          1152           654
+          17         34.37       1467.62         0.004          4.89       9747970      27193288     781458712      33470048          1152           726
+          18         35.32       1413.72         0.005          4.90       9984337      26816156     692537197      34349792          1152           636
+          19         36.00       1452.77         0.005          4.90      10218395      26608618     674525004      36343213          1152           618
+
+Steady-state average over the last 16 of 19 decode steps (first 3 skipped as cold-cache warm-up):
+  embed_ms=0.005  attn_ms=32.08  moe_ms=1399.77  lm_head_ms=4.90  (sum=1436.75)
+  share: embed=0.0%  attn=2.2%  moe=97.4%  lm_head=0.3%
+
+Per-category cache misses, summed over the same 16 steady-state steps:
+  category    gpu_miss      gpu_MB    ram_miss      ram_MB
+     embed           0         0.0           0         0.0
+      attn           0         0.0           0         0.0
+  mlp_norm           0         0.0           0         0.0
+    router           0         0.0           0         0.0
+   experts       18432    115964.1        9618     60511.2
+   lm_head           0         0.0           0         0.0
+
+GPU time split over the 16 steady-state steps (upload_ns is cache-miss uploads only; gemm_ns is launch overhead, not kernel time -- see comment above):
+  upload=8164.01ms  gemm=160.16ms  dtoh(includes device compute)=427.80ms
+  share: upload=93.3%  gemm=1.8%  dtoh=4.9%
+
+Host-RAM decode-cache time split over the 16 steady-state steps (decode_ns is BF16->F32 conversion on a miss; lock_ns is every Mutex acquisition on this cache, hit or miss, including the O(n) LRU-eviction scan):
+  decode=10556.41ms  lock=543.24ms
+
+GPU weight cache over all 19 decode steps (cumulative, not just steady-state): hits=4534 misses=21933 hit_rate=17.1% miss_bytes=138051846144 (138051.8 MB decoded+uploaded on misses)
+== RESULT_MARKER exit=0 ==
