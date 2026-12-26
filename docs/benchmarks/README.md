@@ -53,8 +53,14 @@ exactly this distinction).
   suspect (`ops.rs`'s elementwise kernels — `rmsnorm`, residual/bias
   adds — weren't rayon-parallel the way `matmul`/`matmul_wt` are) and
   confirmed, by re-measuring, that it wasn't the real cause: the gap
-  barely moved. The actual bottleneck is still open, tracked as issue
-  #90. The GPU case (plausibly more favorable, per
+  barely moved. Issue #90 then instrumented `run_batcher` itself
+  (per-batch and per-step timing) instead of guessing a third time,
+  and found the real cause: a pre-existing dispatch-heuristic mismatch
+  in `matmul`/`matmul_wt` (predates #64/#88) that batching's
+  `t == batch_size` calls expose when `--threads` exceeds the batch
+  size — measured as catastrophically worse (not just somewhat worse)
+  in that specific configuration. Fix tracked separately as issue #92.
+  The GPU case (plausibly more favorable, per
   `gpu-wired-forward-pass.md`'s own finding about per-call transfer
   cost) is untested, a real gap, not assumed either way.
 - `raw/` — the unedited log output `run_gpu_qualification.sh` downloads
