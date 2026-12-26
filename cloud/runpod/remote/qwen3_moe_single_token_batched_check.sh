@@ -26,10 +26,18 @@ AFTER_REF="${2:?usage: qwen3_moe_single_token_batched_check.sh <before-ref> <aft
 MODEL_REPO="${3:-Qwen/Qwen3-30B-A3B}"
 MODEL_DIR_NAME="$(basename "$MODEL_REPO")"
 MODEL_DIR="$HOME/models/$MODEL_DIR_NAME"
-SMALL_MODEL_DIR="$HOME/models/Qwen3-0.6B"
+SMALL_MODEL_DIR="$HOME/quern-after/models/Qwen3-0.6B"
 RESULT_FILE="$HOME/quern-moe-single-token-batched-result.txt"
 MAX_TOKENS=20
 PROMPT="Tell me a short fact about the planet Mars."
+# The default budget (50% of the cgroup's available RAM) reproducibly
+# OOM-kills (exit 137) while loading this ~57GB checkpoint on a RunPod
+# pod whose cgroup memory limit -- observed varying 82-100GB across
+# otherwise-identical runs -- is far tighter than its nominal instance
+# RAM; a 20% budget loads reliably on the same pods (confirmed during
+# issue #101's own verification). Applied identically to both builds,
+# so it doesn't bias the BEFORE/AFTER comparison.
+MAX_RAM_PCT=20
 
 {
   echo "== $(date -u +%FT%TZ) =="
@@ -89,8 +97,8 @@ if [[ "$CORRECTNESS_EXIT" -ne 0 ]]; then
   echo "== RESULT_MARKER exit=$CORRECTNESS_EXIT (correctness test failed -- see above) ==" | tee -a "$RESULT_FILE"
   exit "$CORRECTNESS_EXIT"
 fi
-if grep -q "skipping: no CUDA device available" <<<"$CORRECTNESS_OUT"; then
-  echo "== RESULT_MARKER exit=1 (test skipped -- expected a real GPU on this pod, not a silent pass) ==" | tee -a "$RESULT_FILE"
+if grep -q "skipping:" <<<"$CORRECTNESS_OUT"; then
+  echo "== RESULT_MARKER exit=1 (test skipped -- expected it to actually run and assert on this pod, not skip for any reason, see the skip message above) ==" | tee -a "$RESULT_FILE"
   exit 1
 fi
 if ! grep -q "test result: ok. 1 passed" <<<"$CORRECTNESS_OUT"; then
@@ -116,7 +124,7 @@ run_generation() {
   local label="$1" binary="$2" log_file="$3"
   echo "== Part 2: $label generation ($MAX_TOKENS tokens) ==" | tee -a "$RESULT_FILE"
   set +e
-  QUERN_LOG_FORMAT=json RUST_LOG=debug "$binary" --model-dir "$MODEL_DIR" --seed 42 --temp 0 --max "$MAX_TOKENS" --gpu "$PROMPT" \
+  QUERN_LOG_FORMAT=json RUST_LOG=debug "$binary" --model-dir "$MODEL_DIR" --seed 42 --temp 0 --max "$MAX_TOKENS" --max-ram-pct "$MAX_RAM_PCT" --gpu "$PROMPT" \
     </dev/null >"$log_file" 2>&1
   local run_exit=$?
   set -e
