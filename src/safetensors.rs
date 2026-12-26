@@ -30,6 +30,7 @@
 use crate::cache::BoundedCache;
 use crate::json::{self, Value};
 use memmap2::Mmap;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::sync::atomic::AtomicU64;
@@ -225,6 +226,43 @@ impl SafeTensors {
         let abs_end = self.data_start + row_end;
         let slice = self.backing.bytes().get(abs_start..abs_end).ok_or_else(|| format!("offset fuori range per '{name}'"))?;
         Self::decode_bytes(slice, &e.dtype, name)
+    }
+
+    /// Returns tensor `name`'s raw BF16 bit pattern -- one `u16` per
+    /// element, no widening to `f32` at all -- or `Ok(None)` if it's F32
+    /// on disk to begin with (issue #111): a caller wanting to upload a
+    /// weight straight to cuBLAS's native BF16 GEMM support, instead of
+    /// paying for a host-side BF16->F32 decode it will never actually
+    /// use, falls back to [`SafeTensors::get_f32_view`]'s ordinary path
+    /// on `None`, not an error -- there's no BF16 bit pattern to hand
+    /// back for a tensor that was never BF16.
+    ///
+    /// Zero-copy (`Cow::Borrowed`) whenever the host is little-endian and
+    /// the tensor's byte offset is 2-aligned -- same reasoning as
+    /// `get_f32_view`'s own doc comment, at half the element size.
+    /// Decodes into an owned `Vec` only as the rare unaligned fallback.
+    pub fn get_bf16_bits(&self, name: &str) -> Result<Option<Cow<'_, [u16]>>, String> {
+        let e = self.entries.get(name).ok_or_else(|| format!("tensore mancante: {name}"))?;
+        if e.dtype != "BF16" {
+            return Ok(None);
+        }
+        let (start, end) = e.offset;
+        let abs_start = self.data_start + start;
+        let slice = self.backing.bytes().get(abs_start..self.data_start + end).ok_or_else(|| format!("offset fuori range per '{name}'"))?;
+        if !slice.len().is_multiple_of(2) {
+            return Err(format!("tensore '{name}': lunghezza byte non multipla di 2"));
+        }
+        if cfg!(target_endian = "little") && (slice.as_ptr() as usize).is_multiple_of(2) {
+            // Safety: alignment and length were just checked, matching
+            // `decode_bytes`'s own F32 branch at half the element size;
+            // the host being little-endian matches safetensors' fixed
+            // little-endian layout, so no byte-swap is needed to view
+            // these bytes as `[u16]` in place.
+            let bits = unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u16, slice.len() / 2) };
+            Ok(Some(Cow::Borrowed(bits)))
+        } else {
+            Ok(Some(Cow::Owned(slice.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect())))
+        }
     }
 
     /// Shared decode logic between [`SafeTensors::get_f32_view`] (the
@@ -537,6 +575,30 @@ impl ModelWeights {
         }
     }
 
+    /// Returns tensor `name`'s raw BF16 bit pattern (issue #111), or
+    /// `Ok(None)` if it's F32 on disk -- see `SafeTensors::get_bf16_bits`'s
+    /// own doc comment for why a caller falls back to the ordinary F32
+    /// path on `None`, not an error. `Cached` delegates straight to
+    /// `inner`, bypassing its own whole-tensor F32 decode cache entirely
+    /// -- same reasoning as `get_f32_row`'s own doc comment: this path
+    /// never produces an `f32` decode at all, so there's nothing of that
+    /// cache's own shape to hit or miss. `Quantized` tensors are never
+    /// BF16 by the time they reach this point (`quantize` consumes a
+    /// `Single`/`Sharded` value and replaces every rank->=2 tensor with
+    /// an int8 `QuantizedTensor` -- see that function's own doc comment),
+    /// so this always returns `Ok(None)` for that variant.
+    pub fn get_bf16_bits(&self, name: &str) -> Result<Option<Cow<'_, [u16]>>, String> {
+        match self {
+            ModelWeights::Single(st) => st.get_bf16_bits(name),
+            ModelWeights::Sharded { shards, tensor_shard } => {
+                let &i = tensor_shard.get(name).ok_or_else(|| format!("tensore mancante: {name}"))?;
+                shards[i].get_bf16_bits(name)
+            }
+            ModelWeights::Cached { inner, .. } => inner.get_bf16_bits(name),
+            ModelWeights::Quantized { .. } => Ok(None),
+        }
+    }
+
     /// Cumulative `(hits, misses, miss_bytes)` on the host-RAM BF16->F32
     /// decode cache since `self` was built, or `None` when `self` isn't
     /// a `Cached` variant at all (no BF16 tensors to cache -- see
@@ -724,6 +786,49 @@ mod tests {
         let st = SafeTensors::load(path.to_str().unwrap(), u64::MAX).unwrap();
         assert_eq!(st.get_f32_view("w").unwrap().into_owned(), vec![1.0, 2.0, -3.5, 0.0]);
         fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn get_bf16_bits_returns_the_raw_bit_pattern_undecoded() {
+        let path = std::env::temp_dir().join("quern_test_bf16_bits.safetensors");
+        write_tiny_bf16_safetensors(&path, &[1.0, 2.0, -3.5, 0.0]);
+        let st = SafeTensors::load(path.to_str().unwrap(), u64::MAX).unwrap();
+        let bits = st.get_bf16_bits("w").unwrap().expect("w is BF16");
+        // Each f32's own top 16 bits, little-endian, same encoding
+        // `write_tiny_bf16_safetensors` wrote -- confirming this really
+        // is the raw bit pattern, not a disguised f32 decode.
+        let expected: Vec<u16> = [1.0f32, 2.0, -3.5, 0.0].iter().map(|f| (f.to_bits() >> 16) as u16).collect();
+        assert_eq!(bits.as_ref(), expected.as_slice());
+        fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn get_bf16_bits_returns_none_for_an_f32_tensor() {
+        let path = std::env::temp_dir().join("quern_test_bf16_bits_on_f32.safetensors");
+        write_tiny_safetensors(&path, 0);
+        let st = SafeTensors::load(path.to_str().unwrap(), u64::MAX).unwrap();
+        assert_eq!(st.get_bf16_bits("w").unwrap(), None, "w is F32 on disk, not BF16");
+        fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn model_weights_get_bf16_bits_bypasses_the_ram_cache_entirely() {
+        let path = std::env::temp_dir().join("quern_test_bf16_bits_cached");
+        fs::create_dir_all(&path).unwrap();
+        write_tiny_bf16_safetensors(&path.join("model.safetensors"), &[1.0, 2.0, -3.5, 0.0]);
+        let w = ModelWeights::load_dir(path.to_str().unwrap(), u64::MAX, false).unwrap();
+        assert_eq!(w.ram_cache_stats(), Some((0, 0, 0)), "nothing decoded yet");
+        let bits = w.get_bf16_bits("w").unwrap().expect("w is BF16");
+        let expected: Vec<u16> = [1.0f32, 2.0, -3.5, 0.0].iter().map(|f| (f.to_bits() >> 16) as u16).collect();
+        assert_eq!(bits.as_ref(), expected.as_slice());
+        assert_eq!(w.ram_cache_stats(), Some((0, 0, 0)), "get_bf16_bits must never touch the F32 RAM cache");
+        // An ordinary whole-tensor F32 read afterward still works
+        // correctly, and registers its own normal single miss -- proving
+        // get_bf16_bits's bypass didn't leave the F32 path broken or
+        // somehow pre-cache a wrongly-shaped entry under this key.
+        assert_eq!(w.get_f32_view("w").unwrap().into_owned(), vec![1.0, 2.0, -3.5, 0.0]);
+        assert_eq!(w.ram_cache_stats(), Some((0, 1, 16)));
+        fs::remove_dir_all(&path).ok();
     }
 
     #[test]

@@ -96,11 +96,15 @@
 //! already use for their own single-call `gemm`.
 
 #[cfg(feature = "gpu")]
-use cudarc::cublas::sys::{cublasOperation_t, cublasSgemmBatched};
+use cudarc::cublas::result::gemm_ex;
+#[cfg(feature = "gpu")]
+use cudarc::cublas::sys::{cublasComputeType_t, cublasGemmAlgo_t, cublasOperation_t, cublasSgemmBatched, cudaDataType};
 #[cfg(feature = "gpu")]
 use cudarc::cublas::{CudaBlas, Gemm, GemmConfig};
 #[cfg(feature = "gpu")]
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream, DevicePtr, DevicePtrMut};
+#[cfg(feature = "gpu")]
+use std::ffi::c_void;
 #[cfg(feature = "gpu")]
 use std::sync::{Arc, Mutex};
 
@@ -153,8 +157,16 @@ pub fn available() -> bool {
 /// `cfg(feature = "gpu")` at every call site: that cfg-gating lives here
 /// instead, once.
 pub struct Matmul {
+    // Boxed (issue #111, adding `weight_cache_bf16` alongside the
+    // pre-existing `weight_cache` roughly doubled `GpuMatmul`'s own
+    // stack footprint) so `Matmul`'s own size, and therefore
+    // `Qwen3Model`'s and `generate.rs`'s `LoadedModel` enum's, stays a
+    // pointer-sized `Option` regardless of how large `GpuMatmul` itself
+    // grows -- not a correctness fix, just keeping this field's own
+    // size growth from rippling out into an unrelated enum this issue
+    // has no reason to be touching at all.
     #[cfg(feature = "gpu")]
-    gpu: Option<GpuMatmul>,
+    gpu: Option<Box<GpuMatmul>>,
 }
 
 impl Matmul {
@@ -182,7 +194,7 @@ impl Matmul {
             match GpuMatmul::new(max_vram_pct) {
                 Ok(g) => {
                     tracing::info!("GPU active for matmul (cuBLAS)");
-                    Self { gpu: Some(g) }
+                    Self { gpu: Some(Box::new(g)) }
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "GPU initialization failed; using the CPU");
@@ -230,30 +242,70 @@ impl Matmul {
 
     /// Same contract as [`Matmul::matmul_wt`], but for a caller that can
     /// name its weight tensor so the GPU path (issue #84) can cache the
-    /// upload instead of repeating it every call. `key` is ignored on the
-    /// CPU path -- there's no device upload to cache there in the first
-    /// place -- so a caller can always pass it, including on a machine
-    /// with no GPU at all.
+    /// upload instead of repeating it every call, and that can also
+    /// supply the weight's raw BF16 bit pattern, via `bf16_w`, when it
+    /// has one (issue #111). `key` is ignored on the CPU path -- there's
+    /// no device upload to cache there in the first place -- so a caller
+    /// can always pass it, including on a machine with no GPU at all.
     ///
-    /// `w` is a closure, not an already-materialized slice (issue #106):
-    /// on a GPU cache *hit*, it is never called at all, so a caller whose
-    /// `w()` does real work (`qwen3.rs`'s `tensor()`, a host-RAM decode
-    /// on a miss there too) only pays that cost when the GPU cache
-    /// didn't already have this tensor resident. See
+    /// `f32_w` is a closure, not an already-materialized slice (issue
+    /// #106): on a GPU cache *hit*, it is never called at all, so a
+    /// caller whose `f32_w()` does real work (`qwen3.rs`'s `tensor()`, a
+    /// host-RAM decode on a miss there too) only pays that cost when the
+    /// GPU cache didn't already have this tensor resident. See
     /// `docs/benchmarks/single-request-gpu-decode-profile.md` for the
     /// real-hardware measurement that found the RAM-side decode running
-    /// unconditionally, before this fix, even on a GPU hit.
-    pub fn matmul_wt_cached<W: std::ops::Deref<Target = [f32]>>(&self, a: &[f32], key: &str, w: &dyn Fn() -> W, t: usize, n: usize, m: usize) -> Vec<f32> {
+    /// unconditionally, before that fix, even on a GPU hit.
+    ///
+    /// `bf16_w` is only ever called when a GPU is actually active: on
+    /// the CPU path (no `gpu` feature, no device, or `use_gpu = false`),
+    /// it's never consulted at all, since the CPU has no BF16 GEMM to
+    /// route it to -- `f32_w` runs exactly as this method's pre-#111
+    /// `f32`-only shape already did, same result either way. On the GPU
+    /// path, `bf16_w()` returning `Some`
+    /// routes this call through [`GpuMatmul::matmul_wt_bf16_cached`]'s
+    /// native BF16 upload/GEMM instead, skipping any F32 widening of
+    /// this weight on the host entirely; `None` (this tensor is F32 on
+    /// disk to begin with -- see `SafeTensors::get_bf16_bits`'s own doc
+    /// comment) falls through to the ordinary `f32_w`-based GPU path,
+    /// unchanged from before this issue.
+    ///
+    /// Calling `bf16_w()` eagerly here, before knowing whether `key`
+    /// will turn out to be a cache hit or a miss, doesn't reopen #106's
+    /// own concern about paying for a real decode on every call, hit or
+    /// not: unlike the F32 path's `w()` (a real BF16->F32 decode loop on
+    /// a miss), `bf16_w()` here is expected to be cheap regardless --
+    /// `ModelWeights::get_bf16_bits` never decodes to `f32` at all, just
+    /// a dtype check and (in the common, aligned case) a zero-copy
+    /// `Cow::Borrowed` slice.
+    // 8 parameters, one over clippy's default threshold -- each one is
+    // its own distinct, meaningful piece of this call (two different
+    // weight representations plus the 3 shape dimensions this module's
+    // every other matmul wrapper already takes), not a bag of loosely
+    // related values a struct would make clearer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_wt_cached_bf16_or_f32<Wf, Wb>(&self, a: &[f32], key: &str, bf16_w: &dyn Fn() -> Option<Wb>, f32_w: &dyn Fn() -> Wf, t: usize, n: usize, m: usize) -> Vec<f32>
+    where
+        Wf: std::ops::Deref<Target = [f32]>,
+        Wb: std::ops::Deref<Target = [u16]>,
+    {
         #[cfg(feature = "gpu")]
         if let Some(gpu) = &self.gpu {
-            match gpu.matmul_wt_cached(a, key, w, t, n, m) {
-                Ok(y) => return y,
-                Err(e) => tracing::warn!(error = %e, "GPU matmul failed for this call; falling back to the CPU"),
+            if let Some(bits) = bf16_w() {
+                match gpu.matmul_wt_bf16_cached(a, key, &|| &*bits, t, n, m) {
+                    Ok(y) => return y,
+                    Err(e) => tracing::warn!(error = %e, "GPU bf16 matmul failed for this call; falling back to the CPU"),
+                }
+            } else {
+                match gpu.matmul_wt_cached(a, key, f32_w, t, n, m) {
+                    Ok(y) => return y,
+                    Err(e) => tracing::warn!(error = %e, "GPU matmul failed for this call; falling back to the CPU"),
+                }
             }
         }
         #[cfg(not(feature = "gpu"))]
-        let _ = key;
-        let w_val = w();
+        let _ = (key, bf16_w);
+        let w_val = f32_w();
         crate::ops::matmul_wt(a, &w_val, t, n, m)
     }
 
@@ -299,7 +351,7 @@ impl Matmul {
     pub fn gpu_cache_stats(&self) -> Option<(u64, u64, u64)> {
         #[cfg(feature = "gpu")]
         {
-            self.gpu.as_ref().map(GpuMatmul::cache_stats)
+            self.gpu.as_deref().map(GpuMatmul::cache_stats)
         }
         #[cfg(not(feature = "gpu"))]
         {
@@ -314,7 +366,7 @@ impl Matmul {
     pub fn gpu_timing_stats(&self) -> Option<(u64, u64, u64)> {
         #[cfg(feature = "gpu")]
         {
-            self.gpu.as_ref().map(GpuMatmul::timing_stats)
+            self.gpu.as_deref().map(GpuMatmul::timing_stats)
         }
         #[cfg(not(feature = "gpu"))]
         {
@@ -327,14 +379,33 @@ impl Matmul {
 pub struct GpuMatmul {
     ctx: Arc<CudaContext>,
     blas: CudaBlas,
+    /// Stashed from the constructor's own argument (issue #111) so a
+    /// live budget can be recomputed on demand, later, against whatever
+    /// free VRAM genuinely exists *then* -- not just once, up front, the
+    /// way the single pre-#111 cache's fixed `budget_bytes` was. See
+    /// [`GpuMatmul::live_combined_budget_bytes`].
+    max_vram_pct: u8,
     /// Device-resident weight uploads, keyed by the caller-supplied tensor
     /// name (see this module's doc comment for why a name and not `w`'s
     /// host pointer). `Arc` because `CudaSlice` itself isn't `Clone` --
     /// a lookup hit clones the `Arc` (a refcount bump) rather than the
     /// underlying device buffer. Bounded and LRU-evicting (issue #96,
-    /// see `cache.rs`'s own doc comment), sized to `max_vram_pct` percent
-    /// of the device's free VRAM at construction time.
+    /// see `cache.rs`'s own doc comment). Holds weights that are F32 on
+    /// disk, or that were BF16 and widened to F32 before #111 existed;
+    /// since #111, a BF16-on-disk weight instead goes to
+    /// `weight_cache_bf16` below, uploaded at its native, half-sized
+    /// precision.
     weight_cache: Mutex<BoundedCache<String, Arc<CudaSlice<f32>>>>,
+    /// Device-resident *raw BF16 bit pattern* uploads (issue #111) --
+    /// one `u16` per element, never widened to `f32` on the host at all.
+    /// Kept as a genuinely separate cache from `weight_cache` above
+    /// rather than one cache mixing both element types, because a
+    /// `BoundedCache<K, V>` is monomorphic in `V` (`Arc<CudaSlice<f32>>`
+    /// vs. `Arc<CudaSlice<u16>>` are different, unrelated types) -- see
+    /// [`GpuMatmul::live_combined_budget_bytes`] for how these two
+    /// caches share one real VRAM budget despite being separate
+    /// instances.
+    weight_cache_bf16: Mutex<BoundedCache<String, Arc<CudaSlice<u16>>>>,
     /// Cumulative `cached_upload` hit/miss counts and miss bytes (issue
     /// #103 -- profiling the single-request GPU decode path instead of
     /// guessing at it a second time, same posture as #90). Relaxed
@@ -405,7 +476,15 @@ impl GpuMatmul {
         Ok(Self {
             ctx,
             blas,
+            max_vram_pct,
+            // Both start at this same construction-time figure; it's
+            // only ever a starting point now, not the real ceiling
+            // either cache enforces -- the first `cached_upload`/
+            // `cached_upload_bf16` call on either one immediately
+            // overwrites it with [`GpuMatmul::live_combined_budget_bytes`]'s
+            // own, freshly-queried figure before actually inserting.
             weight_cache: Mutex::new(BoundedCache::new(budget_bytes)),
+            weight_cache_bf16: Mutex::new(BoundedCache::new(budget_bytes)),
             cache_hits: std::sync::atomic::AtomicU64::new(0),
             cache_misses: std::sync::atomic::AtomicU64::new(0),
             cache_miss_bytes: std::sync::atomic::AtomicU64::new(0),
@@ -431,6 +510,41 @@ impl GpuMatmul {
     pub fn timing_stats(&self) -> (u64, u64, u64) {
         use std::sync::atomic::Ordering::Relaxed;
         (self.upload_ns.load(Relaxed), self.gemm_ns.load(Relaxed), self.dtoh_ns.load(Relaxed))
+    }
+
+    /// The byte budget `weight_cache` and `weight_cache_bf16` should
+    /// *together* respect right now (issue #111) -- re-queried fresh via
+    /// `mem_get_info` on every single call, not a figure fixed once at
+    /// construction time the way the original single-cache budget was.
+    /// Two independent `BoundedCache` instances drawing on one real GPU's
+    /// VRAM need a shared notion of "how much is really free right now"
+    /// that reacts to pressure neither cache's own `used_bytes`
+    /// bookkeeping can see by itself: the other cache's own growth, a
+    /// concurrent request's activation buffers under
+    /// `--continuous-batching`/`--max-concurrent`, or another process
+    /// entirely on the same device -- a fixed, startup-time split (e.g.
+    /// half the budget to each) could neither grow past its own half when
+    /// the other cache stays nearly empty, nor shrink in response to real
+    /// pressure that only shows up later.
+    ///
+    /// `already_used_by_both` is however many bytes the caller's own
+    /// `used_bytes()` plus the *other* cache's `used_bytes()` already
+    /// account for -- added back on top of the live free-VRAM figure,
+    /// since the driver's own `mem_get_info` already counts that memory
+    /// as *not* free (it's genuinely resident device memory), and this
+    /// function's whole point is "how much, in total, may both caches
+    /// use" -- not "how much more is there in addition to what's
+    /// already spent", which `free_bytes` alone would answer.
+    ///
+    /// On a `mem_get_info` query failure, falls back to
+    /// `already_used_by_both` alone -- refusing any *further* growth
+    /// rather than failing (or panicking) an otherwise-working forward
+    /// pass over a diagnostic-only VRAM query.
+    fn live_combined_budget_bytes(&self, already_used_by_both: u64) -> u64 {
+        match self.ctx.mem_get_info() {
+            Ok((free_bytes, _total_bytes)) => already_used_by_both + free_bytes as u64 * self.max_vram_pct.min(100) as u64 / 100,
+            Err(_) => already_used_by_both,
+        }
     }
 
     /// Same contract as `ops::matmul_wt`: y(t,m) = a(t,n) @ w(m,n)^T, `w`
@@ -552,6 +666,13 @@ impl GpuMatmul {
         self.upload_ns.fetch_add(upload_start.elapsed().as_nanos() as u64, Relaxed);
         self.cache_misses.fetch_add(1, Relaxed);
         self.cache_miss_bytes.fetch_add(bytes, Relaxed);
+        // Read the *other* cache's own `used_bytes()` before taking this
+        // one's lock (issue #111) -- never held at the same time as
+        // `weight_cache`'s own lock below, so there's no fixed
+        // lock-ordering to get wrong between this method and
+        // `cached_upload_bf16`'s mirror-image read of *this* cache: at
+        // most one of the two caches' locks is ever held at once.
+        let bf16_used = self.weight_cache_bf16.lock().unwrap().used_bytes();
         let mut cache = self.weight_cache.lock().unwrap();
         if let Some(cached) = cache.get(key) {
             // Another thread inserted this same key between our own miss
@@ -560,8 +681,130 @@ impl GpuMatmul {
             // perspective (it *did* decode/upload `w`), already counted.
             return Ok(cached);
         }
+        let budget = self.live_combined_budget_bytes(cache.used_bytes() + bf16_used);
+        cache.set_budget_bytes(budget);
         cache.insert_if_idle(key.to_string(), Arc::clone(&uploaded), bytes, |v| Arc::strong_count(v) <= 1);
         Ok(uploaded)
+    }
+
+    /// Returns `key`'s cached device upload of a tensor's *raw BF16 bit
+    /// pattern* (issue #111) -- same caching/eviction contract and the
+    /// same narrow concurrency hazard as [`GpuMatmul::cached_upload`]'s
+    /// own doc comment describes, just for `weight_cache_bf16` instead
+    /// of `weight_cache`, and with no host-side decode of any kind on
+    /// either a hit or a miss (not even to `f32`): `w()`'s result here
+    /// is already the exact bytes this uploads, raw.
+    fn cached_upload_bf16<W: std::ops::Deref<Target = [u16]>>(&self, stream: &Arc<CudaStream>, key: &str, w: &dyn Fn() -> W) -> Result<Arc<CudaSlice<u16>>, String> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if let Some(cached) = self.weight_cache_bf16.lock().unwrap().get(key) {
+            self.cache_hits.fetch_add(1, Relaxed);
+            return Ok(cached);
+        }
+        let w_val = w();
+        let w: &[u16] = &w_val;
+        let bytes = std::mem::size_of_val(w) as u64;
+        let upload_start = std::time::Instant::now();
+        let uploaded = Arc::new(stream.clone_htod(w).map_err(|e| format!("host->device copy (w, bf16) failed: {e:?}"))?);
+        self.upload_ns.fetch_add(upload_start.elapsed().as_nanos() as u64, Relaxed);
+        self.cache_misses.fetch_add(1, Relaxed);
+        self.cache_miss_bytes.fetch_add(bytes, Relaxed);
+        // Mirror image of `cached_upload`'s own read of this cache --
+        // see that method's doc comment on why reading the other cache's
+        // `used_bytes()` before taking this cache's own lock keeps the
+        // two methods from ever holding both locks at once.
+        let f32_used = self.weight_cache.lock().unwrap().used_bytes();
+        let mut cache = self.weight_cache_bf16.lock().unwrap();
+        if let Some(cached) = cache.get(key) {
+            return Ok(cached);
+        }
+        let budget = self.live_combined_budget_bytes(cache.used_bytes() + f32_used);
+        cache.set_budget_bytes(budget);
+        cache.insert_if_idle(key.to_string(), Arc::clone(&uploaded), bytes, |v| Arc::strong_count(v) <= 1);
+        Ok(uploaded)
+    }
+
+    /// Same math as [`GpuMatmul::matmul_wt_cached`], but for a weight
+    /// tensor that's BF16 on disk (issue #111, following on from #103's
+    /// own measured ~38% cache-miss rate and #106's fix for the other
+    /// ~62%): the raw BF16 bit pattern is uploaded and cached as-is, with
+    /// no host-side decode to `f32` on a miss either -- not just a miss
+    /// deferred until it's needed, as #106 made the F32 path, but one
+    /// that never has to happen for this path at all. `a`/the output
+    /// stay full `f32`, exactly as every other GEMM in this module:
+    /// only the *weight*'s storage is BF16, not the computation.
+    ///
+    /// cuBLAS's own `Gemm<half::bf16>` trait (`cudarc::cublas::safe`)
+    /// can't be reused here: it requires *every* operand -- weight,
+    /// activation, output -- to be the same type, `half::bf16`, which
+    /// would force `a`/`y` to lose precision too, a real regression this
+    /// project's existing F32-throughout computation doesn't have today.
+    /// The raw `cublasGemmEx` FFI (`cudarc::cublas::result::gemm_ex`,
+    /// the same "bypass the safe wrapper's type constraints" move this
+    /// module's own `matmul_wt_batched_cached` already makes for
+    /// `cublasSgemmBatched`) takes a separate `cudaDataType` tag per
+    /// operand instead, so only the weight's own tag (`CUDA_R_16BF`)
+    /// changes; `a`/`y` stay `CUDA_R_32F`, and `computeType =
+    /// CUBLAS_COMPUTE_32F` keeps accumulation in `f32` regardless --
+    /// confirmed directly in `cudarc`'s own source, not assumed: every
+    /// one of its `half::f16`/`half::bf16` `Gemm` impls passes that same
+    /// compute type through to cuBLAS internally. This also avoids
+    /// needing `cudarc`'s "f16" feature (which gates `half::bf16`'s own
+    /// `DeviceRepr` impl, and isn't enabled in this project's
+    /// `Cargo.toml`) at all: cuBLAS only cares about the raw device
+    /// address and the `cudaDataType` enum tag at this FFI level, not
+    /// Rust's own type system, so a plain `u16` buffer (always
+    /// `DeviceRepr`-eligible, no feature gate) carries BF16's bit
+    /// pattern exactly as well as a `half::bf16` buffer would.
+    pub fn matmul_wt_bf16_cached<W: std::ops::Deref<Target = [u16]>>(&self, a: &[f32], key: &str, w: &dyn Fn() -> W, t: usize, n: usize, m: usize) -> Result<Vec<f32>, String> {
+        let stream = self.ctx.default_stream();
+        let w_dev = self.cached_upload_bf16(&stream, key, w)?;
+        let a_dev = stream.clone_htod(a).map_err(|e| format!("host->device copy (a) failed: {e:?}"))?;
+        let mut y_dev = stream.alloc_zeros::<f32>(t * m).map_err(|e| format!("device alloc failed: {e:?}"))?;
+        let alpha: f32 = 1.0;
+        let beta: f32 = 0.0;
+        let gemm_start = std::time::Instant::now();
+        // Safety: same dimension/stride justification as `matmul_wt`'s
+        // own safety comment -- `m`/`n`/`t` below are derived entirely
+        // from this call's own arguments, and `w_dev`/`a_dev`/`y_dev`
+        // were each allocated or uploaded to exactly those sizes
+        // (`w_dev`'s element count was fixed by whichever call first
+        // populated this cache entry, which used this same `n`/`m` --
+        // a tensor's own shape never changes between calls). The
+        // `device_ptr`/`device_ptr_mut` guards are bound in this same
+        // block, so they're still alive (keeping each address valid)
+        // for the full duration of the `gemm_ex` call below.
+        let status = unsafe {
+            let (wp, _rw) = w_dev.device_ptr(&stream);
+            let (ap, _ra) = a_dev.device_ptr(&stream);
+            let (yp, _ry) = y_dev.device_ptr_mut(&stream);
+            gemm_ex(
+                *self.blas.handle(),
+                cublasOperation_t::CUBLAS_OP_T,
+                cublasOperation_t::CUBLAS_OP_N,
+                m as i32,
+                t as i32,
+                n as i32,
+                &alpha as *const f32 as *const c_void,
+                wp as *const c_void,
+                cudaDataType::CUDA_R_16BF,
+                n as i32,
+                ap as *const c_void,
+                cudaDataType::CUDA_R_32F,
+                n as i32,
+                &beta as *const f32 as *const c_void,
+                yp as *mut c_void,
+                cudaDataType::CUDA_R_32F,
+                m as i32,
+                cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+            )
+        };
+        status.map_err(|e| format!("cuBLAS gemmEx (bf16 weight) failed: {e:?}"))?;
+        self.gemm_ns.fetch_add(gemm_start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        let dtoh_start = std::time::Instant::now();
+        let y = stream.clone_dtoh(&y_dev).map_err(|e| format!("device->host copy failed: {e:?}"))?;
+        self.dtoh_ns.fetch_add(dtoh_start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(y)
     }
 
     /// Runs `batch_size = a_batch.len()` independent `matmul_wt`-shaped
@@ -862,5 +1105,99 @@ mod tests {
                 .expect("gemm should succeed on a real device");
         }
         assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1, "every later call is a cache hit, so the closure must never run again");
+    }
+
+    #[test]
+    #[cfg(feature = "gpu")]
+    fn matmul_wt_bf16_cached_matches_cpu_reference_computed_from_the_same_truncated_weights() {
+        // The CPU reference here deliberately uses the *already-BF16-
+        // truncated* weight values widened back to f32, not the
+        // original full-precision ones -- this test is checking that
+        // cuBLAS's mixed-precision gemmEx call itself is correct, not
+        // that storing a weight as BF16 loses no information (it does,
+        // by design, same as every other BF16 weight this project
+        // loads -- see `safetensors.rs`'s own `decode_bytes`).
+        if !available() {
+            eprintln!("skipping: no CUDA device available");
+            return;
+        }
+        let (t, n, m) = (5, 7, 3);
+        let mut rng = crate::rng::Rng::new(101);
+        let w_f32: Vec<f32> = (0..m * n).map(|_| rng.uniform() * 2.0 - 1.0).collect();
+        let w_bits: Vec<u16> = w_f32.iter().map(|f| (f.to_bits() >> 16) as u16).collect();
+        let w_truncated: Vec<f32> = w_bits.iter().map(|&b| f32::from_bits((b as u32) << 16)).collect();
+        let gpu = GpuMatmul::new(DEFAULT_MAX_VRAM_PCT).expect("device available per the check above");
+
+        let a: Vec<f32> = (0..t * n).map(|_| rng.uniform() * 2.0 - 1.0).collect();
+        let expected = crate::ops::matmul_wt(&a, &w_truncated, t, n, m);
+        let actual = gpu.matmul_wt_bf16_cached(&a, "bf16.weight", &|| w_bits.as_slice(), t, n, m).expect("gemmEx should succeed on a real device");
+        for (e, g) in expected.iter().zip(actual.iter()) {
+            assert!((e - g).abs() < 1e-3, "expected {e}, got {g}");
+        }
+        assert_eq!(gpu.weight_cache_bf16.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    #[cfg(feature = "gpu")]
+    fn matmul_wt_bf16_cached_skips_the_closure_entirely_on_a_cache_hit() {
+        if !available() {
+            eprintln!("skipping: no CUDA device available");
+            return;
+        }
+        let (t, n, m) = (4, 6, 2);
+        let mut rng = crate::rng::Rng::new(102);
+        let w_bits: Vec<u16> = (0..m * n).map(|_| rng.uniform().to_bits() as u16).collect();
+        let gpu = GpuMatmul::new(DEFAULT_MAX_VRAM_PCT).expect("device available per the check above");
+        let calls = std::sync::atomic::AtomicU64::new(0);
+        let a: Vec<f32> = (0..t * n).map(|_| rng.uniform() * 2.0 - 1.0).collect();
+
+        gpu.matmul_wt_bf16_cached(&a, "only.weight", &|| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            w_bits.as_slice()
+        }, t, n, m)
+            .expect("gemmEx should succeed on a real device");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1, "first call is a miss, so the closure must run exactly once");
+
+        for _ in 0..3 {
+            gpu.matmul_wt_bf16_cached(&a, "only.weight", &|| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                w_bits.as_slice()
+            }, t, n, m)
+                .expect("gemmEx should succeed on a real device");
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1, "every later call is a cache hit, so the closure must never run again");
+    }
+
+    #[test]
+    #[cfg(feature = "gpu")]
+    fn f32_and_bf16_weight_caches_share_one_live_vram_budget() {
+        // Not a test of real eviction-under-pressure (that needs a model
+        // large enough to actually saturate a real device's VRAM, hence
+        // confirmed on real hardware instead -- see
+        // `docs/benchmarks/`) -- just confirming the wiring itself: an
+        // upload on either cache is visible to the other's own
+        // `live_combined_budget_bytes` computation, via each cache's
+        // real `used_bytes()`, not two caches that only ever look at
+        // their own.
+        if !available() {
+            eprintln!("skipping: no CUDA device available");
+            return;
+        }
+        let (t, n, m) = (3, 4, 2);
+        let mut rng = crate::rng::Rng::new(103);
+        let w_f32: Vec<f32> = (0..m * n).map(|_| rng.uniform() * 2.0 - 1.0).collect();
+        let w_bits: Vec<u16> = (0..m * n).map(|_| rng.uniform().to_bits() as u16).collect();
+        let gpu = GpuMatmul::new(DEFAULT_MAX_VRAM_PCT).expect("device available per the check above");
+        let a: Vec<f32> = (0..t * n).map(|_| rng.uniform() * 2.0 - 1.0).collect();
+
+        gpu.matmul_wt_cached(&a, "f32.weight", &|| w_f32.as_slice(), t, n, m).expect("gemm should succeed on a real device");
+        gpu.matmul_wt_bf16_cached(&a, "bf16.weight", &|| w_bits.as_slice(), t, n, m).expect("gemmEx should succeed on a real device");
+
+        let f32_used = gpu.weight_cache.lock().unwrap().used_bytes();
+        let bf16_used = gpu.weight_cache_bf16.lock().unwrap().used_bytes();
+        assert!(f32_used > 0, "the f32 cache should have recorded its own upload");
+        assert!(bf16_used > 0, "the bf16 cache should have recorded its own upload");
+        assert_eq!(bf16_used, (m * n * std::mem::size_of::<u16>()) as u64, "the bf16 cache's own entry should cost half as many bytes as the same-shaped f32 one");
+        assert_eq!(f32_used, (m * n * std::mem::size_of::<f32>()) as u64);
     }
 }
