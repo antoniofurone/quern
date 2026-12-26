@@ -197,10 +197,44 @@ impl SafeTensors {
         let abs_start = self.data_start + start;
         let bytes = self.backing.bytes();
         let slice = bytes.get(abs_start..self.data_start + end).ok_or_else(|| format!("offset fuori range per '{name}'"))?;
+        Self::decode_bytes(slice, &e.dtype, name)
+    }
 
-        match e.dtype.as_str() {
+    /// Returns just one row's own `row_len` f32 values out of tensor
+    /// `name` (row `row`, 0-indexed over the tensor's first dimension),
+    /// without decoding or caching the rest of the tensor at all (issue
+    /// #112) -- a row-sized byte window of the same raw backing
+    /// `get_f32_view` reads whole, decoded the same way
+    /// (`Self::decode_bytes`). Meant for lookups that only ever need one
+    /// row per call (the embedding table), not projections, which need
+    /// every row to produce their output.
+    pub fn get_f32_row(&self, name: &str, row: usize, row_len: usize) -> Result<TensorView<'_>, String> {
+        let e = self.entries.get(name).ok_or_else(|| format!("tensore mancante: {name}"))?;
+        let elem_size = match e.dtype.as_str() {
+            "F32" => 4,
+            "BF16" => 2,
+            other => return Err(format!("tensore '{name}' ha dtype {other}, atteso F32 o BF16")),
+        };
+        let (start, end) = e.offset;
+        let row_start = start + row * row_len * elem_size;
+        let row_end = row_start + row_len * elem_size;
+        if row_end > end {
+            return Err(format!("riga {row} fuori range per il tensore '{name}'"));
+        }
+        let abs_start = self.data_start + row_start;
+        let abs_end = self.data_start + row_end;
+        let slice = self.backing.bytes().get(abs_start..abs_end).ok_or_else(|| format!("offset fuori range per '{name}'"))?;
+        Self::decode_bytes(slice, &e.dtype, name)
+    }
+
+    /// Shared decode logic between [`SafeTensors::get_f32_view`] (the
+    /// whole tensor's own byte range) and [`SafeTensors::get_f32_row`]
+    /// (one row's own, narrower byte range) -- same F32/BF16 handling
+    /// either way, just over a different `slice`.
+    fn decode_bytes<'a>(slice: &'a [u8], dtype: &str, name: &str) -> Result<TensorView<'a>, String> {
+        match dtype {
             "F32" => {
-                if slice.len() % 4 != 0 {
+                if !slice.len().is_multiple_of(4) {
                     return Err(format!("tensore '{name}': lunghezza byte non multipla di 4"));
                 }
                 // Checking the *runtime pointer's* alignment, not just the
@@ -210,7 +244,7 @@ impl SafeTensors {
                 // language, even though common allocators happen to align
                 // it more generously -- so the offset being a multiple of 4
                 // isn't by itself enough to prove the actual address is.
-                if cfg!(target_endian = "little") && (slice.as_ptr() as usize) % 4 == 0 {
+                if cfg!(target_endian = "little") && (slice.as_ptr() as usize).is_multiple_of(4) {
                     // Safety: the pointer's alignment was just checked
                     // directly, so `slice.as_ptr()` is a validly-aligned
                     // `*const f32`. `slice.len()` is a multiple of 4 (just
@@ -225,7 +259,7 @@ impl SafeTensors {
                 }
             }
             "BF16" => {
-                if slice.len() % 2 != 0 {
+                if !slice.len().is_multiple_of(2) {
                     return Err(format!("tensore '{name}': lunghezza byte non multipla di 2"));
                 }
                 // bf16 is f32 truncated to its top 16 bits (same sign/exponent
@@ -467,6 +501,38 @@ impl ModelWeights {
                         Ok(TensorView::Shared(decoded))
                     }
                 }
+            }
+        }
+    }
+
+    /// Returns just one row's own `row_len` f32 values out of tensor
+    /// `name` (issue #112), *bypassing* `Cached`'s own whole-tensor
+    /// decode cache entirely when `self` is that variant -- caching a
+    /// single row under the same key a whole-tensor fetch would use
+    /// doesn't make sense (a later whole-tensor read would see a
+    /// short, wrong-sized "cached" value), and the whole point of this
+    /// method is to never decode or hold the rest of the tensor in the
+    /// first place. `Quantized` has no narrower path to take (it always
+    /// dequantizes the whole tensor on access, already the cost
+    /// `cache_bf16_lazily`'s sibling `quantize` accepts -- see that
+    /// function's own doc comment) so it just indexes the row out of
+    /// the existing whole-tensor view, same cost as before this issue.
+    pub fn get_f32_row(&self, name: &str, row: usize, row_len: usize) -> Result<TensorView<'_>, String> {
+        match self {
+            ModelWeights::Single(st) => st.get_f32_row(name, row, row_len),
+            ModelWeights::Sharded { shards, tensor_shard } => {
+                let &i = tensor_shard.get(name).ok_or_else(|| format!("tensore mancante: {name}"))?;
+                shards[i].get_f32_row(name, row, row_len)
+            }
+            ModelWeights::Cached { inner, .. } => inner.get_f32_row(name, row, row_len),
+            ModelWeights::Quantized { .. } => {
+                let view = self.get_f32_view(name)?;
+                let start = row * row_len;
+                let end = start + row_len;
+                if end > view.len() {
+                    return Err(format!("riga {row} fuori range per il tensore '{name}'"));
+                }
+                Ok(TensorView::Owned(view[start..end].to_vec()))
             }
         }
     }
@@ -897,5 +963,67 @@ mod tests {
             );
             fs::remove_file(&path).ok();
         }
+    }
+
+    #[test]
+    fn get_f32_row_matches_the_corresponding_slice_of_get_f32_view_for_f32_and_bf16() {
+        let f32_path = std::env::temp_dir().join("quern_test_row_f32.safetensors");
+        write_tiny_safetensors(&f32_path, 0);
+        let f32_st = SafeTensors::load(f32_path.to_str().unwrap(), u64::MAX).unwrap();
+        let whole = f32_st.get_f32_view("w").unwrap().into_owned();
+        for row in 0..2 {
+            let got = f32_st.get_f32_row("w", row, 2).unwrap().into_owned();
+            assert_eq!(got, whole[row * 2..(row + 1) * 2], "F32 row {row} mismatch");
+        }
+        fs::remove_file(&f32_path).ok();
+
+        // get_f32_row only cares about byte offsets derived from `row`/
+        // `row_len`, not the tensor's own declared shape (every real
+        // caller already knows and passes its own row_len) -- so
+        // `write_tiny_bf16_safetensors`'s 1D, 4-element layout can be
+        // read here as if it were shape [2,2].
+        let bf16_path = std::env::temp_dir().join("quern_test_row_bf16.safetensors");
+        write_tiny_bf16_safetensors(&bf16_path, &[1.0, 2.0, -3.5, 4.0]);
+        let bf16_st = SafeTensors::load(bf16_path.to_str().unwrap(), u64::MAX).unwrap();
+        let whole = bf16_st.get_f32_view("w").unwrap().into_owned();
+        for row in 0..2 {
+            let got = bf16_st.get_f32_row("w", row, 2).unwrap().into_owned();
+            assert_eq!(got, whole[row * 2..(row + 1) * 2], "BF16 row {row} mismatch");
+        }
+        fs::remove_file(&bf16_path).ok();
+    }
+
+    #[test]
+    fn get_f32_row_rejects_an_out_of_range_row() {
+        let path = std::env::temp_dir().join("quern_test_row_oob.safetensors");
+        write_tiny_safetensors(&path, 0);
+        let st = SafeTensors::load(path.to_str().unwrap(), u64::MAX).unwrap();
+        assert!(st.get_f32_row("w", 2, 2).is_err(), "row 2 is out of range for a 2-row tensor");
+        fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn model_weights_get_f32_row_bypasses_the_ram_cache_entirely() {
+        // Issue #112: a row-only read must never touch the whole-tensor
+        // RAM decode cache -- caching one row under the whole tensor's
+        // own key would make a later whole-tensor read see a short,
+        // wrong-sized "cached" value, and the entire point of this path
+        // is to never decode (or hold) the rest of the tensor at all.
+        let dir = std::env::temp_dir().join("quern_test_row_bypasses_ram_cache");
+        fs::create_dir_all(&dir).unwrap();
+        write_tiny_bf16_safetensors(&dir.join("model.safetensors"), &[1.0, 2.0, -3.5, 4.0]);
+        let w = ModelWeights::load_dir(dir.to_str().unwrap(), u64::MAX, false).unwrap();
+        assert!(matches!(w, ModelWeights::Cached { .. }), "expected BF16 tensors to be wrapped in a cache");
+
+        assert_eq!(w.get_f32_row("w", 0, 2).unwrap().into_owned(), vec![1.0, 2.0]);
+        assert_eq!(w.get_f32_row("w", 1, 2).unwrap().into_owned(), vec![-3.5, 4.0]);
+        assert_eq!(w.ram_cache_stats(), Some((0, 0, 0)), "get_f32_row must never register a RAM cache hit or miss");
+
+        // The cache itself must still work correctly for an ordinary
+        // whole-tensor read made afterwards -- get_f32_row bypassing it
+        // must not have left it in some broken state.
+        assert_eq!(w.get_f32_view("w").unwrap().into_owned(), vec![1.0, 2.0, -3.5, 4.0]);
+        assert_eq!(w.ram_cache_stats(), Some((0, 1, 16)), "the whole-tensor read afterwards should be a genuine, ordinary miss");
+        fs::remove_dir_all(&dir).ok();
     }
 }
