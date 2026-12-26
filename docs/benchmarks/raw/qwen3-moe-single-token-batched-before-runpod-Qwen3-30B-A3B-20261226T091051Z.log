@@ -1,0 +1,30 @@
+{"timestamp":"2026-12-26T09:07:09.973573Z","level":"INFO","fields":{"message":"using thread(s) for matmul","threads":4},"target":"quern::generate"}
+{"timestamp":"2026-12-26T09:07:09.973650Z","level":"INFO","fields":{"message":"hardware","simd":"avx2+fma","gpu":"none detected"},"target":"quern::generate"}
+{"timestamp":"2026-12-26T09:07:09.974130Z","level":"INFO","fields":{"message":"cgroup memory limit is tighter than the host's; using the cgroup limit","cgroup_available_mb":83475,"host_available_mb":463251},"target":"quern::hw"}
+{"timestamp":"2026-12-26T09:07:52.880280Z","level":"INFO","fields":{"message":"BF16 weights will be decoded lazily into a bounded f32 cache","budget_mb":16695},"target":"quern::safetensors"}
+{"timestamp":"2026-12-26T09:08:22.932377Z","level":"INFO","fields":{"message":"GPU weight cache budget","free_mb":24825,"total_mb":25252,"budget_mb":19860},"target":"quern::gpu"}
+{"timestamp":"2026-12-26T09:08:22.932445Z","level":"INFO","fields":{"message":"GPU active for matmul (cuBLAS)"},"target":"quern::gpu"}
+{"timestamp":"2026-12-26T09:08:23.414660Z","level":"INFO","fields":{"message":"model weights loaded","load_ms":73441.0},"target":"quern::generate"}
+{"timestamp":"2026-12-26T09:08:23.414725Z","level":"INFO","fields":{"message":"model loaded","family":"qwen3","layers":48,"d":2048,"heads":32,"kv_heads":4,"vocab":151936,"ctx":40960},"target":"quern::generate"}
+{"timestamp":"2026-12-26T09:08:35.108007Z","level":"DEBUG","fields":{"message":"forward pass step","path":"direct","step_ms":11692.88247},"target":"quern::generate"}
+ Mars{"timestamp":"2026-12-26T09:08:37.582004Z","level":"DEBUG","fields":{"message":"forward pass step","path":"direct","step_ms":2473.797243},"target":"quern::generate"}
+ is{"timestamp":"2026-12-26T09:08:38.902834Z","level":"DEBUG","fields":{"message":"forward pass step","path":"direct","step_ms":1320.6343650000001},"target":"quern::generate"}
+ the{"timestamp":"2026-12-26T09:08:39.932071Z","level":"DEBUG","fields":{"message":"forward pass step","path":"direct","step_ms":1028.967637},"target":"quern::generate"}
+ fourth{"timestamp":"2026-12-26T09:08:40.747349Z","level":"DEBUG","fields":{"message":"forward pass step","path":"direct","step_ms":815.03844},"target":"quern::generate"}
+ planet{"timestamp":"2026-12-26T09:08:41.591722Z","level":"DEBUG","fields":{"message":"forward pass step","path":"direct","step_ms":844.1633670000001},"target":"quern::generate"}
+ from{"timestamp":"2026-12-26T09:08:42.522457Z","level":"DEBUG","fields":{"message":"forward pass step","path":"direct","step_ms":930.521858},"target":"quern::generate"}
+ the{"timestamp":"2026-12-26T09:08:43.482894Z","level":"DEBUG","fields":{"message":"forward pass step","path":"direct","step_ms":960.225922},"target":"quern::generate"}
+ Sun{"timestamp":"2026-12-26T09:08:44.544022Z","level":"DEBUG","fields":{"message":"forward pass step","path":"direct","step_ms":1060.929564},"target":"quern::generate"}
+ and{"timestamp":"2026-12-26T09:08:45.920346Z","level":"DEBUG","fields":{"message":"forward pass step","path":"direct","step_ms":1376.1042510000002},"target":"quern::generate"}
+ is{"timestamp":"2026-12-26T09:08:46.842470Z","level":"DEBUG","fields":{"message":"forward pass step","path":"direct","step_ms":921.920058},"target":"quern::generate"}
+ often{"timestamp":"2026-12-26T09:08:47.422632Z","level":"DEBUG","fields":{"message":"forward pass step","path":"direct","step_ms":579.958109},"target":"quern::generate"}
+ called{"timestamp":"2026-12-26T09:08:48.002521Z","level":"DEBUG","fields":{"message":"forward pass step","path":"direct","step_ms":579.6575459999999},"target":"quern::generate"}
+ the{"timestamp":"2026-12-26T09:08:48.765302Z","level":"DEBUG","fields":{"message":"forward pass step","path":"direct","step_ms":762.576637},"target":"quern::generate"}
+ "{"timestamp":"2026-12-26T09:08:49.282964Z","level":"DEBUG","fields":{"message":"forward pass step","path":"direct","step_ms":517.404499},"target":"quern::generate"}
+Red{"timestamp":"2026-12-26T09:08:50.227359Z","level":"DEBUG","fields":{"message":"forward pass step","path":"direct","step_ms":944.1961530000001},"target":"quern::generate"}
+ Planet{"timestamp":"2026-12-26T09:08:51.211552Z","level":"DEBUG","fields":{"message":"forward pass step","path":"direct","step_ms":983.961953},"target":"quern::generate"}
+"{"timestamp":"2026-12-26T09:08:52.293923Z","level":"DEBUG","fields":{"message":"forward pass step","path":"direct","step_ms":1082.170769},"target":"quern::generate"}
+ due{"timestamp":"2026-12-26T09:08:53.272490Z","level":"DEBUG","fields":{"message":"forward pass step","path":"direct","step_ms":978.378493},"target":"quern::generate"}
+ to{"timestamp":"2026-12-26T09:08:54.209294Z","level":"DEBUG","fields":{"message":"forward pass step","path":"direct","step_ms":936.6020229999999},"target":"quern::generate"}
+ its{"timestamp":"2026-12-26T09:08:54.209560Z","level":"INFO","fields":{"message":"generation complete","prefill_tokens":10,"prefill_ms":11692.95,"prefill_tokens_per_sec":0.86,"decode_tokens":20,"decode_ms":19101.48,"decode_tokens_per_sec":1.05,"context_len":29,"finish_reason":"length"},"target":"quern::generate"}
+

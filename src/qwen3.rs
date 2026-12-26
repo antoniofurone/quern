@@ -443,6 +443,84 @@ impl Qwen3Model {
         self.matmul.matmul_wt_cached(&fuse, &w.down_w, &down_w, rows, ff, d)
     }
 
+    /// For a single token (`total_tn == 1` in `forward_batch`'s caller --
+    /// `moe_dispatch_grouped_by_expert` has nothing to group in that
+    /// case, since each of this token's own selected experts only ever
+    /// has this one token assigned to it): runs this token's
+    /// `num_experts_per_tok` selected experts' SwiGLU as 3 batched GPU
+    /// GEMM calls (gate, up, down) via
+    /// `gpu::Matmul::try_matmul_wt_batched_cached` instead of
+    /// `num_experts_per_tok` separate sequential `swiglu` calls, each
+    /// paying its own cuBLAS kernel-launch overhead for a small amount
+    /// of real compute (issue #101). Falls back to exactly the
+    /// sequential per-expert loop this replaces -- same result, just
+    /// slower -- whenever no GPU is active, or the batched GPU call
+    /// itself failed; see `moe_single_token_batched_gpu`'s own doc
+    /// comment for why recomputing the whole token from scratch is
+    /// simpler than threading a partial result into the fallback.
+    fn moe_single_token(&self, h_row: &[f32], d: usize, router_logits: &[f32], moe: &MoeConfig, experts: &[SwiGluWeights]) -> Vec<f32> {
+        let picks = moe_topk(router_logits, moe.num_experts_per_tok, moe.norm_topk_prob);
+
+        let down = match self.moe_single_token_batched_gpu(h_row, d, moe.moe_ff, &picks, experts) {
+            Some(down) => down,
+            None => picks.iter().map(|&(expert_idx, _)| self.swiglu(h_row, 1, d, moe.moe_ff, &experts[expert_idx])).collect(),
+        };
+
+        let mut out = vec![0f32; d];
+        for (i, &(_, weight)) in picks.iter().enumerate() {
+            for j in 0..d {
+                out[j] += weight * down[i][j];
+            }
+        }
+        out
+    }
+
+    /// GPU-only batched half of `moe_single_token`: runs `picks.len()`
+    /// experts' gate/up/down projections as 3
+    /// `try_matmul_wt_batched_cached` calls (one per projection, each
+    /// batching across every pick) instead of `picks.len()` sequential
+    /// `swiglu` calls. Returns `None` -- caller falls back to the
+    /// sequential path -- whenever any of the three doesn't take the
+    /// GPU path (no GPU active, or a transient failure partway through):
+    /// recomputing the whole token from scratch in that rare case is
+    /// simpler, and no more expensive, than threading whichever
+    /// projection(s) did succeed back into the fallback loop.
+    fn moe_single_token_batched_gpu(&self, h_row: &[f32], d: usize, ff: usize, picks: &[(usize, f32)], experts: &[SwiGluWeights]) -> Option<Vec<Vec<f32>>> {
+        let a_batch: Vec<&[f32]> = picks.iter().map(|_| h_row).collect();
+
+        let gate_keys: Vec<&str> = picks.iter().map(|&(e, _)| experts[e].gate_w.as_str()).collect();
+        let gate_views: Vec<_> = picks.iter().map(|&(e, _)| self.tensor(&experts[e].gate_w)).collect();
+        let gate_slices: Vec<&[f32]> = gate_views.iter().map(|v| &**v).collect();
+        let mut gate = self.matmul.try_matmul_wt_batched_cached(&a_batch, &gate_keys, &gate_slices, 1, d, ff)?;
+        drop(gate_views);
+
+        let up_keys: Vec<&str> = picks.iter().map(|&(e, _)| experts[e].up_w.as_str()).collect();
+        let up_views: Vec<_> = picks.iter().map(|&(e, _)| self.tensor(&experts[e].up_w)).collect();
+        let up_slices: Vec<&[f32]> = up_views.iter().map(|v| &**v).collect();
+        let up = self.matmul.try_matmul_wt_batched_cached(&a_batch, &up_keys, &up_slices, 1, d, ff)?;
+        drop(up_views);
+
+        let fused: Vec<Vec<f32>> = gate
+            .iter_mut()
+            .zip(up.iter())
+            .map(|(g, u)| {
+                for e in g.iter_mut() {
+                    *e = silu(*e);
+                }
+                g.iter().zip(u).map(|(x, y)| x * y).collect()
+            })
+            .collect();
+
+        let down_keys: Vec<&str> = picks.iter().map(|&(e, _)| experts[e].down_w.as_str()).collect();
+        let down_views: Vec<_> = picks.iter().map(|&(e, _)| self.tensor(&experts[e].down_w)).collect();
+        let down_weight_slices: Vec<&[f32]> = down_views.iter().map(|v| &**v).collect();
+        let fused_slices: Vec<&[f32]> = fused.iter().map(|v| v.as_slice()).collect();
+        let down = self.matmul.try_matmul_wt_batched_cached(&fused_slices, &down_keys, &down_weight_slices, 1, ff, d)?;
+        drop(down_views);
+
+        Some(down)
+    }
+
     /// Runs the forward pass only on the new tokens `new_toks`, which start
     /// at the absolute position `start_pos` in the sequence -- same
     /// contract as `Gpt2Model::forward`/`GemmaModel::forward`/
@@ -637,9 +715,22 @@ impl Qwen3Model {
                     // over every token instead of one call per token.
                     let router_logits = self.matmul.matmul_wt_cached(&h, router_w, &router_w_view, total_tn, d, experts.len());
                     drop(router_w_view);
-                    moe_dispatch_grouped_by_expert(&h, total_tn, d, &router_logits, experts.len(), moe.num_experts_per_tok, moe.norm_topk_prob, |expert_idx, gathered, rows| {
-                        self.swiglu(gathered, rows, d, moe.moe_ff, &experts[expert_idx])
-                    })
+                    // A lone decode step (no concurrent/continuous-batched
+                    // load) has nothing for `moe_dispatch_grouped_by_expert`
+                    // to group -- every one of its selected experts only
+                    // ever has this one token assigned. `moe_single_token`
+                    // (issue #101) targets exactly that case instead, on
+                    // the GPU path; `total_tn > 1` (prefill, or several
+                    // items batched together) keeps the existing grouped
+                    // dispatch, since overlap *between different tokens*
+                    // sharing an expert is already #99's own territory.
+                    if total_tn == 1 {
+                        self.moe_single_token(&h, d, &router_logits, moe, experts)
+                    } else {
+                        moe_dispatch_grouped_by_expert(&h, total_tn, d, &router_logits, experts.len(), moe.num_experts_per_tok, moe.norm_topk_prob, |expert_idx, gathered, rows| {
+                            self.swiglu(gathered, rows, d, moe.moe_ff, &experts[expert_idx])
+                        })
+                    }
                 }
             };
             add_in_place(&mut x, &down);
@@ -846,5 +937,108 @@ mod tests {
         check("decode1 b", &logits_b_decode1, &batch_decode1[1]);
         check("decode2 a", &logits_a_decode2, &batch_decode2[0]);
         check("decode2 b", &logits_b_decode2, &batch_decode2[1]);
+    }
+
+    /// `moe_single_token` (issue #101) restructures how a lone decode
+    /// step's selected experts get dispatched -- `moe_topk`'s own
+    /// weight-descending order, instead of `moe_dispatch_grouped_by_
+    /// expert`'s ascending-expert_idx order it replaces for this case
+    /// (see that function's own doc comment for why that reordering is
+    /// expected, not a bug) -- so this checks the two paths
+    /// *conceptually* agree, not that they're bit-exact. No real MoE
+    /// checkpoint is small enough to load here (same limit
+    /// `incremental_forward_matches_single_pass_forward` notes above),
+    /// so this builds a synthetic MoE layer out of `models/Qwen3-0.6B`'s
+    /// own real dense MLP tensors instead: every layer in a dense
+    /// checkpoint shares one `intermediate_size`, so a handful of
+    /// *different* layers' real `mlp.{gate,up,down}_proj.weight`
+    /// tensors are valid, genuinely different-data stand-ins for
+    /// "experts" of a uniform shape -- enough to exercise the real
+    /// `self.tensor`/`self.swiglu` calls `moe_single_token` actually
+    /// makes, not just a closure standing in for them the way
+    /// `moe_dispatch_grouped_by_expert_matches_naive_per_token_dispatch`
+    /// above does. Runs on the CPU fallback path regardless of
+    /// `--features gpu` (no GPU on this machine, see this module's own
+    /// doc comment) -- `moe_single_token_batched_gpu_matches_cpu` below
+    /// covers the GPU path itself.
+    #[test]
+    #[ignore = "loads a full real model -- run via `cargo test -- --ignored --test-threads=1`, see README's Testing section"]
+    fn moe_single_token_matches_grouped_dispatch_at_batch_size_one() {
+        let Some((model, _bpe)) = load_real_model() else { return };
+        let d = model.cfg.d;
+        let num_experts = 4.min(model.cfg.layers);
+        assert!(num_experts >= 2, "need at least 2 layers to build distinct synthetic experts");
+        let moe = MoeConfig { num_experts_per_tok: 2, moe_ff: model.cfg.ff, norm_topk_prob: true };
+        let experts: Vec<SwiGluWeights> = (0..num_experts)
+            .map(|l| {
+                let p = format!("model.layers.{l}.");
+                SwiGluWeights { gate_w: format!("{p}mlp.gate_proj.weight"), up_w: format!("{p}mlp.up_proj.weight"), down_w: format!("{p}mlp.down_proj.weight") }
+            })
+            .collect();
+
+        // A deterministic hidden-state row and router logits -- not an
+        // actual router output (there's no real router weight to read
+        // for a synthetic layer like this), just plausible-shaped input
+        // data to drive the same dispatch math both paths share.
+        let h_row: Vec<f32> = (0..d).map(|i| ((i % 17) as f32) * 0.21 - 1.5).collect();
+        let router_logits: Vec<f32> = (0..num_experts).map(|i| ((i * 5 % 7) as f32) * 0.9 - 2.0).collect();
+
+        let single = model.moe_single_token(&h_row, d, &router_logits, &moe, &experts);
+
+        let grouped = moe_dispatch_grouped_by_expert(&h_row, 1, d, &router_logits, num_experts, moe.num_experts_per_tok, moe.norm_topk_prob, |expert_idx, gathered, rows| {
+            model.swiglu(gathered, rows, d, moe.moe_ff, &experts[expert_idx])
+        });
+
+        assert_eq!(single.len(), grouped.len());
+        for (a, b) in single.iter().zip(grouped.iter()) {
+            assert!((a - b).abs() < 1e-3, "mismatch: {a} vs {b}");
+        }
+    }
+
+    /// GPU-only counterpart to the test above: `moe_single_token_batched_gpu`
+    /// must produce the same result as the CPU fallback it stands in
+    /// for, on real weights. Same skip/availability posture as
+    /// `gpu.rs`'s own GPU-gated tests -- this only actually *runs* on a
+    /// machine with both the `gpu` feature compiled in and a real CUDA
+    /// device, neither of which this project's own dev machine has (see
+    /// `gpu.rs`'s module doc comment); `docs/benchmarks/` is where a run
+    /// on rented hardware gets recorded instead.
+    #[test]
+    #[ignore = "loads a full real model -- run via `cargo test -- --ignored --test-threads=1`, see README's Testing section"]
+    #[cfg(feature = "gpu")]
+    fn moe_single_token_batched_gpu_matches_cpu() {
+        if !gpu::available() {
+            eprintln!("skipping: no CUDA device available");
+            return;
+        }
+        let Some((cpu_model, _bpe)) = load_real_model() else { return };
+        let Ok((gpu_model, _bpe2)) = Qwen3Model::load("models/Qwen3-0.6B", 1, false, true, gpu::DEFAULT_MAX_VRAM_PCT) else {
+            panic!("models/Qwen3-0.6B present (per load_real_model above) but failed to load with --gpu");
+        };
+        let d = cpu_model.cfg.d;
+        let num_experts = 4.min(cpu_model.cfg.layers);
+        assert!(num_experts >= 2, "need at least 2 layers to build distinct synthetic experts");
+        let moe = MoeConfig { num_experts_per_tok: 2, moe_ff: cpu_model.cfg.ff, norm_topk_prob: true };
+        let experts: Vec<SwiGluWeights> = (0..num_experts)
+            .map(|l| {
+                let p = format!("model.layers.{l}.");
+                SwiGluWeights { gate_w: format!("{p}mlp.gate_proj.weight"), up_w: format!("{p}mlp.up_proj.weight"), down_w: format!("{p}mlp.down_proj.weight") }
+            })
+            .collect();
+        let h_row: Vec<f32> = (0..d).map(|i| ((i % 17) as f32) * 0.21 - 1.5).collect();
+        let router_logits: Vec<f32> = (0..num_experts).map(|i| ((i * 5 % 7) as f32) * 0.9 - 2.0).collect();
+
+        let picks = moe_topk(&router_logits, moe.num_experts_per_tok, moe.norm_topk_prob);
+        let cpu_down: Vec<Vec<f32>> = picks.iter().map(|&(e, _)| cpu_model.swiglu(&h_row, 1, d, moe.moe_ff, &experts[e])).collect();
+        let gpu_down = gpu_model
+            .moe_single_token_batched_gpu(&h_row, d, moe.moe_ff, &picks, &experts)
+            .expect("--gpu active and available() true above, so the batched GPU path must actually run");
+
+        assert_eq!(cpu_down.len(), gpu_down.len());
+        for (cpu_row, gpu_row) in cpu_down.iter().zip(gpu_down.iter()) {
+            for (c, g) in cpu_row.iter().zip(gpu_row.iter()) {
+                assert!((c - g).abs() < 1e-3, "expected {c}, got {g}");
+            }
+        }
     }
 }

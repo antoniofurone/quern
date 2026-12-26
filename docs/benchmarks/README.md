@@ -124,6 +124,27 @@ exactly this distinction).
   magnitude above what a real forward pass ever reaches, since each real
   call is followed by milliseconds of matmul, not another lock
   acquisition microseconds later.
+- `moe-grouped-expert-matmul.md` — issue #99's grouping of MoE expert
+  matmuls by selected expert *within one batch call*: does it speed up
+  real `Qwen3-30B-A3B` decoding, and does real top-8-of-128 routing
+  produce enough same-expert overlap for it to matter? **Run, on RunPod —
+  2.62x faster** per batched decode step at `batch_size=4`, identical
+  output before and after. Caveat: measured with 4 identical
+  prompt/seed/temp requests (100% same-expert overlap, the best case);
+  real mixed traffic would likely see a smaller but still real win.
+  Opened issue #101 for the case this doesn't touch: a single, unbatched
+  request's own decode step, with no other token to group against.
+- `moe-single-token-batched-gemm.md` — issue #101's answer to that: batch
+  one token's own 8 selected experts via `cublasSgemmBatched` (pointer-
+  array batched GEMM, called via raw FFI since `cudarc` doesn't safely
+  wrap it) instead of 8 separate small matmul calls. **Correctness: run,
+  on RunPod — passed** (`moe_single_token_batched_gpu_matches_cpu` against
+  real GPU hardware). **Throughput: a wash, not a win** — 1.05 vs. 1.06
+  decode tokens/sec, within run-to-run noise. The ~13,700x gap between
+  this model's measured decode speed and its theoretical GPU compute-
+  bound cost is real and still unexplained for this specific code path —
+  reducing matmul call count by ~3x was never going to close a gap that
+  large; the real bottleneck is elsewhere, not yet profiled.
 - `raw/` — the unedited log output `run_gpu_qualification.sh` downloads
   from each run, one file per run, timestamped and tagged by provider in
   the name (`-runpod-`, or `-gcp-`/untagged for the two kept for future
