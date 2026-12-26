@@ -45,7 +45,7 @@
 //! fed back as-is.
 
 use crate::chat::{ChatMessage, ChatTemplate, ToolCall};
-use crate::generate::{self, CompletionRequest, LoadedModel, SamplingParams};
+use crate::generate::{self, Batcher, CompletionRequest, LoadedModel, SamplingParams};
 use crate::hw;
 use crate::json;
 use std::collections::HashMap;
@@ -53,17 +53,34 @@ use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// How long `Batcher`'s coordinator thread waits, after the first
+/// submission in a new batch, for others to join it before running alone
+/// (see `generate::Batcher::spawn`'s own doc comment). Short enough that
+/// a single in-flight request barely notices the wait (sub-millisecond
+/// against decode steps that, per `docs/benchmarks/qwen3-moe-
+/// qualification.md`, already run from tens of milliseconds to several
+/// seconds each on this project's own tested hardware); long enough to
+/// actually catch another request's step landing a moment later under
+/// real concurrent load. Not exposed as a flag -- tune by changing this
+/// constant and re-measuring, rather than adding a knob before there is
+/// real evidence of a better value.
+const CONTINUOUS_BATCHING_WINDOW: Duration = Duration::from_millis(2);
 
 fn usage() -> ! {
     eprintln!(
-        "uso: quern serve --model-dir DIR [--port N] [--max-ram-pct N] [--quantize] [--gpu] [--threads N] [--max-concurrent N]\n\n\
+        "uso: quern serve --model-dir DIR [--port N] [--max-ram-pct N] [--quantize] [--gpu] [--threads N] [--max-concurrent N] [--continuous-batching]\n\n\
          Avvia un server HTTP minimale compatibile con l'endpoint OpenAI\n\
          POST /v1/chat/completions (issue #6): un modello caricato una sola\n\
          volta all'avvio, fino a --max-concurrent richieste gestite davvero\n\
-         in parallelo, ciascuna sul proprio thread (issue #20) -- nessun\n\
-         batching delle singole forward pass (restano separate) ne' prefix\n\
-         caching tra richieste (issue #21) ancora.\n\
+         in parallelo, ciascuna sul proprio thread (issue #20); con\n\
+         --continuous-batching, i passi di forward pass di piu' richieste\n\
+         in corso vicine nel tempo vengono uniti in un'unica chiamata\n\
+         batched invece di restare separati (issue #64) -- solo per Qwen3\n\
+         oggi (dense e MoE), ogni altra famiglia ricade sul comportamento\n\
+         di prima, una forward pass per richiesta. Nessun prefix caching\n\
+         tra richieste ancora (issue #21).\n\
          DIR deve pubblicare un vero chat_template in tokenizer_config.json\n\
          (una variante instruct/chat, non base -- vedi --chat, issue #54):\n\
          altrimenti il server si rifiuta di avviarsi con un errore chiaro.\n\n\
@@ -115,6 +132,7 @@ pub fn run(mut args: impl Iterator<Item = String>) {
     let mut use_gpu = false;
     let mut threads = 0usize;
     let mut max_concurrent = 4usize;
+    let mut continuous_batching = false;
 
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -125,6 +143,7 @@ pub fn run(mut args: impl Iterator<Item = String>) {
             "--gpu" => use_gpu = true,
             "--threads" => threads = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
             "--max-concurrent" => max_concurrent = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
+            "--continuous-batching" => continuous_batching = true,
             _ => usage(),
         }
     }
@@ -186,6 +205,15 @@ pub fn run(mut args: impl Iterator<Item = String>) {
     let template = Arc::new(template);
     let model_name = Arc::new(model_name);
 
+    // `None` unless `--continuous-batching` was passed (issue #64):
+    // `Batcher::spawn` starts its own dedicated coordinator thread, which
+    // only makes sense to pay for when something will actually use it.
+    // `Batcher` itself is `Clone` (see its own doc comment for why, not
+    // `Arc`), so every worker thread below gets its own clone of the
+    // same `Some`/`None`.
+    let batcher: Option<Batcher> = if continuous_batching { Some(Batcher::spawn(Arc::clone(&model), max_concurrent, CONTINUOUS_BATCHING_WINDOW)) } else { None };
+    tracing::info!(continuous_batching, "batching dei passi di forward pass");
+
     // One of the `max_concurrent` workers is this thread itself; the rest
     // are spawned here and joined at the bottom (which in practice never
     // returns -- `serve_loop` only exits if `server.recv()` itself starts
@@ -196,10 +224,11 @@ pub fn run(mut args: impl Iterator<Item = String>) {
             let model = Arc::clone(&model);
             let template = Arc::clone(&template);
             let model_name = Arc::clone(&model_name);
-            thread::spawn(move || serve_loop(&server, &model, &template, stop_id, eom_id, &model_name))
+            let batcher = batcher.clone();
+            thread::spawn(move || serve_loop(&server, &model, &template, stop_id, eom_id, &model_name, batcher.as_ref()))
         })
         .collect();
-    serve_loop(&server, &model, &template, stop_id, eom_id, &model_name);
+    serve_loop(&server, &model, &template, stop_id, eom_id, &model_name, batcher.as_ref());
     for w in workers {
         w.join().ok();
     }
@@ -211,7 +240,7 @@ pub fn run(mut args: impl Iterator<Item = String>) {
 /// to let several threads pull requests off the same listening socket --
 /// each call blocks until a request is ready, and `tiny_http` hands each
 /// one to exactly one caller, so two threads never see the same request.
-fn serve_loop(server: &tiny_http::Server, model: &LoadedModel, template: &ChatTemplate, stop_id: u32, eom_id: Option<u32>, model_name: &str) {
+fn serve_loop(server: &tiny_http::Server, model: &LoadedModel, template: &ChatTemplate, stop_id: u32, eom_id: Option<u32>, model_name: &str, batcher: Option<&Batcher>) {
     loop {
         let request = match server.recv() {
             Ok(r) => r,
@@ -223,7 +252,7 @@ fn serve_loop(server: &tiny_http::Server, model: &LoadedModel, template: &ChatTe
         let method = request.method().to_string();
         let url = request.url().to_string();
         let started = Instant::now();
-        let status = handle_request(request, model, template, stop_id, eom_id, model_name);
+        let status = handle_request(request, model, template, stop_id, eom_id, model_name, batcher);
         tracing::info!(method, url, status, elapsed_ms = (started.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0, "richiesta gestita");
     }
 }
@@ -233,19 +262,19 @@ fn serve_loop(server: &tiny_http::Server, model: &LoadedModel, template: &ChatTe
 /// `Request::respond` consumes it; returns the HTTP status actually sent,
 /// only so the caller can log it (this function already sent the real
 /// response -- the return value is not itself a response).
-fn handle_request(request: tiny_http::Request, model: &LoadedModel, template: &ChatTemplate, stop_id: u32, eom_id: Option<u32>, model_name: &str) -> u16 {
+fn handle_request(request: tiny_http::Request, model: &LoadedModel, template: &ChatTemplate, stop_id: u32, eom_id: Option<u32>, model_name: &str, batcher: Option<&Batcher>) -> u16 {
     if request.method() == &tiny_http::Method::Get && request.url() == "/health" {
         let mut status = HashMap::new();
         status.insert("status".to_string(), json::Value::Str("ok".to_string()));
         respond(request, 200, &json::Value::Obj(status))
     } else if request.method() == &tiny_http::Method::Post && request.url() == "/v1/chat/completions" {
-        handle_chat_completions(request, model, template, stop_id, eom_id, model_name)
+        handle_chat_completions(request, model, template, stop_id, eom_id, model_name, batcher)
     } else {
         respond_error(request, 404, "non trovato: solo POST /v1/chat/completions e GET /health sono supportati")
     }
 }
 
-fn handle_chat_completions(mut request: tiny_http::Request, model: &LoadedModel, template: &ChatTemplate, stop_id: u32, eom_id: Option<u32>, model_name: &str) -> u16 {
+fn handle_chat_completions(mut request: tiny_http::Request, model: &LoadedModel, template: &ChatTemplate, stop_id: u32, eom_id: Option<u32>, model_name: &str, batcher: Option<&Batcher>) -> u16 {
     let mut body = String::new();
     if let Err(e) = request.as_reader().read_to_string(&mut body) {
         return respond_error(request, 400, &format!("lettura del body fallita: {e}"));
@@ -274,7 +303,7 @@ fn handle_chat_completions(mut request: tiny_http::Request, model: &LoadedModel,
     let tool_stop_id = if chat_req.tools.is_some() { eom_id } else { None };
     let detect_tools = chat_req.tools.is_some();
     let req = CompletionRequest { toks, stop_id, tool_stop_id, seed: chat_req.seed, max_new: chat_req.max_tokens, sampling: &chat_req.sampling, detect_tools };
-    let result = generate::complete(model, req, |_| {});
+    let result = generate::complete(model, req, batcher, |_| {});
 
     let response_model = chat_req.model.as_deref().unwrap_or(model_name);
     respond(request, 200, &completion_response(response_model, &result))

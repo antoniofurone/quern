@@ -645,12 +645,21 @@ limitations and roadmap" below). Up to `--max-concurrent` requests (default
 loaded model (issue #20) — not per-process RAM-budget-unaware concurrency
 (see the `--threads` flag, orthogonal: that one bounds the rayon threads
 *one* forward pass uses, this one bounds how many forward passes run at
-once). What #20 does *not* add is continuous/dynamic batching: each
-concurrent request still runs its own separate forward pass rather than
-several sequences being merged into one batched matmul, so more concurrent
-requests means each one gets a smaller share of `--threads`' CPU time, not
-that they get the GPU/CPU "for free" the way true batching would. Measured
-directly on `Qwen3-0.6B`/`--threads 2`: 3 requests one at a time
+once). `--continuous-batching` (issue #64, Qwen3 only, dense and MoE
+alike) goes further: in-flight requests' decode steps landing close
+together in time get merged into one batched `forward_batch` call
+instead of each running its own separate forward pass — confirmed to
+produce byte-identical output either way (see
+`docs/benchmarks/continuous-batching.md`), but **measured slower than
+plain `--max-concurrent` on CPU**, not faster, for a small dense model:
+the matmul calls do get cheaper (fewer, bigger calls), but every other
+per-layer operation (`rmsnorm`, residual/bias adds — see `ops.rs`) isn't
+rayon-parallel the way matmul is, so centralizing N requests' worth of
+that work onto one coordinator thread costs more than batching saves.
+Root-caused, not just observed, and tracked as its own follow-up (issue
+#88) — until that lands, `--continuous-batching` is opt-in, default off,
+and this README isn't recommending it. Without it, measured directly on
+`Qwen3-0.6B`/`--threads 2`: 3 requests one at a time
 (`--max-concurrent 1`) took ~14.2s total (~4.3–5.4s each, full CPU share);
 the same 3 requests with `--max-concurrent 3` all finished within ~10.9s
 wall-clock (each individually slower, ~10.7–10.9s, from sharing 2 threads
@@ -742,15 +751,21 @@ coherent completion, reproduced across three independent runs, but
 real decode throughput is slow, ~0.1-0.3 tok/s; still open there: the
 `qualify.py` quality battery against this checkpoint, and a real
 end-to-end run of the much larger `Qwen3-235B-A22B`, which has only
-had its config/tensor names checked so far). What's still genuinely
-ahead: true continuous/dynamic batching (issue #64, split off from
-#20's own "ideally" — merging several sequences' (or, for MoE, several
-experts') matmuls into one, a materially bigger change to
-`model.rs`/`ops.rs`'s forward pass than running existing separate
-forward passes concurrently was, and the most direct lever identified
-so far for #65's slow MoE throughput, which issues ~1,400 separate
-small matmul calls per decode step today, none batched), and
-prefix/prompt caching across requests (issue #21). A scripted
+had its config/tensor names checked so far). True continuous/dynamic
+batching (issue #64, split off from #20's own "ideally" — merging
+several sequences' forward-pass steps into one, Qwen3 only so far,
+dense and MoE alike) has also landed and been measured, with a genuine,
+useful negative result: it's *correct* (byte-identical output to
+running each sequence unbatched, see
+`docs/benchmarks/continuous-batching.md`) but currently *slower* than
+plain concurrent-but-unbatched serving on CPU for a small dense model —
+root-caused to `ops.rs`'s elementwise kernels (`rmsnorm`, residual/bias
+adds) not being parallel the way `matmul`/`matmul_wt` already are, so
+centralizing several requests' decode steps onto one coordinator thread
+costs more than the merged matmul calls save. That's now its own
+tracked follow-up (issue #88); until it lands, `--continuous-batching`
+stays opt-in, default off. What's still genuinely ahead: prefix/prompt
+caching across requests (issue #21). A scripted
 correctness/behavior test battery for qualifying any of this on real
 checkpoints and rented/company hardware, not just one-off manual runs, is
 tracked separately (issue #66; distinct from issue #42's throughput-only
