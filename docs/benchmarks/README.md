@@ -1,11 +1,14 @@
 # Benchmarks and qualification results
 
-Where results from running `quern` on hardware this project's own dev
-machine doesn't have get written up, once there's an actual result to
-write. Not a running log of every benchmark ever run (that's what
-`raw/` and the commit history are for) — one file per distinct
-question, kept short, updated in place as new runs supersede old ones
-rather than appended to forever.
+Where results from running `quern` get written up, once there's an
+actual result to write — usually on hardware this project's own dev
+machine doesn't have, but not exclusively: a result measured locally
+(e.g. `continuous-batching.md`'s CPU throughput numbers) belongs here
+too, when it's a real finding worth keeping rather than a one-off check.
+Not a running log of every benchmark ever run (that's what `raw/` and
+the commit history are for) — one file per distinct question, kept
+short, updated in place as new runs supersede old ones rather than
+appended to forever.
 
 This directory exists because of a standing piece of feedback: a GitHub
 issue is for a discrete, closeable piece of work, not for "remember to
@@ -40,6 +43,18 @@ exactly this distinction).
   (byte-identical output); throughput is mixed on `Qwen3-0.6B`
   (`--gpu` prefill faster, `--gpu` decode slower) — see that file for
   the real numbers and why.
+- `continuous-batching.md` — issue #64's `forward_batch` (Qwen3 only):
+  does batching several in-flight requests' decode steps into one call
+  produce the same tokens as running them unbatched, and does it
+  actually help throughput over #20's own concurrent-but-unbatched
+  serving? **Correctness: pass.** Throughput, measured locally (no
+  cloud needed, small model, no GPU involved): a reproducible
+  **regression** on CPU, root-caused to `ops.rs`'s elementwise kernels
+  (`rmsnorm`, residual/bias adds) not being rayon-parallel the way
+  `matmul`/`matmul_wt` are — tracked separately as issue #88. The GPU
+  case (plausibly more favorable, per `gpu-wired-forward-pass.md`'s own
+  finding about per-call transfer cost) is untested, a real gap, not
+  assumed either way.
 - `raw/` — the unedited log output `run_gpu_qualification.sh` downloads
   from each run, one file per run, timestamped and tagged by provider in
   the name (`-runpod-`, or `-gcp-`/untagged for the two kept for future

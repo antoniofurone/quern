@@ -93,6 +93,7 @@ use crate::hw;
 use crate::json;
 use crate::ops::{apply_rope, causal_gqa_attention, moe_topk, rmsnorm, silu};
 use crate::safetensors::ModelWeights;
+use rayon::prelude::*;
 use std::fs;
 
 pub struct Qwen3Config {
@@ -175,6 +176,17 @@ struct LayerCache {
 
 pub struct KvCache {
     layers: Vec<LayerCache>,
+}
+
+/// One sequence's contribution to a batched forward-pass call (see
+/// `forward_batch`, issue #64): its newly-seen tokens, their absolute
+/// start position, and its own KV cache to extend -- exactly the three
+/// arguments `forward` takes for a single sequence, bundled so several
+/// can be passed together.
+pub struct BatchItem<'a> {
+    pub new_toks: &'a [usize],
+    pub start_pos: usize,
+    pub cache: &'a mut KvCache,
 }
 
 fn join(dir: &str, file: &str) -> String {
@@ -363,9 +375,56 @@ impl Qwen3Model {
     /// at the absolute position `start_pos` in the sequence -- same
     /// contract as `Gpt2Model::forward`/`GemmaModel::forward`/
     /// `Qwen2Model::forward`, so `generate.rs` drives every model type
-    /// identically.
+    /// identically. A thin single-item wrapper around `forward_batch`
+    /// (issue #64): this way the single-sequence path this project's
+    /// other four families still use, and every existing test/caller of
+    /// it, stays byte-for-byte the same code as batch-of-one through
+    /// `forward_batch`, rather than a second, separately-maintained copy
+    /// of the same math that could quietly drift from it.
     pub fn forward(&self, new_toks: &[usize], start_pos: usize, cache: &mut KvCache) -> Vec<f32> {
-        let tn = new_toks.len();
+        let mut items = [BatchItem { new_toks, start_pos, cache }];
+        self.forward_batch(&mut items).pop().expect("forward_batch returns exactly one result per input item")
+    }
+
+    /// Runs the forward pass over several sequences' newly-seen tokens at
+    /// once (issue #64's "true continuous/dynamic batching"), one
+    /// `BatchItem` per sequence, each with its own `start_pos` and KV
+    /// cache to extend. Returns one vocab-sized logits vector per item
+    /// (that item's *last* new token's logits only -- same contract as
+    /// `forward`), in the same order as `items`.
+    ///
+    /// The actual "merge several sequences into one matmul" this issue
+    /// asks for: every linear projection in this file (q/k/v/o, the dense
+    /// MLP's three SwiGLU matmuls, QK-Norm, both RMSNorms, and the final
+    /// `lm_head` projection) is *row-independent* -- each row's output
+    /// depends only on that row's own input, never another row's. So
+    /// concatenating every item's rows into one bigger `[total_tn x d]`
+    /// buffer and calling `ops::matmul_wt`/`rmsnorm` on it *once* for the
+    /// whole batch produces exactly the same numbers as calling them once
+    /// per item, just as one (bigger, more efficient) call instead of N
+    /// small ones -- no padding, no masking needed for any of these,
+    /// unlike a padded-batch design.
+    ///
+    /// Only two things are genuinely per-item, not concatenable:
+    /// - **Attention** (`apply_rope`/`causal_gqa_attention`): each item has
+    ///   its own absolute `start_pos` and its own KV cache, so a query
+    ///   must only ever attend to *its own* sequence's cached keys, never
+    ///   another item's that happens to sit next to it in the
+    ///   concatenated buffer. These run per item, in a loop, slicing the
+    ///   item's own rows out of the concatenated q/k/v and copying the
+    ///   result back into the concatenated attention-output buffer at the
+    ///   same offset.
+    /// - **MoE routing** (`Mlp::Moe`): already per-token, not per-batch,
+    ///   even for a single sequence (see this module's doc comment's
+    ///   "MoE" section -- different tokens route to different experts,
+    ///   so there's no shared weight matrix to batch against regardless
+    ///   of how many sequences contributed those tokens). Concatenating
+    ///   items still helps here, just differently: it's one call to
+    ///   `forward_batch` (and so one pass over `self.layers`) processing
+    ///   every item's tokens, instead of one call to `forward` per item --
+    ///   fewer small per-token expert matmuls' *scheduling* overhead, not
+    ///   fewer matmuls themselves.
+    pub fn forward_batch(&self, items: &mut [BatchItem]) -> Vec<Vec<f32>> {
         let d = self.cfg.d;
         let heads = self.cfg.heads;
         let kv_heads = self.cfg.kv_heads;
@@ -374,65 +433,132 @@ impl Qwen3Model {
         let q_dim = heads * hd;
         let kv_dim = kv_heads * hd;
 
+        // Row offset of each item's first token within every concatenated
+        // per-layer buffer below -- `offsets[i]..offsets[i] + tn(i)` is
+        // item `i`'s own slice of every one of them.
+        let tns: Vec<usize> = items.iter().map(|it| it.new_toks.len()).collect();
+        let mut offsets = Vec::with_capacity(items.len());
+        let mut total_tn = 0usize;
+        for &tn in &tns {
+            offsets.push(total_tn);
+            total_tn += tn;
+        }
+
         let embed = self.tensor("model.embed_tokens.weight");
-        let mut x = vec![0f32; tn * d];
-        for (i, &tok) in new_toks.iter().enumerate() {
-            x[i * d..(i + 1) * d].copy_from_slice(&embed[tok * d..(tok + 1) * d]);
+        let mut x = vec![0f32; total_tn * d];
+        for (item, &off) in items.iter().zip(&offsets) {
+            for (i, &tok) in item.new_toks.iter().enumerate() {
+                x[(off + i) * d..(off + i + 1) * d].copy_from_slice(&embed[tok * d..(tok + 1) * d]);
+            }
         }
         drop(embed);
 
-        for (layer, lc) in self.layers.iter().zip(cache.layers.iter_mut()) {
-            // Attention block (pre-norm + residual).
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            // Attention block (pre-norm + residual). The norm and the
+            // q/k/v projections run once, over every item's rows
+            // concatenated -- see this method's doc comment.
             let ln1_w = self.tensor(&layer.ln1_w);
-            let h = rmsnorm(&x, tn, d, &ln1_w, self.cfg.eps, false);
+            let h = rmsnorm(&x, total_tn, d, &ln1_w, self.cfg.eps, false);
 
             let q_w = self.tensor(&layer.q_w);
-            let mut q = self.matmul.matmul_wt(&h, &q_w, tn, d, q_dim);
+            let mut q = self.matmul.matmul_wt(&h, &q_w, total_tn, d, q_dim);
             drop(q_w);
             let k_w = self.tensor(&layer.k_w);
-            let mut k_new = self.matmul.matmul_wt(&h, &k_w, tn, d, kv_dim);
+            let mut k_new = self.matmul.matmul_wt(&h, &k_w, total_tn, d, kv_dim);
             drop(k_w);
             let v_w = self.tensor(&layer.v_w);
-            let v_new = self.matmul.matmul_wt(&h, &v_w, tn, d, kv_dim);
+            let v_new = self.matmul.matmul_wt(&h, &v_w, total_tn, d, kv_dim);
             drop(v_w);
 
             // QK-Norm: one head_dim-sized RMSNorm applied per head, before
-            // RoPE (see this module's doc comment). `q`/`k_new` are laid
-            // out position-major then head then dim, so treating them as
-            // (tn*heads) / (tn*kv_heads) rows of `hd` applies it per head.
+            // RoPE (see this module's doc comment) -- still row-independent
+            // over the whole concatenated batch (treating it as
+            // (total_tn*heads) / (total_tn*kv_heads) rows of `hd`).
             let q_norm_w = self.tensor(&layer.q_norm_w);
-            q = rmsnorm(&q, tn * heads, hd, &q_norm_w, self.cfg.eps, false);
+            q = rmsnorm(&q, total_tn * heads, hd, &q_norm_w, self.cfg.eps, false);
             drop(q_norm_w);
             let k_norm_w = self.tensor(&layer.k_norm_w);
-            k_new = rmsnorm(&k_new, tn * kv_heads, hd, &k_norm_w, self.cfg.eps, false);
+            k_new = rmsnorm(&k_new, total_tn * kv_heads, hd, &k_norm_w, self.cfg.eps, false);
             drop(k_norm_w);
 
-            apply_rope(&mut q, tn, heads, hd, start_pos, self.cfg.rope_theta, None);
-            apply_rope(&mut k_new, tn, kv_heads, hd, start_pos, self.cfg.rope_theta, None);
-            lc.k.extend_from_slice(&k_new);
-            lc.v.extend_from_slice(&v_new);
+            // RoPE and attention are per-item (see this method's doc
+            // comment): each item rotates by its own `start_pos` and
+            // attends only over its own KV cache, never another item's.
+            //
+            // Run across items with rayon, not a plain sequential loop:
+            // measured directly (see docs/benchmarks/continuous-batching.md)
+            // running this sequentially made a batch of concurrent
+            // requests *slower* than not batching them at all, on CPU --
+            // `apply_rope`/`causal_gqa_attention` are the only
+            // non-`matmul_wt` work in this whole method (see `ops.rs`:
+            // only `matmul`/`matmul_wt` use rayon there), so when every
+            // item's step ran on its own OS thread (no batching), the OS
+            // scheduler gave each one real parallelism here for free;
+            // concatenating items onto one coordinator thread (see
+            // `generate::run_batcher`) took that away unless this loop
+            // asks rayon for it back explicitly.
+            //
+            // `q`/`k_new` need *disjoint mutable* slices per item to
+            // rotate in place -- built once with `split_at_mut` since
+            // items aren't equal length (a plain `chunks_mut` can't vary
+            // its chunk size); `v_new` only needs reading, so an
+            // immutable slice per item is enough.
+            let (mut q_rest, mut k_rest) = (q.as_mut_slice(), k_new.as_mut_slice());
+            let mut q_chunks = Vec::with_capacity(items.len());
+            let mut k_chunks = Vec::with_capacity(items.len());
+            for &tn in &tns {
+                let (q_chunk, q_r) = q_rest.split_at_mut(tn * q_dim);
+                q_chunks.push(q_chunk);
+                q_rest = q_r;
+                let (k_chunk, k_r) = k_rest.split_at_mut(tn * kv_dim);
+                k_chunks.push(k_chunk);
+                k_rest = k_r;
+            }
 
-            let att = causal_gqa_attention(&q, &lc.k, &lc.v, tn, heads, kv_heads, hd, start_pos);
+            let att_parts: Vec<Vec<f32>> = items
+                .par_iter_mut()
+                .zip(q_chunks)
+                .zip(k_chunks)
+                .zip(&offsets)
+                .map(|(((item, q_item), k_item), &off)| {
+                    let tn = item.new_toks.len();
+                    apply_rope(q_item, tn, heads, hd, item.start_pos, self.cfg.rope_theta, None);
+                    apply_rope(k_item, tn, kv_heads, hd, item.start_pos, self.cfg.rope_theta, None);
+
+                    let lc = &mut item.cache.layers[layer_idx];
+                    lc.k.extend_from_slice(k_item);
+                    lc.v.extend_from_slice(&v_new[off * kv_dim..(off + tn) * kv_dim]);
+
+                    causal_gqa_attention(q_item, &lc.k, &lc.v, tn, heads, kv_heads, hd, item.start_pos)
+                })
+                .collect();
+
+            let mut att = vec![0f32; total_tn * q_dim];
+            for ((part, &off), &tn) in att_parts.into_iter().zip(&offsets).zip(&tns) {
+                att[off * q_dim..(off + tn) * q_dim].copy_from_slice(&part);
+            }
+
             let o_w = self.tensor(&layer.o_w);
-            let proj = self.matmul.matmul_wt(&att, &o_w, tn, q_dim, d);
-            for i in 0..tn * d {
+            let proj = self.matmul.matmul_wt(&att, &o_w, total_tn, q_dim, d);
+            for i in 0..total_tn * d {
                 x[i] += proj[i];
             }
 
             // MLP block (pre-norm + residual): SwiGLU, silu(gate) * up --
-            // either one dense MLP over the whole batch, or (MoE) each
-            // token routed independently to its own top-k experts (see
-            // this module's doc comment's "MoE" section for why this
-            // can't batch across tokens the way the dense path does).
+            // either one dense MLP over every item's rows concatenated, or
+            // (MoE) each token across every item routed independently to
+            // its own top-k experts (see this method's and this module's
+            // doc comments for why MoE can't batch across tokens the way
+            // the dense path batches across rows).
             let ln2_w = self.tensor(&layer.ln2_w);
-            let h = rmsnorm(&x, tn, d, &ln2_w, self.cfg.eps, false);
+            let h = rmsnorm(&x, total_tn, d, &ln2_w, self.cfg.eps, false);
             let down = match &layer.mlp {
-                Mlp::Dense(w) => self.swiglu(&h, tn, d, ff, w),
+                Mlp::Dense(w) => self.swiglu(&h, total_tn, d, ff, w),
                 Mlp::Moe { router_w, experts } => {
                     let moe = self.cfg.moe.as_ref().expect("Mlp::Moe layer without a MoeConfig -- load()'s own invariant");
                     let router_w_view = self.tensor(router_w);
-                    let mut out = vec![0f32; tn * d];
-                    for t in 0..tn {
+                    let mut out = vec![0f32; total_tn * d];
+                    for t in 0..total_tn {
                         let h_t = &h[t * d..(t + 1) * d];
                         let router_logits = self.matmul.matmul_wt(h_t, &router_w_view, 1, d, experts.len());
                         for (expert_idx, weight) in moe_topk(&router_logits, moe.num_experts_per_tok, moe.norm_topk_prob) {
@@ -445,22 +571,29 @@ impl Qwen3Model {
                     out
                 }
             };
-            for i in 0..tn * d {
+            for i in 0..total_tn * d {
                 x[i] += down[i];
             }
         }
 
         let norm_w = self.tensor("model.norm.weight");
-        let x = rmsnorm(&x, tn, d, &norm_w, self.cfg.eps, false);
-        let last = &x[(tn - 1) * d..tn * d];
+        let x = rmsnorm(&x, total_tn, d, &norm_w, self.cfg.eps, false);
+
+        // Only each item's *last* row ever needs its logits (same
+        // contract as `forward`) -- concatenate just those (one per
+        // item, not per token) and run `lm_head` once over that much
+        // smaller batch. `vocab` (151936 on every real Qwen3 checkpoint)
+        // makes this the single most expensive matmul in the whole
+        // forward pass, so batching it across items matters as much as
+        // batching the per-layer projections above.
+        let mut last_rows = vec![0f32; items.len() * d];
+        for (i, &off) in offsets.iter().enumerate() {
+            let tn = tns[i];
+            last_rows[i * d..(i + 1) * d].copy_from_slice(&x[(off + tn - 1) * d..(off + tn) * d]);
+        }
         let lm_head = self.tensor(&self.lm_head_name);
-        // `vocab` (151936 on every real Qwen3 checkpoint) makes this the
-        // single most expensive matmul in the whole forward pass -- worth
-        // routing through the dispatcher (and so through `ops::matmul_wt`'s
-        // own rayon parallelism on the CPU path, not a hand-rolled
-        // sequential loop) rather than writing it out by hand the way
-        // every other dense family in this project still does.
-        self.matmul.matmul_wt(last, &lm_head, 1, d, self.cfg.vocab)
+        let logits = self.matmul.matmul_wt(&last_rows, &lm_head, items.len(), d, self.cfg.vocab);
+        logits.chunks(self.cfg.vocab).map(<[f32]>::to_vec).collect()
     }
 }
 
@@ -520,5 +653,68 @@ mod tests {
         for (a, b) in logits_full.iter().zip(logits_inc.iter()) {
             assert!((a - b).abs() < 1e-2, "mismatch: {a} vs {b}");
         }
+    }
+
+    /// Issue #64's core correctness property: batching several sequences
+    /// into one `forward_batch` call must give each sequence exactly the
+    /// logits it would have gotten running alone through `forward`, step
+    /// for step -- the whole point of concatenating rows instead of
+    /// padding is that no sequence's math is affected by whichever other
+    /// sequences happen to share its batch. Two prompts of deliberately
+    /// different lengths, each run for a prefill step plus two decode
+    /// steps, batched together at every step: this exercises the
+    /// variable-length concatenation (and per-item KV cache/`start_pos`)
+    /// that a padded-batch design would instead need a mask for.
+    ///
+    /// `#[ignore]`d for the same reason as the test above.
+    #[test]
+    #[ignore = "loads a full real model -- run via `cargo test -- --ignored --test-threads=1`, see README's Testing section"]
+    fn batched_forward_matches_sequential_forward_per_item() {
+        let Some((model, bpe)) = load_real_model() else { return };
+        let toks_a: Vec<usize> = bpe.encode("The quick brown fox").into_iter().map(|t| t as usize).collect();
+        let toks_b: Vec<usize> = bpe.encode("A completely different, and noticeably longer, prompt about something else entirely").into_iter().map(|t| t as usize).collect();
+        assert!(toks_a.len() > 2 && toks_b.len() > 2, "need more than one token each to exercise a multi-token prefill");
+        assert_ne!(toks_a.len(), toks_b.len(), "need two differently-sized prompts to exercise concatenation with mismatched lengths");
+
+        // Sequential baseline: each sequence run entirely on its own.
+        let mut cache_a = model.new_cache();
+        let logits_a_prefill = model.forward(&toks_a, 0, &mut cache_a);
+        let logits_a_decode1 = model.forward(&toks_a[0..1], toks_a.len(), &mut cache_a);
+        let logits_a_decode2 = model.forward(&toks_a[1..2], toks_a.len() + 1, &mut cache_a);
+
+        let mut cache_b = model.new_cache();
+        let logits_b_prefill = model.forward(&toks_b, 0, &mut cache_b);
+        let logits_b_decode1 = model.forward(&toks_b[0..1], toks_b.len(), &mut cache_b);
+        let logits_b_decode2 = model.forward(&toks_b[1..2], toks_b.len() + 1, &mut cache_b);
+
+        // Batched version: the same three steps, each batching both
+        // sequences into one `forward_batch` call.
+        let mut bcache_a = model.new_cache();
+        let mut bcache_b = model.new_cache();
+        let batch_prefill = model.forward_batch(&mut [
+            BatchItem { new_toks: &toks_a, start_pos: 0, cache: &mut bcache_a },
+            BatchItem { new_toks: &toks_b, start_pos: 0, cache: &mut bcache_b },
+        ]);
+        let batch_decode1 = model.forward_batch(&mut [
+            BatchItem { new_toks: &toks_a[0..1], start_pos: toks_a.len(), cache: &mut bcache_a },
+            BatchItem { new_toks: &toks_b[0..1], start_pos: toks_b.len(), cache: &mut bcache_b },
+        ]);
+        let batch_decode2 = model.forward_batch(&mut [
+            BatchItem { new_toks: &toks_a[1..2], start_pos: toks_a.len() + 1, cache: &mut bcache_a },
+            BatchItem { new_toks: &toks_b[1..2], start_pos: toks_b.len() + 1, cache: &mut bcache_b },
+        ]);
+
+        let check = |name: &str, seq: &[f32], batch: &[f32]| {
+            assert_eq!(seq.len(), batch.len());
+            for (a, b) in seq.iter().zip(batch.iter()) {
+                assert!((a - b).abs() < 1e-2, "{name}: mismatch {a} vs {b}");
+            }
+        };
+        check("prefill a", &logits_a_prefill, &batch_prefill[0]);
+        check("prefill b", &logits_b_prefill, &batch_prefill[1]);
+        check("decode1 a", &logits_a_decode1, &batch_decode1[0]);
+        check("decode1 b", &logits_b_decode1, &batch_decode1[1]);
+        check("decode2 a", &logits_a_decode2, &batch_decode2[0]);
+        check("decode2 b", &logits_b_decode2, &batch_decode2[1]);
     }
 }

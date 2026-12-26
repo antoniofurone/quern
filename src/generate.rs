@@ -20,6 +20,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::process;
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::thread;
 use std::time::Instant;
 
 /// One loaded model + its tokenizer, for whichever family `config.json`
@@ -37,7 +40,7 @@ pub(crate) enum LoadedModel {
 /// The KV cache variant matching whichever `LoadedModel` variant created
 /// it. `LoadedModel::forward` matches the two together; mismatching them
 /// is a logic error in this file, not something a caller could trigger.
-enum Cache {
+pub(crate) enum Cache {
     Gpt2(crate::model::KvCache),
     Gemma(crate::gemma::KvCache),
     Qwen2(crate::qwen2::KvCache),
@@ -197,6 +200,30 @@ impl LoadedModel {
         }
     }
 
+    /// Batched version of `forward` (issue #64): runs every item's step
+    /// together when this model family actually supports it (Qwen3 only
+    /// today, both dense and MoE -- see `qwen3::Qwen3Model::forward_batch`'s
+    /// own doc comment for the "merge into one matmul" design), falling
+    /// back to one plain `forward` call per item, in order, for every
+    /// other family. Either way the *results* are identical to calling
+    /// `forward` once per item separately -- this only changes whether
+    /// that happens as one bigger call or several small ones.
+    fn forward_batch(&self, items: &mut [ForwardItem]) -> Vec<Vec<f32>> {
+        match self {
+            LoadedModel::Qwen3(m, _) => {
+                let mut qitems: Vec<crate::qwen3::BatchItem> = items
+                    .iter_mut()
+                    .map(|it| {
+                        let Cache::Qwen3(c) = it.cache else { unreachable!("cache/model family mismatch") };
+                        crate::qwen3::BatchItem { new_toks: it.new_toks, start_pos: it.start_pos, cache: c }
+                    })
+                    .collect();
+                m.forward_batch(&mut qitems)
+            }
+            _ => items.iter_mut().map(|it| self.forward(it.new_toks, it.start_pos, it.cache)).collect(),
+        }
+    }
+
     pub(crate) fn log_loaded(&self) {
         match self {
             LoadedModel::Gpt2(m, _) => {
@@ -242,6 +269,126 @@ impl LoadedModel {
                 ctx = m.cfg.ctx,
                 "model loaded"
             ),
+        }
+    }
+}
+
+/// One sequence's forward-pass step, passed to `LoadedModel::forward_batch`
+/// -- same three pieces `forward` itself takes, bundled as a struct so
+/// several can be passed together. A separate type from
+/// `qwen3::BatchItem` since this one wraps the family-dispatching `Cache`
+/// enum, not a single family's own KV cache type.
+struct ForwardItem<'a> {
+    new_toks: &'a [usize],
+    start_pos: usize,
+    cache: &'a mut Cache,
+}
+
+/// One pending forward-pass step submitted to `Batcher` (see its own doc
+/// comment): owns `cache` outright (moved here, not borrowed) because
+/// `Batcher::forward` may run it on a different thread than the one that
+/// submitted it, and hands it back through `reply` once the step runs.
+struct BatchSubmission {
+    new_toks: Vec<usize>,
+    start_pos: usize,
+    cache: Cache,
+    reply: mpsc::Sender<(Vec<f32>, Cache)>,
+}
+
+/// Coordinates batching several in-flight requests' forward-pass steps
+/// into one call, when the loaded model family actually supports it
+/// (issue #64: "true continuous/dynamic batching") -- spawned once per
+/// `quern serve` process when `--continuous-batching` is passed (see
+/// `server.rs`), with every worker thread holding its own `Clone` of
+/// this (see below for why a `Clone` per thread, not one shared `&self`
+/// behind an `Arc`). Not used by the CLI at all (`generate::run` always
+/// calls `complete` with `batcher: None`): there is only ever one
+/// request in flight there, so there is never anything to batch with.
+///
+/// `Batcher` is `Clone` because `mpsc::Sender` is `Send` but not `Sync`:
+/// several worker threads must each have their own producer handle onto
+/// the same channel (exactly what cloning a `Sender` is for), rather
+/// than sharing one `Sender` behind a reference the way `Arc<LoadedModel>`
+/// shares read-only model weights elsewhere in this module.
+#[derive(Clone)]
+pub(crate) struct Batcher {
+    sender: mpsc::Sender<BatchSubmission>,
+}
+
+impl Batcher {
+    /// Spawns the dedicated coordinator thread that owns `model` for as
+    /// long as any clone of the returned `Batcher` (and so the sender
+    /// side of its channel) is still alive, and runs every batched
+    /// forward pass -- see `run_batcher` for the batching loop itself.
+    /// `max_batch` caps how many submissions one `forward_batch` call
+    /// covers (in practice `--max-concurrent`: at most that many
+    /// requests can ever be in flight at once, so there's never more to
+    /// collect); `window` bounds how long the *first* submission in a
+    /// new batch waits for others to join it before running alone, so a
+    /// single in-flight request is never slowed down waiting for company
+    /// that was never coming.
+    pub(crate) fn spawn(model: Arc<LoadedModel>, max_batch: usize, window: std::time::Duration) -> Batcher {
+        let (sender, receiver) = mpsc::channel::<BatchSubmission>();
+        thread::spawn(move || run_batcher(&model, receiver, max_batch, window));
+        Batcher { sender }
+    }
+
+    /// Submits one forward-pass step and blocks until its result (and
+    /// `cache`, handed back) is ready. Same contract as
+    /// `LoadedModel::forward`, except `cache` is consumed and returned
+    /// rather than taken by `&mut` -- see `BatchSubmission`'s doc comment
+    /// for why.
+    pub(crate) fn forward(&self, new_toks: Vec<usize>, start_pos: usize, cache: Cache) -> (Vec<f32>, Cache) {
+        let (reply, reply_rx) = mpsc::channel();
+        self.sender.send(BatchSubmission { new_toks, start_pos, cache, reply }).expect("batcher coordinator thread exited unexpectedly");
+        reply_rx.recv().expect("batcher coordinator dropped a submission without answering it")
+    }
+}
+
+/// The batching loop `Batcher::spawn` runs on its own dedicated thread:
+/// blocks for the next submission, then -- rather than running it alone
+/// right away -- waits up to `window` for more submissions to arrive
+/// (capped at `max_batch` total), so that concurrent requests landing
+/// close together in time get merged into one `forward_batch` call
+/// instead of each paying for its own. Loops until every `Batcher` clone
+/// (and so every sender) is dropped, at which point `receiver.recv()`
+/// starts returning `Err` and this thread exits -- the normal way this
+/// ends when `quern serve` shuts down, not an error condition.
+fn run_batcher(model: &LoadedModel, receiver: mpsc::Receiver<BatchSubmission>, max_batch: usize, window: std::time::Duration) {
+    loop {
+        let first = match receiver.recv() {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let mut batch = vec![first];
+        let deadline = Instant::now() + window;
+        while batch.len() < max_batch {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match receiver.recv_timeout(remaining) {
+                Ok(s) => batch.push(s),
+                Err(_) => break, // window elapsed, or every sender dropped
+            }
+        }
+
+        // Worth knowing on its own, separate from any one request's own
+        // prefill/decode timing: how often, and how many requests at a
+        // time, this coordinator actually found something to batch, not
+        // just whether it's running at all.
+        tracing::debug!(batch_size = batch.len(), "forward pass batch");
+        let results = {
+            let mut items: Vec<ForwardItem> = batch.iter_mut().map(|s| ForwardItem { new_toks: &s.new_toks, start_pos: s.start_pos, cache: &mut s.cache }).collect();
+            model.forward_batch(&mut items)
+        };
+        for (submission, logits) in batch.into_iter().zip(results) {
+            let BatchSubmission { cache, reply, .. } = submission;
+            // Ignoring a send error: it would only mean the requester's
+            // thread gave up waiting, which never happens today (no
+            // request cancellation exists yet) -- not worth a panic if
+            // it ever did.
+            let _ = reply.send((logits, cache));
         }
     }
 }
@@ -549,7 +696,7 @@ pub fn run(mut args: impl Iterator<Item = String>) {
 
     let stdout = std::io::stdout();
     let req = CompletionRequest { toks, stop_id, tool_stop_id, seed, max_new, sampling: &sampling, detect_tools: tools.is_some() };
-    complete(&model, req, |chunk| {
+    complete(&model, req, None, |chunk| {
         print!("{chunk}");
         stdout.lock().flush().ok();
     });
@@ -588,6 +735,25 @@ pub(crate) struct CompletionRequest<'a> {
     pub(crate) detect_tools: bool,
 }
 
+/// Runs one forward-pass step either directly (`batcher: None` --
+/// identical to calling `model.forward` in place, the only behavior the
+/// CLI or a server without `--continuous-batching` ever sees) or through
+/// `batcher` (issue #64). `cache` is an `Option` rather than a plain
+/// `Cache` so it can be taken out of `complete`'s local variable for the
+/// batched path, which moves it to a different thread for the call's
+/// duration (see `BatchSubmission`'s doc comment) -- always put back,
+/// updated, before this returns.
+fn forward_step(model: &LoadedModel, batcher: Option<&Batcher>, toks: &[usize], pos: usize, cache: &mut Option<Cache>) -> Vec<f32> {
+    match batcher {
+        None => model.forward(toks, pos, cache.as_mut().expect("cache is only ever None mid-call, never across calls")),
+        Some(b) => {
+            let (logits, new_cache) = b.forward(toks.to_vec(), pos, cache.take().expect("cache is only ever None mid-call, never across calls"));
+            *cache = Some(new_cache);
+            logits
+        }
+    }
+}
+
 /// The shared autoregressive decode loop: both the CLI (`run`, above) and
 /// the HTTP server (`server.rs`, issue #6) call this with an already
 /// tokenized prompt (chat-template-rendered or raw, truncated to `ctx` here
@@ -597,15 +763,18 @@ pub(crate) struct CompletionRequest<'a> {
 /// decoded chunk as it's produced -- the CLI prints it immediately
 /// (streaming to the terminal); the server passes a no-op closure and reads
 /// `CompletionResult::text` once generation finishes instead, since its
-/// response is not streamed in this first version.
-pub(crate) fn complete(model: &LoadedModel, req: CompletionRequest, mut on_text: impl FnMut(&str)) -> CompletionResult {
+/// response is not streamed in this first version. `batcher` is `Some`
+/// only when `quern serve --continuous-batching` is running and `model`
+/// is a family `LoadedModel::forward_batch` actually batches (issue #64);
+/// the CLI always passes `None` (see `forward_step`).
+pub(crate) fn complete(model: &LoadedModel, req: CompletionRequest, batcher: Option<&Batcher>, mut on_text: impl FnMut(&str)) -> CompletionResult {
     let CompletionRequest { mut toks, stop_id, tool_stop_id, seed, max_new, sampling, detect_tools } = req;
     if toks.len() > model.ctx() {
         toks = toks[toks.len() - model.ctx()..].to_vec();
     }
     let start = toks.len(); // from here on these are generated tokens, not the prompt
     let mut rng = Rng::new(seed);
-    let mut cache = model.new_cache();
+    let mut cache = Some(model.new_cache());
 
     // Seeded from the prompt, then updated as each token is generated: how
     // many times each token id has appeared in the sequence so far, for
@@ -620,7 +789,7 @@ pub(crate) fn complete(model: &LoadedModel, req: CompletionRequest, mut on_text:
     // generated), never truncated, used only to decode the final text.
     let mut window = toks.clone();
     let prefill_start = Instant::now();
-    let mut logits = model.forward(&window, 0, &mut cache); // prefill
+    let mut logits = forward_step(model, batcher, &window, 0, &mut cache); // prefill
     let prefill_ms = (prefill_start.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
     let prefill_tokens = window.len();
 
@@ -664,12 +833,12 @@ pub(crate) fn complete(model: &LoadedModel, req: CompletionRequest, mut on_text:
         if window.len() >= model.ctx() {
             let drop_n = (window.len() / 2).max(1);
             window.drain(0..drop_n);
-            cache = model.new_cache();
-            model.forward(&window, 0, &mut cache);
+            cache = Some(model.new_cache());
+            forward_step(model, batcher, &window, 0, &mut cache);
         }
         let pos = window.len();
         window.push(next);
-        logits = model.forward(&[next], pos, &mut cache);
+        logits = forward_step(model, batcher, &[next], pos, &mut cache);
     }
     // Whatever's left in `pending_bytes` is a UTF-8 sequence that never
     // got completed (generation stopped mid-character -- unusual, but
