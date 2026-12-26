@@ -12,14 +12,15 @@
 # over data that lives in that log -- keeping both lets a later
 # question be answered from the raw trace without another cloud run.
 #
-# Usage: cloud/runpod/run_qwen3_moe_profile_single_token_decode_qualification.sh [branch-or-commit] [hf-repo]
-# Defaults to this local repo's current branch and Qwen/Qwen3-30B-A3B.
+# Usage: cloud/runpod/run_qwen3_moe_profile_single_token_decode_qualification.sh [branch-or-commit] [hf-repo] [max-tokens]
+# Defaults to this local repo's current branch, Qwen/Qwen3-30B-A3B and 20 tokens.
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 BRANCH="${1:-$(cd "$REPO_ROOT" && git rev-parse --abbrev-ref HEAD)}"
 MODEL_REPO="${2:-Qwen/Qwen3-30B-A3B}"
+MAX_TOKENS="${3:-20}"
 RESULTS_DIR="$REPO_ROOT/docs/benchmarks/raw"
 mkdir -p "$RESULTS_DIR"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -50,7 +51,7 @@ scp -i "$KEY_FILE" -o StrictHostKeyChecking=accept-new -P "$SSH_PORT" -q \
   "$SCRIPT_DIR/remote/qwen3_moe_profile_single_token_decode.sh" "root@$PUBLIC_IP:~/qwen3_moe_profile_single_token_decode.sh"
 
 echo "== Running it on the pod (model download alone is ~61GB for the 30B-A3B -- expect a while; the generation itself is foreground, not backgrounded, so no stdin-hang risk) ==" >&2
-$SSH "root@$PUBLIC_IP" "chmod +x ~/qwen3_moe_profile_single_token_decode.sh && ~/qwen3_moe_profile_single_token_decode.sh '$BRANCH' '$MODEL_REPO'"
+$SSH "root@$PUBLIC_IP" "chmod +x ~/qwen3_moe_profile_single_token_decode.sh && ~/qwen3_moe_profile_single_token_decode.sh '$BRANCH' '$MODEL_REPO' '$MAX_TOKENS'"
 REMOTE_EXIT=$?
 
 echo "== Downloading result summary and raw JSON-trace log ==" >&2
