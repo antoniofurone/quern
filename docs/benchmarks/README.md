@@ -223,11 +223,14 @@ exactly this distinction).
   **Locally verified** (4 new unit tests for the ratchet formula,
   runnable without a device; a new regression assertion in the
   existing shared-budget GPU-only test; clippy confirmed unchanged
-  from `main`'s own current baseline) but a fourth real-hardware run,
-  verifying this latest fix, is still pending. Scoped to the
-  single-call GPU path only (q/k/v/o, router, `lm_head`, `swiglu`'s
-  three calls); the batched MoE expert-matmul path is split off into
-  issue #116.
+  from `main`'s own current baseline). **Confirmed fixed on real
+  hardware**: a fourth RunPod run against the same scenario was a
+  clean pass -- zero `CUDA_ERROR_OUT_OF_MEMORY`, zero
+  `CUBLAS_STATUS_NOT_SUPPORTED`, and `decode_tokens_per_sec=0.69`, the
+  best result on this scenario of any run in this chain (better than
+  #106's own 0.32 baseline). Scoped to the single-call GPU path only
+  (q/k/v/o, router, `lm_head`, `swiglu`'s three calls); the batched
+  MoE expert-matmul path is split off into issue #116.
 - `raw/` — the unedited log output `run_gpu_qualification.sh` downloads
   from each run, one file per run, timestamped and tagged by provider in
   the name (`-runpod-`, or `-gcp-`/untagged for the two kept for future

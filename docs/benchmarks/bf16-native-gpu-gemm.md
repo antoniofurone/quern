@@ -398,8 +398,8 @@ assertion possible.
 
 ## Real-hardware verification
 
-Three real-hardware runs so far (RunPod, RTX 4090, Qwen3-30B-A3B), all
-conclusive, none yet a clean pass.
+Four real-hardware runs so far (RunPod, RTX 4090, Qwen3-30B-A3B); the
+fourth is a clean pass.
 
 Run 1 (raw cublasGemmEx FFI, the first attempt above): confirmed
 CUBLAS_STATUS_NOT_SUPPORTED (24,332 occurrences), the finding that led
@@ -419,13 +419,13 @@ ratchet itself was gone, but CUDA_ERROR_OUT_OF_MEMORY was still there,
 42,188 times, and the run still degraded to decode_tokens_per_sec=0.3,
 the finding that led to the double-booking fix above.
 
-Run 4, verifying the double-booking fix itself, has not happened yet,
-only local verification so far (build, tests, clippy, the real-model
-battery above). A fourth RunPod run, repeating the same scenario,
-would confirm: CUDA_ERROR_OUT_OF_MEMORY is gone or at least no longer
-dominates the run, the two caches' combined resident VRAM stays near
-the intended 80%-of-free ceiling instead of exceeding the device's
-total capacity, correctness (generated text identical to the
-f32-only path, same prompt/seed), and whatever decode throughput
-results once all three fixes (cuBLAS, ratchet, double-booking) are
-actually in effect together for the first time.
+Run 4 (the double-booking fix above): a clean pass. Zero
+CUDA_ERROR_OUT_OF_MEMORY and zero CUBLAS_STATUS_NOT_SUPPORTED anywhere
+in the log, all three real bugs this document describes confirmed
+fixed together. decode_tokens_per_sec=0.69, the best result on this
+scenario across every run so far (better than #106's own 0.32
+baseline, and more than double runs 2 and 3's own degraded 0.27/0.3).
+Cumulative cache-miss bytes kept climbing steadily through the whole
+run (158 GiB by the last step) with eviction visibly cycling through
+tensors rather than stalling, instead of plateauing early the way
+runs 2 and 3 both did once VRAM ran out.
