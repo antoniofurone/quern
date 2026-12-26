@@ -1,0 +1,159 @@
+== 2026-12-26T07:28:10Z ==
+== nvidia-smi ==
+Sat Dec 26 07:28:10 2026       
++-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 595.112.13             Driver Version: 595.112.13     CUDA Version: 13.2     |
++-----------------------------------------+------------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|                                         |                        |               MIG M. |
+|=========================================+========================+======================|
+|   0  NVIDIA GeForce RTX 4090        On  |   00000000:00:08.0 Off |                    0 |
+|  0%   33C    P8             19W /  450W |       1MiB /  23028MiB |      0%      Default |
+|                                         |                        |                  N/A |
++-----------------------------------------+------------------------+----------------------+
+
++-----------------------------------------------------------------------------------------+
+| Processes:                                                                              |
+|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |
+|        ID   ID                                                               Usage      |
+|=========================================================================================|
+|  No running processes found                                                             |
++-----------------------------------------------------------------------------------------+
+== Checking for cuBLAS runtime (matches quern's pinned cuda-12000 feature) ==
+libcublas.so already present -- skipping install
+== Installing Rust (rustup, stable) ==
+rustc 1.101.0 (4fe83d837 2026-12-22)
+== Cloning quern @ main into quern-before ==
+f5e80f06a23aa583f7e179231ae84e601e855cf9
+== cargo build --release --features gpu (quern-before) ==
+   Compiling ascii v1.1.0
+   Compiling smallvec v1.16.7
+   Compiling chunked_transfer v1.5.0
+   Compiling syn v3.0.10
+   Compiling nu-ansi-term v0.50.3
+   Compiling either v1.19.0
+   Compiling httpdate v1.0.4
+   Compiling tiny_http v0.12.0
+   Compiling memmap2 v0.9.12
+   Compiling sysinfo v0.40.5
+   Compiling regex-automata v0.4.19
+   Compiling rayon v1.12.0
+   Compiling tracing-serde v0.2.1
+   Compiling matchers v0.2.0
+   Compiling minijinja-contrib v3.1.0
+   Compiling tracing-attributes v0.1.32
+   Compiling tracing v0.1.45
+   Compiling tracing-subscriber v0.3.24
+   Compiling quern v0.1.0 (/root/quern-before)
+    Finished `release` profile [optimized] target(s) in 15.36s
+== Cloning quern @ moe-grouped-expert-matmul into quern-after ==
+d3134f7eafa3d3f7c8fd75cce80e2bb5bb7c9e57
+== cargo build --release --features gpu (quern-after) ==
+   Compiling chunked_transfer v1.5.0
+   Compiling nu-ansi-term v0.50.3
+   Compiling either v1.19.0
+   Compiling httpdate v1.0.4
+   Compiling minijinja v3.1.0
+   Compiling ascii v1.1.0
+   Compiling syn v3.0.10
+   Compiling tiny_http v0.12.0
+   Compiling memmap2 v0.9.12
+   Compiling sysinfo v0.40.5
+   Compiling regex-automata v0.4.19
+   Compiling rayon v1.12.0
+   Compiling tracing-serde v0.2.1
+   Compiling matchers v0.2.0
+   Compiling tracing-attributes v0.1.32
+   Compiling minijinja-contrib v3.1.0
+   Compiling tracing v0.1.45
+   Compiling tracing-subscriber v0.3.24
+   Compiling quern v0.1.0 (/root/quern-after)
+    Finished `release` profile [optimized] target(s) in 11.65s
+== Downloading Qwen/Qwen3-30B-A3B once, shared by both builds (sharded, ~61GB) ==
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/config.json -> /root/models/Qwen3-30B-A3B/config.json
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/vocab.json -> /root/models/Qwen3-30B-A3B/vocab.json
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/merges.txt -> /root/models/Qwen3-30B-A3B/merges.txt
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/tokenizer.json -> /root/models/Qwen3-30B-A3B/tokenizer.json
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/tokenizer_config.json -> /root/models/Qwen3-30B-A3B/tokenizer_config.json
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model.safetensors.index.json -> /root/models/Qwen3-30B-A3B/model.safetensors.index.json
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00001-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00001-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00002-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00002-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00003-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00003-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00004-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00004-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00005-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00005-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00006-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00006-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00007-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00007-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00008-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00008-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00009-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00009-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00010-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00010-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00011-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00011-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00012-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00012-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00013-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00013-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00014-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00014-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00015-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00015-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00016-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00016-of-00016.safetensors
+fatto: modello pronto in /root/models/Qwen3-30B-A3B
+== free -h (after download, before any load) ==
+               total        used        free      shared  buff/cache   available
+Mem:           694Gi        59Gi       240Gi       757Mi       399Gi       635Gi
+Swap:             0B          0B          0B
+== Starting quern serve (BEFORE (#99 not applied, main)) ==
+== Waiting for "quern serve in ascolto" (BEFORE (#99 not applied, main), model load alone takes a while) ==
+BEFORE (#99 not applied, main) ready after 65s
+== Firing 4 concurrent requests (BEFORE (#99 not applied, main)) ==
+== Responses (BEFORE (#99 not applied, main)) ==
+-- /tmp/before_1.json --
+{"created":1798270790,"object":"chat.completion","usage":{"prompt_tokens":18,"total_tokens":30,"completion_tokens":12},"model":"Qwen3-30B-A3B","choices":[{"finish_reason":"length","message":{"role":"assistant","content":"<think>\nOkay, the user asked for a short fact about"},"index":0}],"id":"chatcmpl-0"}
+-- /tmp/before_2.json --
+{"object":"chat.completion","created":1798270790,"id":"chatcmpl-3","model":"Qwen3-30B-A3B","choices":[{"finish_reason":"length","index":0,"message":{"role":"assistant","content":"<think>\nOkay, the user asked for a short fact about"}}],"usage":{"total_tokens":30,"completion_tokens":12,"prompt_tokens":18}}
+-- /tmp/before_3.json --
+{"created":1798270790,"choices":[{"message":{"role":"assistant","content":"<think>\nOkay, the user asked for a short fact about"},"finish_reason":"length","index":0}],"id":"chatcmpl-1","model":"Qwen3-30B-A3B","usage":{"completion_tokens":12,"prompt_tokens":18,"total_tokens":30},"object":"chat.completion"}
+-- /tmp/before_4.json --
+{"created":1798270790,"model":"Qwen3-30B-A3B","object":"chat.completion","id":"chatcmpl-2","choices":[{"message":{"role":"assistant","content":"<think>\nOkay, the user asked for a short fact about"},"finish_reason":"length","index":0}],"usage":{"completion_tokens":12,"total_tokens":30,"prompt_tokens":18}}
+== forward_ms at batch_size=4 (BEFORE (#99 not applied, main), from run_batcher's own debug log) ==
+{"timestamp":"2026-12-26T07:38:15.382091Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":4,"collect_ms":2192.107191,"forward_ms":149076.919078,"reply_ms":0.048819999999999995},"target":"quern::generate"}
+{"timestamp":"2026-12-26T07:38:25.495528Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":4,"collect_ms":0.712626,"forward_ms":10112.594550000002,"reply_ms":0.033711000000000005},"target":"quern::generate"}
+{"timestamp":"2026-12-26T07:38:34.262113Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":4,"collect_ms":0.570596,"forward_ms":8765.896279,"reply_ms":0.043441},"target":"quern::generate"}
+{"timestamp":"2026-12-26T07:38:43.782346Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":4,"collect_ms":0.448024,"forward_ms":9519.640472000001,"reply_ms":0.069811},"target":"quern::generate"}
+{"timestamp":"2026-12-26T07:38:52.214477Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":4,"collect_ms":0.462295,"forward_ms":8431.362901,"reply_ms":0.03372},"target":"quern::generate"}
+{"timestamp":"2026-12-26T07:39:00.489777Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":4,"collect_ms":0.421143,"forward_ms":8274.771192999999,"reply_ms":0.035290999999999996},"target":"quern::generate"}
+{"timestamp":"2026-12-26T07:39:08.981746Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":4,"collect_ms":0.409834,"forward_ms":8491.433995,"reply_ms":0.056409999999999995},"target":"quern::generate"}
+{"timestamp":"2026-12-26T07:39:16.968852Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":4,"collect_ms":0.16195099999999998,"forward_ms":7986.452982000001,"reply_ms":0.047800999999999996},"target":"quern::generate"}
+{"timestamp":"2026-12-26T07:39:25.218486Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":4,"collect_ms":0.5899139999999999,"forward_ms":8248.844937,"reply_ms":0.078611},"target":"quern::generate"}
+{"timestamp":"2026-12-26T07:39:33.529562Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":4,"collect_ms":0.641405,"forward_ms":8310.305041,"reply_ms":0.04099},"target":"quern::generate"}
+{"timestamp":"2026-12-26T07:39:41.813922Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":4,"collect_ms":0.595795,"forward_ms":8283.607956999998,"reply_ms":0.04041},"target":"quern::generate"}
+{"timestamp":"2026-12-26T07:39:50.974375Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":4,"collect_ms":0.527364,"forward_ms":9159.768605,"reply_ms":0.056950999999999995},"target":"quern::generate"}
+== Starting quern serve (AFTER (#99 applied, moe-grouped-expert-matmul)) ==
+== Waiting for "quern serve in ascolto" (AFTER (#99 applied, moe-grouped-expert-matmul), model load alone takes a while) ==
+AFTER (#99 applied, moe-grouped-expert-matmul) ready after 75s
+== Firing 4 concurrent requests (AFTER (#99 applied, moe-grouped-expert-matmul)) ==
+== Responses (AFTER (#99 applied, moe-grouped-expert-matmul)) ==
+-- /tmp/after_1.json --
+{"created":1798270979,"object":"chat.completion","model":"Qwen3-30B-A3B","choices":[{"finish_reason":"length","index":0,"message":{"role":"assistant","content":"<think>\nOkay, the user asked for a short fact about"}}],"id":"chatcmpl-1","usage":{"prompt_tokens":18,"completion_tokens":12,"total_tokens":30}}
+-- /tmp/after_2.json --
+{"choices":[{"message":{"role":"assistant","content":"<think>\nOkay, the user asked for a short fact about"},"finish_reason":"length","index":0}],"usage":{"prompt_tokens":18,"completion_tokens":12,"total_tokens":30},"object":"chat.completion","id":"chatcmpl-0","model":"Qwen3-30B-A3B","created":1798270979}
+-- /tmp/after_3.json --
+{"id":"chatcmpl-3","created":1798270985,"choices":[{"index":0,"message":{"role":"assistant","content":"<think>\nOkay, the user asked for a short fact about"},"finish_reason":"length"}],"model":"Qwen3-30B-A3B","object":"chat.completion","usage":{"prompt_tokens":18,"completion_tokens":12,"total_tokens":30}}
+-- /tmp/after_4.json --
+{"choices":[{"index":0,"message":{"role":"assistant","content":"<think>\nOkay, the user asked for a short fact about"},"finish_reason":"length"}],"created":1798270979,"object":"chat.completion","usage":{"completion_tokens":12,"total_tokens":30,"prompt_tokens":18},"id":"chatcmpl-2","model":"Qwen3-30B-A3B"}
+== forward_ms at batch_size=4 (AFTER (#99 applied, moe-grouped-expert-matmul), from run_batcher's own debug log) ==
+{"timestamp":"2026-12-26T07:41:33.889459Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":3,"collect_ms":3886.49748,"forward_ms":21776.224362,"reply_ms":0.047841},"target":"quern::generate"}
+{"timestamp":"2026-12-26T07:41:51.787313Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":4,"collect_ms":0.762766,"forward_ms":17896.906622,"reply_ms":0.04281},"target":"quern::generate"}
+{"timestamp":"2026-12-26T07:41:59.420857Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":4,"collect_ms":0.821866,"forward_ms":7632.5822800000005,"reply_ms":0.0501},"target":"quern::generate"}
+{"timestamp":"2026-12-26T07:42:06.442243Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":4,"collect_ms":0.46524400000000005,"forward_ms":7020.766960999999,"reply_ms":0.05126},"target":"quern::generate"}
+{"timestamp":"2026-12-26T07:42:12.931867Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":4,"collect_ms":0.49792499999999995,"forward_ms":6488.973898,"reply_ms":0.050601},"target":"quern::generate"}
+{"timestamp":"2026-12-26T07:42:19.837929Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":4,"collect_ms":0.409973,"forward_ms":6905.45762,"reply_ms":0.06496},"target":"quern::generate"}
+{"timestamp":"2026-12-26T07:42:26.381049Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":4,"collect_ms":0.643296,"forward_ms":6542.322853,"reply_ms":0.055581000000000005},"target":"quern::generate"}
+{"timestamp":"2026-12-26T07:42:32.827084Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":4,"collect_ms":0.939617,"forward_ms":6444.898462,"reply_ms":0.046161},"target":"quern::generate"}
+{"timestamp":"2026-12-26T07:42:38.985293Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":4,"collect_ms":0.689356,"forward_ms":6157.379275,"reply_ms":0.045309999999999996},"target":"quern::generate"}
+{"timestamp":"2026-12-26T07:42:45.415042Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":4,"collect_ms":0.616256,"forward_ms":6428.962329,"reply_ms":0.073411},"target":"quern::generate"}
+{"timestamp":"2026-12-26T07:42:52.173652Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":4,"collect_ms":1.23094,"forward_ms":6756.9883119999995,"reply_ms":0.057401},"target":"quern::generate"}
+{"timestamp":"2026-12-26T07:42:59.489895Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":4,"collect_ms":0.8642380000000001,"forward_ms":7315.155844000001,"reply_ms":0.04784},"target":"quern::generate"}
+{"timestamp":"2026-12-26T07:43:05.310771Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":1,"collect_ms":2.086218,"forward_ms":5818.37968,"reply_ms":0.029051},"target":"quern::generate"}
+== Summary: average forward_ms at batch_size=4, BEFORE vs AFTER ==
+BEFORE: n=12 batches at batch_size=4, avg forward_ms=20388.47
+AFTER:  n=11 batches at batch_size=4, avg forward_ms=7780.94
+speedup (BEFORE/AFTER) = 2.620x
+== Checking every response's content is non-empty and finish_reason is sane ==
+== RESULT_MARKER exit=0 ==
