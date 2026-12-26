@@ -27,11 +27,12 @@
 //! an opt-in RAM reduction, not a speed one -- see that function's doc
 //! comment for the scheme and its trade-offs.
 
+use crate::cache::BoundedCache;
 use crate::json::{self, Value};
 use memmap2::Mmap;
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::{self, File};
+use std::sync::{Arc, Mutex};
 
 struct Entry {
     dtype: String,
@@ -49,6 +50,53 @@ impl Backing {
         match self {
             Backing::Owned(v) => v,
             Backing::Mapped(m) => m,
+        }
+    }
+}
+
+/// Like `std::borrow::Cow<[f32]>` (`Borrowed`/`Owned` mean exactly what
+/// they do there), plus a third case `Cow` has no room for: `Shared`, an
+/// `Arc`-backed clone out of `ModelWeights::Cached`'s bounded, evicting
+/// cache (issue #98). That cache can legally evict an entry out from
+/// under a concurrent reader (`quern serve`'s `--max-concurrent`/
+/// `--continuous-batching` run multiple request threads against one
+/// model, see `server.rs`'s own module doc comment) -- a plain `Cow`
+/// pointing straight into the cache's `HashMap` wouldn't survive that;
+/// cloning the `Arc` out instead means the underlying `Vec`'s memory
+/// stays alive via the refcount for as long as this view is held, even
+/// if the cache entry itself is gone by the time it's dropped. `F32`
+/// tensors (almost every access -- see `SafeTensors::get_f32_view`'s own
+/// doc comment) never need this: they stay zero-copy `Borrowed`, tied to
+/// `&self`'s lifetime, which outlives every call using it.
+#[derive(Debug)]
+pub enum TensorView<'a> {
+    Borrowed(&'a [f32]),
+    Owned(Vec<f32>),
+    Shared(Arc<Vec<f32>>),
+}
+
+impl std::ops::Deref for TensorView<'_> {
+    type Target = [f32];
+    fn deref(&self) -> &[f32] {
+        match self {
+            TensorView::Borrowed(s) => s,
+            TensorView::Owned(v) => v,
+            TensorView::Shared(a) => a,
+        }
+    }
+}
+
+impl TensorView<'_> {
+    /// Same contract as `Cow::into_owned`: clones only when there isn't
+    /// already an owned `Vec` to hand back (`Borrowed`); `Owned` moves
+    /// its `Vec` out for free, `Shared` still has to clone (can't move
+    /// out of a value other callers of the same cache entry may still
+    /// hold a reference to).
+    pub fn into_owned(self) -> Vec<f32> {
+        match self {
+            TensorView::Borrowed(s) => s.to_vec(),
+            TensorView::Owned(v) => v,
+            TensorView::Shared(a) => a.as_ref().clone(),
         }
     }
 }
@@ -142,7 +190,7 @@ impl SafeTensors {
     /// the only bytes actually paged into RAM are the ones a forward pass
     /// touches, and the OS (not this process) decides when to evict them
     /// under memory pressure.
-    pub fn get_f32_view(&self, name: &str) -> Result<Cow<'_, [f32]>, String> {
+    pub fn get_f32_view(&self, name: &str) -> Result<TensorView<'_>, String> {
         let e = self.entries.get(name).ok_or_else(|| format!("tensore mancante: {name}"))?;
         let (start, end) = e.offset;
         let abs_start = self.data_start + start;
@@ -170,9 +218,9 @@ impl SafeTensors {
                     // matches safetensors' fixed little-endian f32 layout,
                     // so no byte-swapping is needed.
                     let f32s = unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const f32, slice.len() / 4) };
-                    Ok(Cow::Borrowed(f32s))
+                    Ok(TensorView::Borrowed(f32s))
                 } else {
-                    Ok(Cow::Owned(slice.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()))
+                    Ok(TensorView::Owned(slice.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()))
                 }
             }
             "BF16" => {
@@ -185,7 +233,7 @@ impl SafeTensors {
                 // reinterpreting those bits as f32. Two-byte elements can
                 // never be viewed in place as four-byte ones, so this is
                 // always a decode into an owned Vec, never zero-copy.
-                Ok(Cow::Owned(
+                Ok(TensorView::Owned(
                     slice.chunks_exact(2).map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16)).collect(),
                 ))
             }
@@ -196,7 +244,7 @@ impl SafeTensors {
     /// Every tensor's name, dtype and shape in this file -- used by
     /// `ModelWeights::quantize` to decide, per tensor, whether it's worth
     /// quantizing at all (see `QuantizedTensor`'s doc comment), and by
-    /// `ModelWeights::cache_bf16_if_it_fits` to find which tensors are
+    /// `ModelWeights::cache_bf16_lazily` to find which tensors are
     /// worth decoding once upfront (see its own doc comment).
     fn entries(&self) -> impl Iterator<Item = (&str, &str, &[usize])> {
         self.entries.iter().map(|(name, e)| (name.as_str(), e.dtype.as_str(), e.shape.as_slice()))
@@ -262,12 +310,21 @@ pub enum ModelWeights {
     /// RMSNorm gains) kept as plain `f32` (see `quantize`'s doc comment
     /// for why). Never itself the result of `load_dir` directly.
     Quantized { quantized: HashMap<String, QuantizedTensor>, passthrough: HashMap<String, Vec<f32>> },
-    /// Built by `cache_bf16_if_it_fits` from a `Single`/`Sharded` value it
-    /// wraps: every BF16 tensor decoded to `f32` once, upfront, instead of
-    /// on every `get_f32_view` call (see that function's doc comment for
-    /// why and when). F32 tensors stay routed through `inner`, unchanged
-    /// (already zero-copy, nothing to gain by caching those too).
-    Cached { inner: Box<ModelWeights>, decoded: HashMap<String, Vec<f32>> },
+    /// Built by `cache_bf16_lazily` from a `Single`/`Sharded` value it
+    /// wraps, whenever it has at least one BF16 tensor: each one is
+    /// decoded to `f32` on its first access and kept in `cache` from then
+    /// on, instead of being re-decoded on every single `get_f32_view`
+    /// call (see that function's doc comment for why that repeated
+    /// re-decode is expensive enough to matter). `cache` is bounded by
+    /// `ram_budget_bytes` (issue #98, the host-RAM half of #96's shared
+    /// `BoundedCache`) rather than requiring the *whole* model's decoded
+    /// BF16 weights to fit upfront the way this used to work -- a model
+    /// over budget now keeps whatever fits (evicting the least-recently-
+    /// used tensor to make room for a new one) instead of caching
+    /// nothing at all. F32 tensors stay routed through `inner`,
+    /// unchanged (already zero-copy -- see `TensorView`'s doc comment --
+    /// nothing to gain by caching those too).
+    Cached { inner: Box<ModelWeights>, cache: Mutex<BoundedCache<String, Arc<Vec<f32>>>> },
 }
 
 impl ModelWeights {
@@ -279,11 +336,11 @@ impl ModelWeights {
     /// doc comment (issue #4) -- in which case BF16 caching is skipped
     /// entirely, since `--quantize` is an explicit request to minimize RAM,
     /// which caching back to `f32` would silently undo. Otherwise,
-    /// `cache_bf16_if_it_fits` gets a chance to cache any BF16 tensors
+    /// `cache_bf16_lazily` gets a chance to cache any BF16 tensors
     /// (issue #43).
     pub fn load_dir(dir: &str, ram_budget_bytes: u64, quantize: bool) -> Result<ModelWeights, String> {
         let raw = Self::load_dir_raw(dir, ram_budget_bytes)?;
-        if quantize { raw.quantize() } else { Ok(raw.cache_bf16_if_it_fits(ram_budget_bytes)) }
+        if quantize { raw.quantize() } else { Ok(raw.cache_bf16_lazily(ram_budget_bytes)) }
     }
 
     fn load_dir_raw(dir: &str, ram_budget_bytes: u64) -> Result<ModelWeights, String> {
@@ -321,7 +378,7 @@ impl ModelWeights {
         }
     }
 
-    pub fn get_f32_view(&self, name: &str) -> Result<Cow<'_, [f32]>, String> {
+    pub fn get_f32_view(&self, name: &str) -> Result<TensorView<'_>, String> {
         match self {
             ModelWeights::Single(st) => st.get_f32_view(name),
             ModelWeights::Sharded { shards, tensor_shard } => {
@@ -330,17 +387,41 @@ impl ModelWeights {
             }
             ModelWeights::Quantized { quantized, passthrough } => {
                 if let Some(qt) = quantized.get(name) {
-                    Ok(Cow::Owned(qt.dequantize()))
+                    Ok(TensorView::Owned(qt.dequantize()))
                 } else if let Some(v) = passthrough.get(name) {
-                    Ok(Cow::Borrowed(v))
+                    Ok(TensorView::Borrowed(v))
                 } else {
                     Err(format!("tensore mancante: {name}"))
                 }
             }
-            ModelWeights::Cached { inner, decoded } => match decoded.get(name) {
-                Some(v) => Ok(Cow::Borrowed(v)),
-                None => inner.get_f32_view(name),
-            },
+            // `inner.get_f32_view` can itself race here: two request
+            // threads (`quern serve`'s `--max-concurrent`/
+            // `--continuous-batching`, see `server.rs`'s own module doc
+            // comment) missing the cache for the same name at once would
+            // both decode it -- wasted work, not a correctness bug, and
+            // the second one to insert just overwrites the first's
+            // entry. Mirrors `gpu.rs`'s `cached_upload` exactly (down to
+            // the `Arc::strong_count(v) <= 1` idle check, protecting an
+            // entry another thread's in-flight `TensorView::Shared` is
+            // still reading from eviction).
+            ModelWeights::Cached { inner, cache } => {
+                if let Some(cached) = cache.lock().unwrap().get(name) {
+                    return Ok(TensorView::Shared(cached));
+                }
+                match inner.get_f32_view(name)? {
+                    TensorView::Borrowed(v) => Ok(TensorView::Borrowed(v)),
+                    owned @ (TensorView::Owned(_) | TensorView::Shared(_)) => {
+                        let decoded = Arc::new(owned.into_owned());
+                        let bytes = std::mem::size_of_val(decoded.as_slice()) as u64;
+                        let mut guard = cache.lock().unwrap();
+                        if let Some(cached) = guard.get(name) {
+                            return Ok(TensorView::Shared(cached));
+                        }
+                        guard.insert_if_idle(name.to_string(), Arc::clone(&decoded), bytes, |v| Arc::strong_count(v) <= 1);
+                        Ok(TensorView::Shared(decoded))
+                    }
+                }
+            }
         }
     }
 
@@ -354,7 +435,7 @@ impl ModelWeights {
                 shards.iter().flat_map(|st| st.entries().map(|(n, dt, s)| (n.to_string(), dt.to_string(), s.to_vec()))).collect()
             }
             ModelWeights::Quantized { .. } | ModelWeights::Cached { .. } => {
-                unreachable!("quantize/cache_bf16_if_it_fits are never called twice on their own output")
+                unreachable!("quantize/cache_bf16_lazily are never called twice on their own output")
             }
         }
     }
@@ -412,59 +493,41 @@ impl ModelWeights {
         Ok(ModelWeights::Quantized { quantized, passthrough })
     }
 
-    /// Decodes every BF16 tensor in `self` to `f32` once, upfront, if the
-    /// decoded size fits `ram_budget_bytes` -- avoiding the repeated
-    /// full-model re-decode `get_f32_view` otherwise pays on *every*
-    /// `forward()` call: BF16's two-byte elements can never be viewed in
-    /// place as `f32` (see `SafeTensors::get_f32_view`'s module doc
-    /// comment), so without this, every access decodes the whole tensor
-    /// again from scratch. Measured on `Qwen2.5-0.5B` (issue #43): ~810ms
-    /// to decode the entire model once, against a ~885ms *per token*
-    /// decode step at the time -- i.e. the repeated re-decode was close to
-    /// the *entire* per-token cost, not a minor overhead.
+    /// Wraps `self` in `Cached`, whenever it has at least one BF16
+    /// tensor, so each one is decoded to `f32` on its first access and
+    /// kept (up to `ram_budget_bytes`, evicting the least-recently-used
+    /// one to make room for a new one past that) instead of being
+    /// re-decoded on *every* `get_f32_view` call: BF16's two-byte
+    /// elements can never be viewed in place as `f32` (see
+    /// `SafeTensors::get_f32_view`'s module doc comment), so without
+    /// this, every access decodes the whole tensor again from scratch.
+    /// Measured on `Qwen2.5-0.5B` (issue #43): ~810ms to decode the
+    /// entire model once, against a ~885ms *per token* decode step at
+    /// the time -- i.e. the repeated re-decode was close to the *entire*
+    /// per-token cost, not a minor overhead.
+    ///
+    /// Unlike this function's earlier all-or-nothing version (issue #98
+    /// split this cache's bound-and-evict behavior off from #96, whose
+    /// GPU-side half, `gpu.rs`'s own weight cache, already works this
+    /// way): a model whose BF16 weights don't all fit `ram_budget_bytes`
+    /// as `f32` used to get *no* caching at all, even for tensors used
+    /// on every single token. Now it keeps whatever fits.
     ///
     /// Skipped when the caller asked for `--quantize` (never reaches this
     /// function at all, see `load_dir`): that's an explicit request to
-    /// minimize RAM, which caching every tensor back to full `f32` size
-    /// would quietly undo.
+    /// minimize RAM, which caching tensors back to full `f32` size would
+    /// quietly undo.
     ///
     /// F32 tensors are left untouched either way: `get_f32_view` already
     /// hands them out zero-copy, so caching those too would only spend
     /// memory for no speed gain.
-    ///
-    /// If the decoded size doesn't fit the budget, `self` is returned
-    /// unchanged -- every access stays exactly as slow, and as RAM-frugal,
-    /// as it is today, the same trade-off `SafeTensors::load`'s own
-    /// eager-vs-mmap choice already makes for F32.
-    fn cache_bf16_if_it_fits(self, ram_budget_bytes: u64) -> ModelWeights {
-        let bf16: Vec<(String, u64)> = self
-            .entries()
-            .into_iter()
-            .filter(|(_, dtype, _)| dtype == "BF16")
-            .map(|(name, _, shape)| (name, shape.iter().product::<usize>() as u64 * 4))
-            .collect();
-        if bf16.is_empty() {
+    fn cache_bf16_lazily(self, ram_budget_bytes: u64) -> ModelWeights {
+        let has_bf16 = self.entries().into_iter().any(|(_, dtype, _)| dtype == "BF16");
+        if !has_bf16 {
             return self;
         }
-        let decoded_bytes: u64 = bf16.iter().map(|(_, bytes)| bytes).sum();
-        if decoded_bytes > ram_budget_bytes {
-            tracing::info!(
-                decoded_mb = decoded_bytes / 1_000_000,
-                budget_mb = ram_budget_bytes / 1_000_000,
-                "BF16 weights over RAM budget as f32; leaving them decoded on every access instead of caching"
-            );
-            return self;
-        }
-        let mut decoded = HashMap::with_capacity(bf16.len());
-        for (name, _) in &bf16 {
-            // Safety net, not an expected failure: every name just came
-            // from `self.entries()`, so `self.get_f32_view` resolving it
-            // is already guaranteed by every family's own `load()`.
-            let view = self.get_f32_view(name).unwrap_or_else(|e| panic!("tensore '{name}' in entries() ma non risolto: {e}"));
-            decoded.insert(name.clone(), view.into_owned());
-        }
-        tracing::info!(tensors_cached = decoded.len(), decoded_mb = decoded_bytes / 1_000_000, "BF16 weights decoded once and cached as f32");
-        ModelWeights::Cached { inner: Box::new(self), decoded }
+        tracing::info!(budget_mb = ram_budget_bytes / 1_000_000, "BF16 weights will be decoded lazily into a bounded f32 cache");
+        ModelWeights::Cached { inner: Box::new(self), cache: Mutex::new(BoundedCache::new(ram_budget_bytes)) }
     }
 }
 
@@ -569,27 +632,91 @@ mod tests {
     }
 
     #[test]
-    fn model_weights_caches_bf16_once_when_the_decoded_size_fits_the_budget() {
+    fn model_weights_wraps_bf16_tensors_in_a_cache_regardless_of_budget_size() {
         let dir = std::env::temp_dir().join("quern_test_bf16_cache_fits");
         fs::create_dir_all(&dir).unwrap();
         write_tiny_bf16_safetensors(&dir.join("model.safetensors"), &[1.0, 2.0, -3.5, 0.0]);
         let w = ModelWeights::load_dir(dir.to_str().unwrap(), u64::MAX, false).unwrap();
-        assert!(matches!(w, ModelWeights::Cached { .. }), "expected BF16 tensors to be cached when the budget is generous");
+        assert!(matches!(w, ModelWeights::Cached { .. }), "expected BF16 tensors to be wrapped in a cache");
         assert_eq!(w.get_f32_view("w").unwrap().into_owned(), vec![1.0, 2.0, -3.5, 0.0]);
         fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
-    fn model_weights_leaves_bf16_lazily_decoded_when_over_the_ram_budget() {
+    fn model_weights_stays_correct_under_a_budget_too_tight_to_cache_anything() {
         let dir = std::env::temp_dir().join("quern_test_bf16_cache_over_budget");
         fs::create_dir_all(&dir).unwrap();
         write_tiny_bf16_safetensors(&dir.join("model.safetensors"), &[1.0, 2.0, -3.5, 0.0]);
-        // 1 byte: nowhere near enough for the decoded f32 size, so caching
-        // must be skipped -- get_f32_view should still work, just without
-        // the one-time cache (same lazy, per-access decode as before #43).
+        // 1 byte: nowhere near enough for this tensor's decoded f32 size.
+        // Unlike the old all-or-nothing design, `Cached` still wraps here
+        // (issue #98) -- the single oversized entry is simply evicted by
+        // its own next insert (`BoundedCache`'s own documented behavior),
+        // so this exercises the lazy-redecode-on-every-access path from
+        // *inside* `Cached`, not from `cache_bf16_lazily` skipping the
+        // wrapper the way it used to.
         let w = ModelWeights::load_dir(dir.to_str().unwrap(), 1, false).unwrap();
-        assert!(!matches!(w, ModelWeights::Cached { .. }), "expected caching to be skipped when it doesn't fit the budget");
+        assert!(matches!(w, ModelWeights::Cached { .. }), "expected the cache wrapper even under a tight budget");
         assert_eq!(w.get_f32_view("w").unwrap().into_owned(), vec![1.0, 2.0, -3.5, 0.0]);
+        // Access it again: whether or not the first access's entry
+        // survived, the result must still be correct.
+        assert_eq!(w.get_f32_view("w").unwrap().into_owned(), vec![1.0, 2.0, -3.5, 0.0]);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn model_weights_cache_hit_reuses_the_same_decoded_allocation() {
+        let dir = std::env::temp_dir().join("quern_test_bf16_cache_hit_reuse");
+        fs::create_dir_all(&dir).unwrap();
+        write_tiny_bf16_safetensors(&dir.join("model.safetensors"), &[1.0, 2.0, -3.5, 0.0]);
+        let w = ModelWeights::load_dir(dir.to_str().unwrap(), u64::MAX, false).unwrap();
+        let first = match w.get_f32_view("w").unwrap() {
+            TensorView::Shared(a) => a,
+            other => panic!("expected a cache miss to still hand back a Shared view, got {other:?}"),
+        };
+        let second = match w.get_f32_view("w").unwrap() {
+            TensorView::Shared(a) => a,
+            other => panic!("expected a cache hit to hand back a Shared view, got {other:?}"),
+        };
+        assert!(Arc::ptr_eq(&first, &second), "a cache hit should reuse the exact same decoded allocation, not redecode");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn model_weights_bf16_cache_evicts_the_least_recently_used_tensor_under_a_tight_budget() {
+        // Two BF16 tensors, "a" and "b", 2 elements each (4 bytes BF16 on
+        // disk, 8 bytes once decoded to f32). A budget of 10 fits exactly
+        // one decoded tensor at a time, not both.
+        let dir = std::env::temp_dir().join("quern_test_bf16_cache_eviction");
+        fs::create_dir_all(&dir).unwrap();
+        let a_bytes: Vec<u8> = [1.0f32, 2.0].iter().flat_map(|f| { let b = f.to_le_bytes(); [b[2], b[3]] }).collect();
+        let b_bytes: Vec<u8> = [3.0f32, 4.0].iter().flat_map(|f| { let b = f.to_le_bytes(); [b[2], b[3]] }).collect();
+        let header = format!(
+            r#"{{"a":{{"dtype":"BF16","shape":[2],"data_offsets":[0,{}]}},"b":{{"dtype":"BF16","shape":[2],"data_offsets":[{},{}]}}}}"#,
+            a_bytes.len(),
+            a_bytes.len(),
+            a_bytes.len() + b_bytes.len()
+        );
+        let header_bytes = header.as_bytes();
+        let path = dir.join("model.safetensors");
+        let mut file = fs::File::create(&path).unwrap();
+        file.write_all(&(header_bytes.len() as u64).to_le_bytes()).unwrap();
+        file.write_all(header_bytes).unwrap();
+        file.write_all(&a_bytes).unwrap();
+        file.write_all(&b_bytes).unwrap();
+
+        let w = ModelWeights::load_dir(dir.to_str().unwrap(), 10, false).unwrap();
+        assert_eq!(w.get_f32_view("a").unwrap().into_owned(), vec![1.0, 2.0]);
+        // Reading "b" needs room this tight budget doesn't have alongside
+        // "a", so "a" (the only, hence least-recently-used, entry) should
+        // be evicted to make room.
+        assert_eq!(w.get_f32_view("b").unwrap().into_owned(), vec![3.0, 4.0]);
+        if let ModelWeights::Cached { cache, .. } = &w {
+            assert_eq!(cache.lock().unwrap().len(), 1, "budget of 10 should only ever hold one 8-byte decoded tensor at a time");
+        } else {
+            panic!("expected a Cached wrapper");
+        }
+        // "a" was evicted, not lost: re-reading it must still be correct.
+        assert_eq!(w.get_f32_view("a").unwrap().into_owned(), vec![1.0, 2.0]);
         fs::remove_dir_all(&dir).ok();
     }
 

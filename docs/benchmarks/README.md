@@ -109,6 +109,21 @@ exactly this distinction).
   activation buffers/context overhead) instead of saturating, and the
   fallback storm is gone entirely (0 events vs. #84's 102,667) across
   a full 200-token run.
+- `host-ram-weight-cache.md` — issue #98's host-RAM-side fix (the other
+  half of #96's split): the same `BoundedCache` shape, now
+  `Arc<Vec<f32>>`-valued and behind a `Mutex`, replacing
+  `safetensors.rs`'s old all-or-nothing BF16 decode cache. **Correctness
+  verified locally** (new unit tests, full real-model battery across all
+  5 families, clippy) — no cloud hardware needed, this is CPU/RAM-only.
+  The `Mutex`'s own cost was measured two ways: a real `quern serve`
+  before/after comparison came back inconclusive (this machine's
+  background noise swamped the signal, sign flipped across 3 runs); an
+  isolated microbenchmark of just the lock showed a real, large slowdown
+  under heavy contention (up to 87x at 14 threads) but also why that
+  doesn't apply here — it only shows up at a call rate several orders of
+  magnitude above what a real forward pass ever reaches, since each real
+  call is followed by milliseconds of matmul, not another lock
+  acquisition microseconds later.
 - `raw/` — the unedited log output `run_gpu_qualification.sh` downloads
   from each run, one file per run, timestamped and tagged by provider in
   the name (`-runpod-`, or `-gcp-`/untagged for the two kept for future

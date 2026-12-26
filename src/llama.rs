@@ -49,7 +49,7 @@ use crate::bpe::Bpe;
 use crate::hw;
 use crate::json;
 use crate::ops::{add_in_place, apply_rope, causal_gqa_attention, matmul_wt, rmsnorm, silu, RopeScaling};
-use crate::safetensors::ModelWeights;
+use crate::safetensors::{ModelWeights, TensorView};
 use std::fs;
 
 pub struct LlamaConfig {
@@ -202,7 +202,7 @@ impl LlamaModel {
     /// the common case (see `ModelWeights::get_f32_view`). Panics if `name`
     /// doesn't exist, which `load` has already ruled out for every name
     /// `forward` ever passes here.
-    fn tensor(&self, name: &str) -> std::borrow::Cow<'_, [f32]> {
+    fn tensor(&self, name: &str) -> TensorView<'_> {
         self.tensors.get_f32_view(name).unwrap_or_else(|e| panic!("tensore '{name}' risolto a load() ma non a forward(): {e}"))
     }
 
