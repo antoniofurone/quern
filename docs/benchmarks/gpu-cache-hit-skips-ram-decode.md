@@ -74,19 +74,65 @@ RAM-constrained pod, the same setup #103 used.
 
 ## Real-hardware re-profile
 
-**Not yet run.** Pending: re-run `cloud/runpod/run_qwen3_moe_profile_single_token_decode_qualification.sh`
-(the same script #103/#109 used) on this branch, same flags
-(`--max-ram-pct 20`), and compare the per-category `*_ram_miss` counts
-against #103/#109's own published numbers — not just overall
-`decode_tokens_per_sec` (pod-to-pod RAM variance alone moved that
-number between the #103 and #109-verification runs, with no code
-change at all).
+**Run, on RunPod (RTX 4090), same script and flags as #103/#109
+(`--max-ram-pct 20`), same checkpoint.** The fix delivers close to what
+the independent review's own estimate predicted (~2.2x), and does so
+for the reason the review named -- RAM-decode time dropping in
+proportion to each category's own GPU-cache hit rate, confirmed per
+category, not just as an aggregate before/after number.
 
-An independent review's estimate, recorded for context, not as a
-measured prediction: if every category's RAM-decode time dropped in
-proportion to its own GPU-cache hit rate (62% cumulative, per #103's
-own numbers), the step time would drop from ~6,049ms to roughly
-~2,800ms/step — around 2.2x. The same review was explicit that this
-kind of arithmetic estimate should be re-checked by actually running
-the profile again, not trusted on its own — which is exactly why this
-section is still open.
+Steady-state step time (last 16 of 19 decode steps, same warm-up
+exclusion as #103): **6,049ms -> 3,028ms, ~2.0x.**
+
+Per-category RAM misses, same 16 steps (old numbers from #103/#109's
+own published table):
+
+| category  | old (ram\_miss/step) | new (ram\_miss/step) | change |
+|-----------|----------------------|-----------------------|--------|
+| embed     | 1                    | 1                      | unchanged -- not this fix's target, see #112 |
+| attn      | 336                  | 144                    | ~2.3x fewer |
+| mlp\_norm | 48                   | 48                     | unchanged -- `ln2_w` never reaches the GPU, no cache to hit |
+| router    | 48                   | 0                      | eliminated entirely |
+| experts   | 1,152                | 478                    | ~2.4x fewer, the single largest win |
+| lm\_head  | 2                    | 1                      | effectively unchanged, see note below |
+| **total** | **1,587**            | **672**                | **~2.4x fewer** |
+
+`attn`'s remaining 144/step isn't a shortfall of this fix: of its 7
+tensors/layer, 3 (`ln1_w`, `q_norm_w`, `k_norm_w`) feed a pure-CPU
+`rmsnorm` and were deliberately left eager (no GPU cache exists for
+them to hit) -- 3 x 48 layers = 144/step, exactly the residual. The
+other 4 (q/k/v/o) now show **zero** RAM touches at all, down from
+their old share of the 336.
+
+`lm_head`'s own residual 1/step (0.1MB over 16 steps, i.e. a few KB
+each time -- far too small to be the real lm_head matrix) turned out
+to be the same kind of mis-attribution #109 found and fixed for
+`mlp_norm`: `forward_batch`'s `lm_head` timing/snapshot window also
+covers the eager fetch of `model.norm.weight` (the final RMSNorm
+weight, a `d`-sized vector, CPU-only like the other norm weights
+above) just before the real lm_head matmul. Not fixed here -- it's
+cosmetic (a few KB/step misattributed to the wrong category label,
+nothing about the fix's actual behavior), and reopening the category
+boundaries isn't this issue's scope.
+
+Cumulative GPU weight-cache hit rate across all 19 steps: **62.0%**
+(`hits=16402 misses=10065`) -- unchanged from #103's own run, as
+expected: this fix doesn't change what the GPU cache holds or evicts,
+only whether a hit still pays for a RAM decode it no longer needs.
+
+`decode_tokens_per_sec`: **0.32**, vs. 0.17 (#103's original run) and
+0.25 (#109's verification run). Reported for completeness, but not
+leaned on as the primary signal -- pod-to-pod RAM/CPU variance alone
+already moved this number between runs with no code change at all
+(see #103/#109's own caveat); the per-category, steady-state timing
+table above is the more reliable comparison, since it isolates what
+actually changed in the code from what hardware variance alone can
+move.
+
+Generation completed cleanly (`finish_reason: "length"`, no crash or
+GPU fallback storm) -- correctness itself was already covered locally
+(135/135 unit tests including the new closure-invocation-counting
+test, and the full real-model battery's
+`moe_single_token_matches_grouped_dispatch_at_batch_size_one`), so
+this run's job was to confirm the RAM-miss reduction, not
+byte-for-byte output correctness again.
