@@ -95,6 +95,7 @@ use crate::ops::{add_in_place, apply_rope, causal_gqa_attention, moe_topk, rmsno
 use crate::safetensors::{ModelWeights, TensorView};
 use rayon::prelude::*;
 use std::fs;
+use std::time::Instant;
 
 pub struct Qwen3Config {
     pub vocab: usize,
@@ -595,6 +596,41 @@ impl Qwen3Model {
             total_tn += tn;
         }
 
+        // Timed separately from the per-layer attn_ms/moe_ms below
+        // (issue #103, following up on an independent review's own
+        // correct observation that the original instrumentation missed
+        // this): `self.tensor` always materializes the *whole* decoded
+        // tensor, even though only one row per token is ever read out
+        // of it here -- on a host-RAM cache miss (see
+        // `ModelWeights::Cached`'s own doc comment), that's a full
+        // BF16->F32 decode of the entire embedding matrix (~1.16GiB on
+        // `Qwen3-30B-A3B`) to read a handful of rows. `lm_head` below
+        // genuinely needs every row (every output feature contributes
+        // to every vocab logit), so that read isn't wasteful the same
+        // way -- timed separately for exactly that reason, not lumped
+        // together with this one.
+        // Per-category cache-miss deltas (issue #103, directly answering
+        // an independent review's request to break miss/byte counts down
+        // by category -- embedding, experts and lm_head, with attention
+        // and the router split out too since they're cheap to add once
+        // this snapshot-diff machinery exists and tell apart two more
+        // plausible suspects raised alongside those three): each
+        // category's `self.matmul`/`self.tensors` miss counts are already
+        // cumulative *process-wide* counters (see `gpu_cache_stats`/
+        // `ram_cache_stats`'s own doc comments), so snapshotting them
+        // immediately before and after a narrow code region that only
+        // ever touches that one category's tensors and taking the
+        // difference attributes exactly that region's own misses to it --
+        // no new per-tensor instrumentation needed in `gpu.rs`/
+        // `safetensors.rs` beyond what already exists.
+        let cache_snapshot = |matmul: &gpu::Matmul, tensors: &ModelWeights| -> (u64, u64, u64, u64) {
+            let (gm, gb) = matmul.gpu_cache_stats().map(|(_, m, b)| (m, b)).unwrap_or((0, 0));
+            let (rm, rb) = tensors.ram_cache_stats().map(|(_, m, b)| (m, b)).unwrap_or((0, 0));
+            (gm, gb, rm, rb)
+        };
+
+        let embed_start = Instant::now();
+        let (embed_gm0, embed_gb0, embed_rm0, embed_rb0) = cache_snapshot(&self.matmul, &self.tensors);
         let embed = self.tensor("model.embed_tokens.weight");
         let mut x = vec![0f32; total_tn * d];
         for (item, &off) in items.iter().zip(&offsets) {
@@ -603,8 +639,33 @@ impl Qwen3Model {
             }
         }
         drop(embed);
+        let embed_ms = embed_start.elapsed().as_secs_f64() * 1000.0;
+        let (embed_gm1, embed_gb1, embed_rm1, embed_rb1) = cache_snapshot(&self.matmul, &self.tensors);
+        let embed_gpu_miss = embed_gm1 - embed_gm0;
+        let embed_gpu_miss_bytes = embed_gb1 - embed_gb0;
+        let embed_ram_miss = embed_rm1 - embed_rm0;
+        let embed_ram_miss_bytes = embed_rb1 - embed_rb0;
+
+        // Aggregate, per-call timing (issue #103): attn_ms/moe_ms are
+        // summed across every layer below, not logged per layer -- same
+        // granularity as the existing `step_ms`/`forward_ms` lines in
+        // `generate.rs`, one level deeper. Answers the open question
+        // from #101's own write-up ("the real bottleneck is elsewhere")
+        // with a measurement instead of another guess: does a lone
+        // decode step's ~1 second go mostly to MoE, as assumed, or does
+        // attention -- which never dispatches to the GPU at all, unlike
+        // every matmul in this file -- account for a surprising share of
+        // it?
+        let mut attn_ms = 0.0f64;
+        let mut moe_ms = 0.0f64;
+
+        let (mut attn_gpu_miss, mut attn_gpu_miss_bytes, mut attn_ram_miss, mut attn_ram_miss_bytes) = (0u64, 0u64, 0u64, 0u64);
+        let (mut router_gpu_miss, mut router_gpu_miss_bytes, mut router_ram_miss, mut router_ram_miss_bytes) = (0u64, 0u64, 0u64, 0u64);
+        let (mut experts_gpu_miss, mut experts_gpu_miss_bytes, mut experts_ram_miss, mut experts_ram_miss_bytes) = (0u64, 0u64, 0u64, 0u64);
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
+            let attn_start = Instant::now();
+            let (attn_gm0, attn_gb0, attn_rm0, attn_rb0) = cache_snapshot(&self.matmul, &self.tensors);
             // Attention block (pre-norm + residual). The norm and the
             // q/k/v projections run once, over every item's rows
             // concatenated -- see this method's doc comment.
@@ -692,7 +753,14 @@ impl Qwen3Model {
             let o_w = self.tensor(&layer.o_w);
             let proj = self.matmul.matmul_wt_cached(&att, &layer.o_w, &o_w, total_tn, q_dim, d);
             add_in_place(&mut x, &proj);
+            attn_ms += attn_start.elapsed().as_secs_f64() * 1000.0;
+            let (attn_gm1, attn_gb1, attn_rm1, attn_rb1) = cache_snapshot(&self.matmul, &self.tensors);
+            attn_gpu_miss += attn_gm1 - attn_gm0;
+            attn_gpu_miss_bytes += attn_gb1 - attn_gb0;
+            attn_ram_miss += attn_rm1 - attn_rm0;
+            attn_ram_miss_bytes += attn_rb1 - attn_rb0;
 
+            let moe_start = Instant::now();
             // MLP block (pre-norm + residual): SwiGLU, silu(gate) * up --
             // either one dense MLP over every item's rows concatenated, or
             // (MoE) every token's own top-k experts, grouped by expert
@@ -708,6 +776,7 @@ impl Qwen3Model {
                 Mlp::Dense(w) => self.swiglu(&h, total_tn, d, ff, w),
                 Mlp::Moe { router_w, experts } => {
                     let moe = self.cfg.moe.as_ref().expect("Mlp::Moe layer without a MoeConfig -- load()'s own invariant");
+                    let (router_gm0, router_gb0, router_rm0, router_rb0) = cache_snapshot(&self.matmul, &self.tensors);
                     let router_w_view = self.tensor(router_w);
                     // Router logits are row-independent (same weight
                     // matrix for every token), same reasoning as every
@@ -715,6 +784,11 @@ impl Qwen3Model {
                     // over every token instead of one call per token.
                     let router_logits = self.matmul.matmul_wt_cached(&h, router_w, &router_w_view, total_tn, d, experts.len());
                     drop(router_w_view);
+                    let (router_gm1, router_gb1, router_rm1, router_rb1) = cache_snapshot(&self.matmul, &self.tensors);
+                    router_gpu_miss += router_gm1 - router_gm0;
+                    router_gpu_miss_bytes += router_gb1 - router_gb0;
+                    router_ram_miss += router_rm1 - router_rm0;
+                    router_ram_miss_bytes += router_rb1 - router_rb0;
                     // A lone decode step (no concurrent/continuous-batched
                     // load) has nothing for `moe_dispatch_grouped_by_expert`
                     // to group -- every one of its selected experts only
@@ -724,18 +798,28 @@ impl Qwen3Model {
                     // items batched together) keeps the existing grouped
                     // dispatch, since overlap *between different tokens*
                     // sharing an expert is already #99's own territory.
-                    if total_tn == 1 {
+                    let (experts_gm0, experts_gb0, experts_rm0, experts_rb0) = cache_snapshot(&self.matmul, &self.tensors);
+                    let out = if total_tn == 1 {
                         self.moe_single_token(&h, d, &router_logits, moe, experts)
                     } else {
                         moe_dispatch_grouped_by_expert(&h, total_tn, d, &router_logits, experts.len(), moe.num_experts_per_tok, moe.norm_topk_prob, |expert_idx, gathered, rows| {
                             self.swiglu(gathered, rows, d, moe.moe_ff, &experts[expert_idx])
                         })
-                    }
+                    };
+                    let (experts_gm1, experts_gb1, experts_rm1, experts_rb1) = cache_snapshot(&self.matmul, &self.tensors);
+                    experts_gpu_miss += experts_gm1 - experts_gm0;
+                    experts_gpu_miss_bytes += experts_gb1 - experts_gb0;
+                    experts_ram_miss += experts_rm1 - experts_rm0;
+                    experts_ram_miss_bytes += experts_rb1 - experts_rb0;
+                    out
                 }
             };
             add_in_place(&mut x, &down);
+            moe_ms += moe_start.elapsed().as_secs_f64() * 1000.0;
         }
 
+        let lm_head_start = Instant::now();
+        let (lm_head_gm0, lm_head_gb0, lm_head_rm0, lm_head_rb0) = cache_snapshot(&self.matmul, &self.tensors);
         let norm_w = self.tensor("model.norm.weight");
         let x = rmsnorm(&x, total_tn, d, &norm_w, self.cfg.eps, false);
 
@@ -753,6 +837,42 @@ impl Qwen3Model {
         }
         let lm_head = self.tensor(&self.lm_head_name);
         let logits = self.matmul.matmul_wt_cached(&last_rows, &self.lm_head_name, &lm_head, items.len(), d, self.cfg.vocab);
+        let lm_head_ms = lm_head_start.elapsed().as_secs_f64() * 1000.0;
+        let (lm_head_gm1, lm_head_gb1, lm_head_rm1, lm_head_rb1) = cache_snapshot(&self.matmul, &self.tensors);
+        let lm_head_gpu_miss = lm_head_gm1 - lm_head_gm0;
+        let lm_head_gpu_miss_bytes = lm_head_gb1 - lm_head_gb0;
+        let lm_head_ram_miss = lm_head_rm1 - lm_head_rm0;
+        let lm_head_ram_miss_bytes = lm_head_rb1 - lm_head_rb0;
+
+        // Cumulative, process-wide counters (same contract as every other
+        // `*_cache_stats`/`*_timing_stats` call in this method): logged as
+        // raw running totals, not diffed against a previous call here --
+        // whatever consumes these logs (today, the Python analysis in
+        // `cloud/runpod/remote/qwen3_moe_profile_single_token_decode.sh`)
+        // diffs consecutive `forward_batch breakdown` lines itself to get
+        // a given step's own share. `unwrap_or` collapses "no GPU active"
+        // / "host-RAM weights not cached at all" to 0 rather than omitting
+        // the fields, so every log line has the same shape regardless of
+        // build/config -- simpler to parse than a field that sometimes
+        // isn't there.
+        let (gh, gm, gb) = self.matmul.gpu_cache_stats().unwrap_or((0, 0, 0));
+        let (rh, rm, rb) = self.tensors.ram_cache_stats().unwrap_or((0, 0, 0));
+        let (upload_ns, gemm_ns, dtoh_ns) = self.matmul.gpu_timing_stats().unwrap_or((0, 0, 0));
+        let (decode_ns, lock_ns) = self.tensors.ram_timing_stats().unwrap_or((0, 0));
+        tracing::debug!(
+            total_tn, embed_ms, attn_ms, moe_ms, lm_head_ms,
+            gpu_cache_hits = gh, gpu_cache_misses = gm, gpu_cache_miss_bytes = gb,
+            ram_cache_hits = rh, ram_cache_misses = rm, ram_cache_miss_bytes = rb,
+            gpu_upload_ns = upload_ns, gpu_gemm_ns = gemm_ns, gpu_dtoh_ns = dtoh_ns,
+            ram_decode_ns = decode_ns, ram_lock_ns = lock_ns,
+            embed_gpu_miss, embed_gpu_miss_bytes, embed_ram_miss, embed_ram_miss_bytes,
+            attn_gpu_miss, attn_gpu_miss_bytes, attn_ram_miss, attn_ram_miss_bytes,
+            router_gpu_miss, router_gpu_miss_bytes, router_ram_miss, router_ram_miss_bytes,
+            experts_gpu_miss, experts_gpu_miss_bytes, experts_ram_miss, experts_ram_miss_bytes,
+            lm_head_gpu_miss, lm_head_gpu_miss_bytes, lm_head_ram_miss, lm_head_ram_miss_bytes,
+            "forward_batch breakdown"
+        );
+
         logits.chunks(self.cfg.vocab).map(<[f32]>::to_vec).collect()
     }
 }

@@ -32,6 +32,7 @@ use crate::json::{self, Value};
 use memmap2::Mmap;
 use std::collections::HashMap;
 use std::fs::{self, File};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
 struct Entry {
@@ -324,7 +325,32 @@ pub enum ModelWeights {
     /// nothing at all. F32 tensors stay routed through `inner`,
     /// unchanged (already zero-copy -- see `TensorView`'s doc comment --
     /// nothing to gain by caching those too).
-    Cached { inner: Box<ModelWeights>, cache: Mutex<BoundedCache<String, Arc<Vec<f32>>>> },
+    Cached {
+        inner: Box<ModelWeights>,
+        cache: Mutex<BoundedCache<String, Arc<Vec<f32>>>>,
+        /// Cumulative hit/miss counts and miss bytes (issue #103's own
+        /// profiling, same shape as `gpu.rs`'s `GpuMatmul` cache
+        /// counters, added alongside them so a host-RAM miss -- a real
+        /// BF16->F32 decode of the whole tensor, not just a cheap
+        /// `Arc` clone -- can be told apart from a hit without guessing
+        /// at it from timing alone). Relaxed: read-mostly diagnostics,
+        /// not a synchronization point.
+        ram_cache_hits: AtomicU64,
+        ram_cache_misses: AtomicU64,
+        ram_cache_miss_bytes: AtomicU64,
+        /// Cumulative nanoseconds (issue #103, splitting "RAM cache
+        /// cost" into its two genuinely different parts instead of
+        /// reporting one lump sum): `decode_ns` wraps `inner.get_f32_view`
+        /// on a miss -- dominated by the actual BF16->F32 conversion
+        /// loop (see `SafeTensors::get_f32_view`'s own "BF16" branch);
+        /// `lock_ns` wraps every `Mutex` acquisition on this cache,
+        /// including `insert_if_idle`'s own `O(n)` LRU-eviction scan
+        /// (`cache.rs`'s own doc comment names this as an accepted
+        /// trade, not previously measured against this cache's real
+        /// access pattern).
+        decode_ns: AtomicU64,
+        lock_ns: AtomicU64,
+    },
 }
 
 impl ModelWeights {
@@ -404,24 +430,72 @@ impl ModelWeights {
             // the `Arc::strong_count(v) <= 1` idle check, protecting an
             // entry another thread's in-flight `TensorView::Shared` is
             // still reading from eviction).
-            ModelWeights::Cached { inner, cache } => {
-                if let Some(cached) = cache.lock().unwrap().get(name) {
+            ModelWeights::Cached { inner, cache, ram_cache_hits, ram_cache_misses, ram_cache_miss_bytes, decode_ns, lock_ns } => {
+                use std::sync::atomic::Ordering::Relaxed;
+                let lock_start = std::time::Instant::now();
+                let hit = cache.lock().unwrap().get(name);
+                lock_ns.fetch_add(lock_start.elapsed().as_nanos() as u64, Relaxed);
+                if let Some(cached) = hit {
+                    ram_cache_hits.fetch_add(1, Relaxed);
                     return Ok(TensorView::Shared(cached));
                 }
-                match inner.get_f32_view(name)? {
+                let decode_start = std::time::Instant::now();
+                let view = inner.get_f32_view(name)?;
+                match view {
+                    // An already-F32 tensor never goes through this
+                    // cache at all (see this variant's own doc comment)
+                    // -- not a hit or a miss, since nothing was decoded.
+                    // `decode_start` is discarded here: `Borrowed` means
+                    // `inner.get_f32_view` just returned a zero-copy
+                    // slice, not a real decode, so timing it would
+                    // understate `decode_ns`'s own per-miss average.
                     TensorView::Borrowed(v) => Ok(TensorView::Borrowed(v)),
                     owned @ (TensorView::Owned(_) | TensorView::Shared(_)) => {
                         let decoded = Arc::new(owned.into_owned());
+                        decode_ns.fetch_add(decode_start.elapsed().as_nanos() as u64, Relaxed);
                         let bytes = std::mem::size_of_val(decoded.as_slice()) as u64;
+                        ram_cache_misses.fetch_add(1, Relaxed);
+                        ram_cache_miss_bytes.fetch_add(bytes, Relaxed);
+                        let lock_start = std::time::Instant::now();
                         let mut guard = cache.lock().unwrap();
                         if let Some(cached) = guard.get(name) {
+                            lock_ns.fetch_add(lock_start.elapsed().as_nanos() as u64, Relaxed);
                             return Ok(TensorView::Shared(cached));
                         }
                         guard.insert_if_idle(name.to_string(), Arc::clone(&decoded), bytes, |v| Arc::strong_count(v) <= 1);
+                        lock_ns.fetch_add(lock_start.elapsed().as_nanos() as u64, Relaxed);
                         Ok(TensorView::Shared(decoded))
                     }
                 }
             }
+        }
+    }
+
+    /// Cumulative `(hits, misses, miss_bytes)` on the host-RAM BF16->F32
+    /// decode cache since `self` was built, or `None` when `self` isn't
+    /// a `Cached` variant at all (no BF16 tensors to cache -- see
+    /// `cache_bf16_lazily`) -- issue #103's own profiling, mirroring
+    /// `gpu::Matmul::gpu_cache_stats`'s shape so a caller (`qwen3.rs`'s
+    /// `forward_batch`) can log both side by side without needing to
+    /// know this type's internals.
+    pub fn ram_cache_stats(&self) -> Option<(u64, u64, u64)> {
+        use std::sync::atomic::Ordering::Relaxed;
+        match self {
+            ModelWeights::Cached { ram_cache_hits, ram_cache_misses, ram_cache_miss_bytes, .. } => {
+                Some((ram_cache_hits.load(Relaxed), ram_cache_misses.load(Relaxed), ram_cache_miss_bytes.load(Relaxed)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Cumulative `(decode_ns, lock_ns)` on the host-RAM cache, or `None`
+    /// when `self` isn't a `Cached` variant (issue #103) -- see the
+    /// `Cached` variant's own doc comment for what each covers.
+    pub fn ram_timing_stats(&self) -> Option<(u64, u64)> {
+        use std::sync::atomic::Ordering::Relaxed;
+        match self {
+            ModelWeights::Cached { decode_ns, lock_ns, .. } => Some((decode_ns.load(Relaxed), lock_ns.load(Relaxed))),
+            _ => None,
         }
     }
 
@@ -527,7 +601,15 @@ impl ModelWeights {
             return self;
         }
         tracing::info!(budget_mb = ram_budget_bytes / 1_000_000, "BF16 weights will be decoded lazily into a bounded f32 cache");
-        ModelWeights::Cached { inner: Box::new(self), cache: Mutex::new(BoundedCache::new(ram_budget_bytes)) }
+        ModelWeights::Cached {
+            inner: Box::new(self),
+            cache: Mutex::new(BoundedCache::new(ram_budget_bytes)),
+            ram_cache_hits: AtomicU64::new(0),
+            ram_cache_misses: AtomicU64::new(0),
+            ram_cache_miss_bytes: AtomicU64::new(0),
+            decode_ns: AtomicU64::new(0),
+            lock_ns: AtomicU64::new(0),
+        }
     }
 }
 

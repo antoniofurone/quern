@@ -272,6 +272,38 @@ impl Matmul {
         }
         None
     }
+
+    /// Cumulative `(hits, misses, miss_bytes)` on the GPU weight cache
+    /// since this `Matmul` was constructed, or `None` on the CPU path
+    /// (no GPU feature, no device, or `use_gpu = false`) -- issue #103's
+    /// own instrumentation, exposed here so a caller (`qwen3.rs`'s
+    /// `forward_batch`) can log it without needing `#[cfg(feature =
+    /// "gpu")]` itself.
+    pub fn gpu_cache_stats(&self) -> Option<(u64, u64, u64)> {
+        #[cfg(feature = "gpu")]
+        {
+            self.gpu.as_ref().map(GpuMatmul::cache_stats)
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            None
+        }
+    }
+
+    /// Cumulative `(upload_ns, gemm_ns, dtoh_ns)` on the GPU path, or
+    /// `None` on the CPU path (issue #103) -- see `GpuMatmul::timing_stats`'s
+    /// own doc comment for what each phase covers and why it isn't a
+    /// clean 3-way split of "real" compute time.
+    pub fn gpu_timing_stats(&self) -> Option<(u64, u64, u64)> {
+        #[cfg(feature = "gpu")]
+        {
+            self.gpu.as_ref().map(GpuMatmul::timing_stats)
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            None
+        }
+    }
 }
 
 #[cfg(feature = "gpu")]
@@ -286,6 +318,38 @@ pub struct GpuMatmul {
     /// see `cache.rs`'s own doc comment), sized to `max_vram_pct` percent
     /// of the device's free VRAM at construction time.
     weight_cache: Mutex<BoundedCache<String, Arc<CudaSlice<f32>>>>,
+    /// Cumulative `cached_upload` hit/miss counts and miss bytes (issue
+    /// #103 -- profiling the single-request GPU decode path instead of
+    /// guessing at it a second time, same posture as #90). Relaxed
+    /// atomics: these are read-mostly diagnostics, not synchronization
+    /// points, and callers only care about approximate cumulative totals
+    /// logged once per forward pass, not an exact happens-before order
+    /// with the uploads themselves.
+    cache_hits: std::sync::atomic::AtomicU64,
+    cache_misses: std::sync::atomic::AtomicU64,
+    cache_miss_bytes: std::sync::atomic::AtomicU64,
+    /// Cumulative nanoseconds spent in each phase of every GPU matmul
+    /// call, across both `matmul_wt_cached` and `matmul_wt_batched_cached`
+    /// (issue #103, directly answering an independent review's request
+    /// not to attribute a whole call's time to one guessed cause):
+    /// `upload_ns` is host->device copy time for a cache *miss* only (a
+    /// hit skips the upload entirely, see `cached_upload`); `gemm_ns`
+    /// wraps the cuBLAS call itself; `dtoh_ns` wraps copying results back
+    /// to the host. **Not a clean 3-way split of "real" compute time**:
+    /// cuBLAS dispatches a kernel to the stream asynchronously, so
+    /// `gemm_ns` mostly measures *launch* overhead, not how long the
+    /// device actually spends computing -- `clone_dtoh` has to wait for
+    /// that kernel to finish before it can read the result, so the
+    /// actual device compute time is folded into `dtoh_ns`, not
+    /// `gemm_ns`, however misleading that split sounds from the names
+    /// alone. Reported as measured, not relabeled to look cleaner than
+    /// it is. A call's own total minus these three is whatever's left
+    /// over -- cache lookup/bookkeeping, pointer-array construction for
+    /// the batched path, host-side `a`/`w` slice setup -- not timed
+    /// individually, since none of those involve the device at all.
+    upload_ns: std::sync::atomic::AtomicU64,
+    gemm_ns: std::sync::atomic::AtomicU64,
+    dtoh_ns: std::sync::atomic::AtomicU64,
 }
 
 #[cfg(feature = "gpu")]
@@ -321,7 +385,35 @@ impl GpuMatmul {
             budget_mb = budget_bytes / 1_000_000,
             "GPU weight cache budget"
         );
-        Ok(Self { ctx, blas, weight_cache: Mutex::new(BoundedCache::new(budget_bytes)) })
+        Ok(Self {
+            ctx,
+            blas,
+            weight_cache: Mutex::new(BoundedCache::new(budget_bytes)),
+            cache_hits: std::sync::atomic::AtomicU64::new(0),
+            cache_misses: std::sync::atomic::AtomicU64::new(0),
+            cache_miss_bytes: std::sync::atomic::AtomicU64::new(0),
+            upload_ns: std::sync::atomic::AtomicU64::new(0),
+            gemm_ns: std::sync::atomic::AtomicU64::new(0),
+            dtoh_ns: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    /// Cumulative `(hits, misses, miss_bytes)` since this `GpuMatmul` was
+    /// constructed (issue #103). `miss_bytes` is the total size, in
+    /// bytes, of every tensor a cache miss had to decode-and-upload --
+    /// a proxy for how much BF16->F32 host decode + host->device copy
+    /// work the cache's misses cost, not just how many there were.
+    pub fn cache_stats(&self) -> (u64, u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (self.cache_hits.load(Relaxed), self.cache_misses.load(Relaxed), self.cache_miss_bytes.load(Relaxed))
+    }
+
+    /// Cumulative `(upload_ns, gemm_ns, dtoh_ns)` since this `GpuMatmul`
+    /// was constructed (issue #103) -- see the fields' own doc comment
+    /// for what each covers.
+    pub fn timing_stats(&self) -> (u64, u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (self.upload_ns.load(Relaxed), self.gemm_ns.load(Relaxed), self.dtoh_ns.load(Relaxed))
     }
 
     /// Same contract as `ops::matmul_wt`: y(t,m) = a(t,n) @ w(m,n)^T, `w`
@@ -393,8 +485,13 @@ impl GpuMatmul {
         // `w_dev` was itself uploaded with this same `n`/`m` the first
         // time this `key` was seen, since a tensor's shape never changes
         // between calls).
+        let gemm_start = std::time::Instant::now();
         unsafe { self.blas.gemm(cfg, &*w_dev, &a_dev, &mut y_dev) }.map_err(|e| format!("cuBLAS gemm failed: {e:?}"))?;
-        stream.clone_dtoh(&y_dev).map_err(|e| format!("device->host copy failed: {e:?}"))
+        self.gemm_ns.fetch_add(gemm_start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        let dtoh_start = std::time::Instant::now();
+        let y = stream.clone_dtoh(&y_dev).map_err(|e| format!("device->host copy failed: {e:?}"))?;
+        self.dtoh_ns.fetch_add(dtoh_start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(y)
     }
 
     /// Returns `key`'s cached device upload, uploading `w` and inserting
@@ -418,13 +515,23 @@ impl GpuMatmul {
     /// `used_bytes` bookkeeping and the real VRAM genuinely resident at
     /// any instant.
     fn cached_upload(&self, stream: &Arc<CudaStream>, key: &str, w: &[f32]) -> Result<Arc<CudaSlice<f32>>, String> {
+        use std::sync::atomic::Ordering::Relaxed;
         if let Some(cached) = self.weight_cache.lock().unwrap().get(key) {
+            self.cache_hits.fetch_add(1, Relaxed);
             return Ok(cached);
         }
-        let uploaded = Arc::new(stream.clone_htod(w).map_err(|e| format!("host->device copy (w) failed: {e:?}"))?);
         let bytes = std::mem::size_of_val(w) as u64;
+        let upload_start = std::time::Instant::now();
+        let uploaded = Arc::new(stream.clone_htod(w).map_err(|e| format!("host->device copy (w) failed: {e:?}"))?);
+        self.upload_ns.fetch_add(upload_start.elapsed().as_nanos() as u64, Relaxed);
+        self.cache_misses.fetch_add(1, Relaxed);
+        self.cache_miss_bytes.fetch_add(bytes, Relaxed);
         let mut cache = self.weight_cache.lock().unwrap();
         if let Some(cached) = cache.get(key) {
+            // Another thread inserted this same key between our own miss
+            // above and taking this second lock (see this method's own
+            // doc comment) -- still a genuine miss from this call's own
+            // perspective (it *did* decode/upload `w`), already counted.
             return Ok(cached);
         }
         cache.insert_if_idle(key.to_string(), Arc::clone(&uploaded), bytes, |v| Arc::strong_count(v) <= 1);
@@ -565,6 +672,7 @@ impl GpuMatmul {
         // call's `m`/`n`/`k` imply. `records` (held alive above, not yet
         // dropped) keeps every one of those addresses valid for the
         // duration of this call.
+        let gemm_start = std::time::Instant::now();
         let status = unsafe {
             cublasSgemmBatched(
                 *self.blas.handle(),
@@ -585,6 +693,7 @@ impl GpuMatmul {
             )
         };
         status.result().map_err(|e| format!("cuBLAS gemmBatched failed: {e:?}"))?;
+        self.gemm_ns.fetch_add(gemm_start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         // Dropped explicitly, now that the call they guard has been
         // issued to the stream -- not just left to drop at the end of
         // the function, which would otherwise overlap this scope's own
@@ -592,10 +701,12 @@ impl GpuMatmul {
         // mutable borrow is tied to each `SyncOnDrop`'s lifetime).
         drop(records);
 
+        let dtoh_start = std::time::Instant::now();
         let mut out = Vec::with_capacity(batch_size);
         for c in &c_dev {
             out.push(stream.clone_dtoh(c).map_err(|e| format!("device->host copy failed: {e:?}"))?);
         }
+        self.dtoh_ns.fetch_add(dtoh_start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(out)
     }
 }
