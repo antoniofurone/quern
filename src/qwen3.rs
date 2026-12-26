@@ -503,27 +503,47 @@ impl Qwen3Model {
     /// simpler, and no more expensive, than threading whichever
     /// projection(s) did succeed back into the fallback loop.
     fn moe_single_token_batched_gpu<'s>(&'s self, h_row: &[f32], d: usize, ff: usize, picks: &[(usize, f32)], experts: &'s [SwiGluWeights]) -> Option<Vec<Vec<f32>>> {
+        // One per batch index's own BF16-bits-or-none closure, used
+        // three times below (gate/up/down) -- named so
+        // `matmul_wt_batched_cached_bf16_or_f32`'s own per-item choice
+        // (issue #116) doesn't need this type spelled out three times.
+        type Bf16BitsClosure<'s> = Box<dyn Fn() -> Option<std::borrow::Cow<'s, [u16]>> + 's>;
+
         let a_batch: Vec<&[f32]> = picks.iter().map(|_| h_row).collect();
 
         let gate_keys: Vec<&str> = picks.iter().map(|&(e, _)| experts[e].gate_w.as_str()).collect();
-        let gate_closures: Vec<Box<dyn Fn() -> TensorView<'s> + 's>> = picks
+        let gate_bf16_closures: Vec<Bf16BitsClosure<'s>> = picks
+            .iter()
+            .map(|&(e, _)| {
+                let name = experts[e].gate_w.as_str();
+                Box::new(move || self.tensor_bf16_bits(name)) as Bf16BitsClosure<'s>
+            })
+            .collect();
+        let gate_f32_closures: Vec<Box<dyn Fn() -> TensorView<'s> + 's>> = picks
             .iter()
             .map(|&(e, _)| {
                 let name = experts[e].gate_w.as_str();
                 Box::new(move || self.tensor(name)) as Box<dyn Fn() -> TensorView<'s> + 's>
             })
             .collect();
-        let mut gate = self.matmul.try_matmul_wt_batched_cached(&a_batch, &gate_keys, &gate_closures, 1, d, ff)?;
+        let mut gate = self.matmul.try_matmul_wt_batched_cached_bf16_or_f32(&a_batch, &gate_keys, &gate_bf16_closures, &gate_f32_closures, 1, d, ff)?;
 
         let up_keys: Vec<&str> = picks.iter().map(|&(e, _)| experts[e].up_w.as_str()).collect();
-        let up_closures: Vec<Box<dyn Fn() -> TensorView<'s> + 's>> = picks
+        let up_bf16_closures: Vec<Bf16BitsClosure<'s>> = picks
+            .iter()
+            .map(|&(e, _)| {
+                let name = experts[e].up_w.as_str();
+                Box::new(move || self.tensor_bf16_bits(name)) as Bf16BitsClosure<'s>
+            })
+            .collect();
+        let up_f32_closures: Vec<Box<dyn Fn() -> TensorView<'s> + 's>> = picks
             .iter()
             .map(|&(e, _)| {
                 let name = experts[e].up_w.as_str();
                 Box::new(move || self.tensor(name)) as Box<dyn Fn() -> TensorView<'s> + 's>
             })
             .collect();
-        let up = self.matmul.try_matmul_wt_batched_cached(&a_batch, &up_keys, &up_closures, 1, d, ff)?;
+        let up = self.matmul.try_matmul_wt_batched_cached_bf16_or_f32(&a_batch, &up_keys, &up_bf16_closures, &up_f32_closures, 1, d, ff)?;
 
         let fused: Vec<Vec<f32>> = gate
             .iter_mut()
@@ -537,7 +557,14 @@ impl Qwen3Model {
             .collect();
 
         let down_keys: Vec<&str> = picks.iter().map(|&(e, _)| experts[e].down_w.as_str()).collect();
-        let down_closures: Vec<Box<dyn Fn() -> TensorView<'s> + 's>> = picks
+        let down_bf16_closures: Vec<Bf16BitsClosure<'s>> = picks
+            .iter()
+            .map(|&(e, _)| {
+                let name = experts[e].down_w.as_str();
+                Box::new(move || self.tensor_bf16_bits(name)) as Bf16BitsClosure<'s>
+            })
+            .collect();
+        let down_f32_closures: Vec<Box<dyn Fn() -> TensorView<'s> + 's>> = picks
             .iter()
             .map(|&(e, _)| {
                 let name = experts[e].down_w.as_str();
@@ -545,7 +572,7 @@ impl Qwen3Model {
             })
             .collect();
         let fused_slices: Vec<&[f32]> = fused.iter().map(|v| v.as_slice()).collect();
-        let down = self.matmul.try_matmul_wt_batched_cached(&fused_slices, &down_keys, &down_closures, 1, ff, d)?;
+        let down = self.matmul.try_matmul_wt_batched_cached_bf16_or_f32(&fused_slices, &down_keys, &down_bf16_closures, &down_f32_closures, 1, ff, d)?;
 
         Some(down)
     }

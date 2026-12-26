@@ -69,8 +69,10 @@
 //! extra code needed for that part, since it falls out of `CudaSlice`'s
 //! own `Drop` impl.
 //!
-//! [`GpuMatmul::matmul_wt_batched_cached`] (issue #101) targets a
-//! different cost than any of the above: #99 groups tokens that share a
+//! [`GpuMatmul::matmul_wt_batched_cached_bf16_or_f32`] (issue #101,
+//! originally `f32`-only, extended by #116 to also pick #111's own BF16
+//! path per batch index) targets a different cost than any of the
+//! above: #99 groups tokens that share a
 //! selected MoE expert *within one `forward_batch` call*, but a single
 //! request's own decode step (`total_tn == 1`, nothing else to group
 //! against) still has to run its own `num_experts_per_tok` selected
@@ -149,6 +151,26 @@
 //! tensor straight to [`GpuMatmul::matmul_wt_cached`]'s own `f32` path
 //! (a host-side decode on a miss, same as before #111 existed) rather
 //! than losing GPU offload entirely over a feature this narrow.
+//!
+//! Issue #116 extends #111's BF16 path to the *batched* MoE expert
+//! matmul (`matmul_wt_batched_cached_bf16_or_f32`), the hot path
+//! issue #103 measured as the dominant per-step cost. A naive extension
+//! would reach for `cublasGemmBatchedEx` (confirmed present, by reading
+//! `cudarc`'s own bindings, in the exact version this project pins --
+//! unlike #111's single-call `cublasGemmEx`, never actually tried
+//! against real BF16/f32 mixed operands here, since the simpler option
+//! below avoids needing to find out whether it has the same
+//! both-operands-must-match restriction): instead,
+//! [`GpuMatmul::upload_and_widen_bf16`] reuses #111's own device-side
+//! widening kernel per batch index that's BF16 on disk, producing an
+//! ordinary `f32` scratch buffer, then hands every index's resulting
+//! buffer -- cached-`f32`, cached-then-widened-BF16, both end up as the
+//! same `Arc<CudaSlice<f32>>` shape -- to the *same*
+//! `cublasSgemmBatched` call #101 already made and #116 doesn't touch.
+//! No new cuBLAS entry point, no new FFI surface to get wrong a fourth
+//! time the way #111's own fix chain found three real bugs in a row --
+//! every risk this adds is confined to the widening kernel launch
+//! itself, already hardware-verified by #111's own single-call path.
 
 #[cfg(feature = "gpu")]
 use cudarc::cublas::sys::{cublasOperation_t, cublasSgemmBatched};
@@ -398,35 +420,61 @@ impl Matmul {
         crate::ops::matmul_wt(a, &w_val, t, n, m)
     }
 
-    /// GPU-only batched variant (issue #101) of [`Matmul::matmul_wt_cached`]:
-    /// runs `a_batch.len()` independent matmuls in one cuBLAS call via
-    /// [`GpuMatmul::matmul_wt_batched_cached`] when a GPU is active, or
-    /// returns `None` otherwise -- no GPU, and no CPU equivalent either:
-    /// batching only helps amortize a *kernel-launch* cost that doesn't
-    /// exist on the CPU path in the first place, so there's nothing for
-    /// this to do there. `None` also on a GPU call that itself failed
-    /// (logged here, same "degrade, don't crash" posture as every other
-    /// GPU call in this module) -- either way, the caller's job is to
-    /// fall back to its own per-item sequential path on `None`, the same
-    /// result it would have produced before this method existed.
-    /// `w_batch[i]` is a closure, not an already-materialized slice
-    /// (issue #106, same reasoning as [`Matmul::matmul_wt_cached`]'s own
-    /// doc comment) -- boxed (`Box<dyn Fn() -> W>`), since each batch
-    /// index's closure closes over a *different* expert's tensor name
-    /// and so has its own distinct, unnameable type; a plain `&[impl Fn()
-    /// -> W]` can't hold a mix of those. `w_batch[i]` is only ever
-    /// called when `keys[i]` misses the GPU weight cache.
-    pub fn try_matmul_wt_batched_cached<W: std::ops::Deref<Target = [f32]>>(&self, a_batch: &[&[f32]], keys: &[&str], w_batch: &[Box<dyn Fn() -> W + '_>], t: usize, n: usize, m: usize) -> Option<Vec<Vec<f32>>> {
+    /// GPU-only batched variant (issue #101, extended by #116 to pick
+    /// BF16 or `f32` per batch index the same way
+    /// [`Matmul::matmul_wt_cached_bf16_or_f32`] does for a single call)
+    /// of [`Matmul::matmul_wt_cached`]: runs `a_batch.len()` independent
+    /// matmuls in one cuBLAS call via
+    /// [`GpuMatmul::matmul_wt_batched_cached_bf16_or_f32`] when a GPU is
+    /// active, or returns `None` otherwise -- no GPU, and no CPU
+    /// equivalent either: batching only helps amortize a *kernel-launch*
+    /// cost that doesn't exist on the CPU path in the first place, so
+    /// there's nothing for this to do there. `None` also on a GPU call
+    /// that itself failed (logged here, same "degrade, don't crash"
+    /// posture as every other GPU call in this module) -- either way,
+    /// the caller's job is to fall back to its own per-item sequential
+    /// path on `None`, the same result it would have produced before
+    /// this method existed. `bf16_w_batch[i]` and `f32_w_batch[i]`
+    /// together give [`GpuMatmul::matmul_wt_batched_cached_bf16_or_f32`]
+    /// the same per-index choice [`Matmul::matmul_wt_cached_bf16_or_f32`]'s
+    /// own `bf16_w`/`f32_w` pair gives a single call, just one pair of
+    /// closures per batch index instead of one pair total. Each is a
+    /// closure, not an already-materialized slice (issue #106, same
+    /// reasoning as [`Matmul::matmul_wt_cached`]'s own doc comment) --
+    /// boxed (`Box<dyn Fn() -> _>`), since each batch index's closure
+    /// closes over a *different* expert's tensor name and so has its
+    /// own distinct, unnameable type; a plain `&[impl Fn() -> _]` can't
+    /// hold a mix of those. `f32_w_batch[i]` is only ever called when
+    /// `keys[i]` misses the GPU weight cache *and* either this tensor is
+    /// `f32` on disk or its BF16 widen itself failed.
+    // 8 parameters, same clippy allowance and the same reasoning as
+    // `matmul_wt_cached_bf16_or_f32`'s own: every parameter here is its
+    // own distinct, meaningful piece of the call.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_matmul_wt_batched_cached_bf16_or_f32<Wf, Wb>(
+        &self,
+        a_batch: &[&[f32]],
+        keys: &[&str],
+        bf16_w_batch: &[Box<dyn Fn() -> Option<Wb> + '_>],
+        f32_w_batch: &[Box<dyn Fn() -> Wf + '_>],
+        t: usize,
+        n: usize,
+        m: usize,
+    ) -> Option<Vec<Vec<f32>>>
+    where
+        Wf: std::ops::Deref<Target = [f32]>,
+        Wb: std::ops::Deref<Target = [u16]>,
+    {
         #[cfg(feature = "gpu")]
         if let Some(gpu) = &self.gpu {
-            match gpu.matmul_wt_batched_cached(a_batch, keys, w_batch, t, n, m) {
+            match gpu.matmul_wt_batched_cached_bf16_or_f32(a_batch, keys, bf16_w_batch, f32_w_batch, t, n, m) {
                 Ok(y) => return Some(y),
-                Err(e) => tracing::warn!(error = %e, "GPU batched matmul failed for this call; falling back to the CPU per-item path"),
+                Err(e) => tracing::warn!(error = %e, "GPU batched bf16/f32 matmul failed for this call; falling back to the CPU per-item path"),
             }
         }
         #[cfg(not(feature = "gpu"))]
         {
-            let _ = (a_batch, keys, w_batch, t, n, m);
+            let _ = (a_batch, keys, bf16_w_batch, f32_w_batch, t, n, m);
         }
         None
     }
@@ -978,48 +1026,128 @@ impl GpuMatmul {
 
     /// Runs `batch_size = a_batch.len()` independent `matmul_wt`-shaped
     /// GEMMs -- same `(t, n, m)` shape, independent data -- in one
-    /// `cublasSgemmBatched` call (issue #101) instead of `batch_size`
-    /// separate `matmul_wt_cached` calls. See this module's own doc
-    /// comment for why the *pointer-array* batched GEMM was picked over
-    /// `cublasSgemmStridedBatched`: every `w_batch[i]` comes from
-    /// [`GpuMatmul::cached_upload`] (issue #96/#97's own weight cache),
-    /// whose entries are independent device allocations with no
-    /// guaranteed stride between them -- exactly what this variant
+    /// `cublasSgemmBatched` call (issue #101, extended by #116 to pick
+    /// BF16 or `f32` per batch index) instead of `batch_size` separate
+    /// `matmul_wt_cached`/`matmul_wt_bf16_cached` calls. See this
+    /// module's own doc comment for why the *pointer-array* batched
+    /// GEMM was picked over `cublasSgemmStridedBatched`: every batch
+    /// index's weight comes from [`GpuMatmul::cached_upload`] or
+    /// [`GpuMatmul::cached_upload_bf16`] (issue #96/#97's own weight
+    /// caches), whose entries are independent device allocations with
+    /// no guaranteed stride between them -- exactly what this variant
     /// allows and the strided one does not.
     ///
-    /// `a_batch`, `keys` and `w_batch` must all have the same length;
-    /// `keys[i]` is `w_batch[i]`'s cache key (same contract as
-    /// [`GpuMatmul::matmul_wt_cached`]'s own `key`). `a_batch[i]` may
-    /// repeat the same slice across multiple `i` -- every expert's
-    /// gate/up projection in one token's own `swiglu` call reads the
-    /// same hidden-state row -- in which case its host->device upload
-    /// happens only once (by host pointer identity, not by value: two
-    /// different allocations holding equal bytes are *not* deduplicated,
-    /// matching this project's existing stance on distinguishing identity
-    /// from equality for caching purposes, see `matmul_wt_cached`'s own
-    /// doc comment on `qwen3.rs`'s `tensor()` returning a fresh
-    /// allocation each call under RAM pressure).
-    pub fn matmul_wt_batched_cached<W: std::ops::Deref<Target = [f32]>>(
+    /// Each batch index independently picks
+    /// [`GpuMatmul::upload_and_widen_bf16`]'s BF16-upload-plus-device-
+    /// widen path when that index's tensor is BF16 on disk, falling back
+    /// to the ordinary `f32` weight cache otherwise. A mixed batch (some
+    /// indices BF16, some `f32`) is expected and handled per index, not
+    /// an edge case: nothing about which tensors a checkpoint stores as
+    /// BF16 lines up with which experts one decode step happens to
+    /// select. `bf16_w_batch[i]()` returning `None` (this index's
+    /// tensor is `f32` on disk) or `Some` whose widen itself fails (e.g.
+    /// `nvrtc` unavailable) both fall through to `f32_w_batch[i]` for
+    /// that index alone -- the other indices in the same batch are
+    /// unaffected, unlike the single-call path's own all-or-nothing
+    /// choice, since here each index already produces its own
+    /// independent device pointer before the one shared
+    /// `cublasSgemmBatched` call that combines them.
+    ///
+    /// `a_batch`, `keys`, `bf16_w_batch` and `f32_w_batch` must all have
+    /// the same length; `keys[i]` is that index's cache key (same
+    /// contract as [`GpuMatmul::matmul_wt_cached`]'s own `key`).
+    /// `a_batch[i]` may repeat the same slice across multiple `i` --
+    /// every expert's gate/up projection in one token's own `swiglu`
+    /// call reads the same hidden-state row -- in which case its
+    /// host->device upload happens only once (by host pointer identity,
+    /// not by value: two different allocations holding equal bytes are
+    /// *not* deduplicated, matching this project's existing stance on
+    /// distinguishing identity from equality for caching purposes, see
+    /// `matmul_wt_cached`'s own doc comment on `qwen3.rs`'s `tensor()`
+    /// returning a fresh allocation each call under RAM pressure).
+    // 8 parameters, same clippy allowance and the same reasoning as
+    // `Matmul::matmul_wt_cached_bf16_or_f32`'s own.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_wt_batched_cached_bf16_or_f32<Wf, Wb>(
         &self,
         a_batch: &[&[f32]],
         keys: &[&str],
-        w_batch: &[Box<dyn Fn() -> W + '_>],
+        bf16_w_batch: &[Box<dyn Fn() -> Option<Wb> + '_>],
+        f32_w_batch: &[Box<dyn Fn() -> Wf + '_>],
         t: usize,
         n: usize,
         m: usize,
-    ) -> Result<Vec<Vec<f32>>, String> {
+    ) -> Result<Vec<Vec<f32>>, String>
+    where
+        Wf: std::ops::Deref<Target = [f32]>,
+        Wb: std::ops::Deref<Target = [u16]>,
+    {
         let batch_size = a_batch.len();
-        if keys.len() != batch_size || w_batch.len() != batch_size {
+        if keys.len() != batch_size || bf16_w_batch.len() != batch_size || f32_w_batch.len() != batch_size {
             return Err(format!(
-                "matmul_wt_batched_cached: mismatched batch lengths (a={batch_size}, keys={}, w={})",
+                "matmul_wt_batched_cached_bf16_or_f32: mismatched batch lengths (a={batch_size}, keys={}, bf16_w={}, f32_w={})",
                 keys.len(),
-                w_batch.len()
+                bf16_w_batch.len(),
+                f32_w_batch.len()
             ));
         }
         if batch_size == 0 {
             return Ok(Vec::new());
         }
         let stream = self.ctx.default_stream();
+        let numel = m * n;
+        let mut w_dev: Vec<Arc<CudaSlice<f32>>> = Vec::with_capacity(batch_size);
+        for i in 0..batch_size {
+            let widened = self.bf16_to_f32.as_ref().and_then(|bf16_to_f32| bf16_w_batch[i]().map(|bits| self.upload_and_widen_bf16(&stream, bf16_to_f32, keys[i], &|| &*bits, numel)));
+            let dev = match widened {
+                Some(Ok(w)) => w,
+                Some(Err(e)) => {
+                    tracing::warn!(error = %e, "GPU batched bf16 widen failed for this item; falling back to the f32 cache for it");
+                    self.cached_upload(&stream, keys[i], f32_w_batch[i].as_ref())?
+                }
+                None => self.cached_upload(&stream, keys[i], f32_w_batch[i].as_ref())?,
+            };
+            w_dev.push(dev);
+        }
+        self.run_batched_sgemm(&stream, a_batch, w_dev, t, n, m)
+    }
+
+    /// Uploads `key`'s raw BF16 bits (via [`GpuMatmul::cached_upload_bf16`],
+    /// cached) and widens them to a fresh, *uncached* `f32` scratch
+    /// buffer of `numel` elements (issue #111's own device-side widening
+    /// kernel) -- the shared core
+    /// [`GpuMatmul::matmul_wt_batched_cached_bf16_or_f32`] uses for each
+    /// batch index that picks the BF16 path. Deliberately not shared
+    /// with [`GpuMatmul::matmul_wt_bf16_cached`]'s own, separately
+    /// hardware-verified copy of this same logic -- kept duplicated
+    /// rather than risking a regression in that already-shipped,
+    /// real-hardware-confirmed method for the sake of removing a dozen
+    /// lines of duplication.
+    fn upload_and_widen_bf16<W: std::ops::Deref<Target = [u16]>>(&self, stream: &Arc<CudaStream>, bf16_to_f32: &CudaFunction, key: &str, w: &dyn Fn() -> W, numel: usize) -> Result<Arc<CudaSlice<f32>>, String> {
+        let w_dev = self.cached_upload_bf16(stream, key, w)?;
+        let mut w_f32 = stream.alloc_zeros::<f32>(numel).map_err(|e| format!("device alloc (bf16->f32 scratch) failed: {e:?}"))?;
+        let convert_start = std::time::Instant::now();
+        // Safety: same reasoning as `matmul_wt_bf16_cached`'s own
+        // identical kernel launch -- `numel` is exactly `w_dev`'s own
+        // element count and `w_f32` was just allocated to that same
+        // `numel`.
+        unsafe { stream.launch_builder(bf16_to_f32).arg(&mut w_f32).arg(&*w_dev).arg(&numel).launch(LaunchConfig::for_num_elems(numel as u32)) }.map_err(|e| format!("BF16->F32 conversion kernel launch failed: {e:?}"))?;
+        self.convert_ns.fetch_add(convert_start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(Arc::new(w_f32))
+    }
+
+    /// The batched-GEMM core
+    /// [`GpuMatmul::matmul_wt_batched_cached_bf16_or_f32`] uses once it
+    /// has resolved its own `w_dev` (one already-on-device `f32` buffer
+    /// per batch index, cached or freshly-widened-scratch, that
+    /// method's own business, not this one's) -- split out as its own
+    /// function rather than inlined, so a future second caller with a
+    /// different way of producing `w_dev` (there was one, issue #101's
+    /// original `f32`-only version, folded into #116's version instead
+    /// of kept alongside it) doesn't have to duplicate everything from
+    /// here on.
+    fn run_batched_sgemm(&self, stream: &Arc<CudaStream>, a_batch: &[&[f32]], w_dev: Vec<Arc<CudaSlice<f32>>>, t: usize, n: usize, m: usize) -> Result<Vec<Vec<f32>>, String> {
+        let batch_size = w_dev.len();
 
         // Upload each distinct `a` slice (by host pointer identity) once,
         // reusing its device allocation for every batch index that
@@ -1038,11 +1166,6 @@ impl GpuMatmul {
                 }
             };
             a_dev.push(slice);
-        }
-
-        let mut w_dev: Vec<Arc<CudaSlice<f32>>> = Vec::with_capacity(batch_size);
-        for i in 0..batch_size {
-            w_dev.push(self.cached_upload(&stream, keys[i], w_batch[i].as_ref())?);
         }
 
         let mut c_dev: Vec<CudaSlice<f32>> = Vec::with_capacity(batch_size);
@@ -1072,9 +1195,9 @@ impl GpuMatmul {
         // borrow checker can't see that those borrows don't actually
         // overlap each other the way it can for `iter_mut`'s items.
         for ((w, a), c) in w_dev.iter().zip(a_dev.iter()).zip(c_dev.iter_mut()) {
-            let (wp, rw) = w.device_ptr(&stream);
-            let (ap, ra) = a.device_ptr(&stream);
-            let (cp, rc) = c.device_ptr_mut(&stream);
+            let (wp, rw) = w.device_ptr(stream);
+            let (ap, ra) = a.device_ptr(stream);
+            let (cp, rc) = c.device_ptr_mut(stream);
             weight_ptrs.push(wp);
             act_ptrs.push(ap);
             out_ptrs.push(cp);
@@ -1093,9 +1216,9 @@ impl GpuMatmul {
         let weight_ptr_arr = stream.clone_htod(&weight_ptrs).map_err(|e| format!("host->device copy (weight pointer array) failed: {e:?}"))?;
         let act_ptr_arr = stream.clone_htod(&act_ptrs).map_err(|e| format!("host->device copy (activation pointer array) failed: {e:?}"))?;
         let out_ptr_arr = stream.clone_htod(&out_ptrs).map_err(|e| format!("host->device copy (output pointer array) failed: {e:?}"))?;
-        let (weight_arr_addr, _rwa) = weight_ptr_arr.device_ptr(&stream);
-        let (act_arr_addr, _raa) = act_ptr_arr.device_ptr(&stream);
-        let (out_arr_addr, _roa) = out_ptr_arr.device_ptr(&stream);
+        let (weight_arr_addr, _rwa) = weight_ptr_arr.device_ptr(stream);
+        let (act_arr_addr, _raa) = act_ptr_arr.device_ptr(stream);
+        let (out_arr_addr, _roa) = out_ptr_arr.device_ptr(stream);
 
         let alpha: f32 = 1.0;
         let beta: f32 = 0.0;
@@ -1466,5 +1589,77 @@ mod tests {
         let f32_budget = gpu.weight_cache.lock().unwrap().budget_bytes();
         let bf16_budget = gpu.weight_cache_bf16.lock().unwrap().budget_bytes();
         assert_eq!(f32_budget, bf16_budget + f32_used, "the bf16 cache's own ceiling must already have the f32 cache's usage subtracted out of the same shared total the f32 cache's own ceiling was computed from -- otherwise each cache could grow to the full shared allowance independently, summing to twice the intended VRAM ceiling (the real bug found on real hardware in issue #111's second qualification run)");
+    }
+
+    #[test]
+    #[cfg(feature = "gpu")]
+    fn matmul_wt_batched_cached_bf16_or_f32_matches_cpu_on_a_mixed_batch() {
+        // Issue #116: a real batch mixes BF16-on-disk and f32-on-disk
+        // tensors (nothing about which experts a decode step selects
+        // lines up with which of them happen to be stored as BF16), so
+        // this test deliberately exercises both in one call, not just
+        // one or the other -- same CPU-reference-from-the-truncated-
+        // weights posture as `matmul_wt_bf16_cached_matches_cpu_reference...`
+        // above, for the indices that go through the BF16 path.
+        if !available() {
+            eprintln!("skipping: no CUDA device available");
+            return;
+        }
+        let (t, n, m) = (3, 5, 2);
+        let mut rng = crate::rng::Rng::new(105);
+        let batch_size = 4;
+        let a: Vec<f32> = (0..t * n).map(|_| rng.uniform() * 2.0 - 1.0).collect();
+        // Every index reuses the *same* `a` slice (by pointer identity),
+        // same as every real caller (`qwen3.rs`'s `moe_single_token_batched_gpu`
+        // batches several experts against one shared hidden-state row) --
+        // exercises the host->device upload dedup `run_batched_sgemm`
+        // does for `a_batch`, not just the per-item weight resolution
+        // this test is primarily about.
+        let a_batch: Vec<&[f32]> = (0..batch_size).map(|_| a.as_slice()).collect();
+
+        // Indices 0 and 2 are BF16 on disk; 1 and 3 are f32 on disk --
+        // deliberately alternating, not grouped, so a bug that only
+        // shows up when a BF16 index follows an f32 one (or vice versa)
+        // isn't hidden by always picking the same order.
+        let mut w_f32: Vec<Vec<f32>> = Vec::with_capacity(batch_size);
+        let mut w_bits: Vec<Vec<u16>> = Vec::with_capacity(batch_size);
+        let mut expected: Vec<Vec<f32>> = Vec::with_capacity(batch_size);
+        for i in 0..batch_size {
+            let raw: Vec<f32> = (0..m * n).map(|_| rng.uniform() * 2.0 - 1.0).collect();
+            if i % 2 == 0 {
+                let bits: Vec<u16> = raw.iter().map(|f| (f.to_bits() >> 16) as u16).collect();
+                let truncated: Vec<f32> = bits.iter().map(|&b| f32::from_bits((b as u32) << 16)).collect();
+                expected.push(crate::ops::matmul_wt(&a, &truncated, t, n, m));
+                w_bits.push(bits);
+                w_f32.push(Vec::new());
+            } else {
+                expected.push(crate::ops::matmul_wt(&a, &raw, t, n, m));
+                w_f32.push(raw);
+                w_bits.push(Vec::new());
+            }
+        }
+
+        let gpu = GpuMatmul::new(DEFAULT_MAX_VRAM_PCT).expect("device available per the check above");
+        let keys: Vec<String> = (0..batch_size).map(|i| format!("mixed.weight.{i}")).collect();
+        let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let bf16_closures: Vec<Box<dyn Fn() -> Option<Vec<u16>>>> = w_bits
+            .iter()
+            .cloned()
+            .map(|bits| Box::new(move || if bits.is_empty() { None } else { Some(bits.clone()) }) as Box<dyn Fn() -> Option<Vec<u16>>>)
+            .collect();
+        let f32_closures: Vec<Box<dyn Fn() -> Vec<f32>>> = w_f32.iter().cloned().map(|w| Box::new(move || w.clone()) as Box<dyn Fn() -> Vec<f32>>).collect();
+
+        let actual = gpu
+            .matmul_wt_batched_cached_bf16_or_f32(&a_batch, &key_refs, &bf16_closures, &f32_closures, t, n, m)
+            .expect("batched widen+gemm should succeed on a real device");
+
+        assert_eq!(actual.len(), expected.len());
+        for (i, (e, g)) in expected.iter().zip(actual.iter()).enumerate() {
+            for (ev, gv) in e.iter().zip(g.iter()) {
+                assert!((ev - gv).abs() < 1e-3, "batch index {i}: expected {ev}, got {gv}");
+            }
+        }
+        assert_eq!(gpu.weight_cache_bf16.lock().unwrap().len(), 2, "the two BF16-on-disk indices should have landed in the bf16 cache");
+        assert_eq!(gpu.weight_cache.lock().unwrap().len(), 2, "the two f32-on-disk indices should have landed in the f32 cache");
     }
 }
