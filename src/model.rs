@@ -30,7 +30,7 @@ use crate::bpe::Bpe;
 use crate::hw;
 use crate::json;
 use crate::ops::{add_bias, add_in_place, gelu, layernorm, matmul, softmax};
-use crate::safetensors::ModelWeights;
+use crate::safetensors::{ModelWeights, TensorView};
 use std::fs;
 
 pub struct Gpt2Config {
@@ -164,7 +164,7 @@ impl Gpt2Model {
     /// the common case (see `ModelWeights::get_f32_view`). Panics if `name`
     /// doesn't exist, which `load` has already ruled out for every name
     /// `forward` ever passes here.
-    fn tensor(&self, name: &str) -> std::borrow::Cow<'_, [f32]> {
+    fn tensor(&self, name: &str) -> TensorView<'_> {
         self.tensors.get_f32_view(name).unwrap_or_else(|e| panic!("tensore '{name}' risolto a load() ma non a forward(): {e}"))
     }
 
