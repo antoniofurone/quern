@@ -163,6 +163,15 @@ exactly this distinction).
   reconfirmed on real hardware.) Opened issues #106 (skip the RAM decode on
   a GPU cache hit) and #107 (size the RAM budget against the model's
   real working set instead of a flat percentage).
+- `gpu-cache-hit-skips-ram-decode.md` — issue #106's fix: `gpu.rs`'s
+  cached-matmul functions (single-call and batched) now take `w` as a
+  closure, only invoked on an actual GPU cache miss, instead of an
+  already-materialized slice the RAM decode had to produce
+  unconditionally on every call. **Built and locally verified** (unit
+  tests including a new one that counts closure invocations directly,
+  the full real-model battery, clippy) — a real GPU re-profile against
+  the RAM-constrained setup #103/#109 used, to confirm the RAM-miss
+  counts actually drop, is still pending.
 - `raw/` — the unedited log output `run_gpu_qualification.sh` downloads
   from each run, one file per run, timestamped and tagged by provider in
   the name (`-runpod-`, or `-gcp-`/untagged for the two kept for future
