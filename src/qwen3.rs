@@ -203,8 +203,11 @@ impl Qwen3Model {
     /// `use_gpu` requests GPU offload for every matmul in `forward` (see
     /// `gpu::Matmul`'s own doc comment, issue #77) -- degrades to the CPU
     /// path on any machine/build where that isn't actually usable, never
-    /// fails just because GPU was asked for and isn't there.
-    pub fn load(dir: &str, max_ram_pct: u8, quantize: bool, use_gpu: bool) -> Result<(Qwen3Model, Bpe), String> {
+    /// fails just because GPU was asked for and isn't there. `max_vram_pct`
+    /// (issue #96) caps how much of the GPU's free VRAM the weight-upload
+    /// cache may use; unused when `use_gpu` is `false` or no device is
+    /// actually available.
+    pub fn load(dir: &str, max_ram_pct: u8, quantize: bool, use_gpu: bool, max_vram_pct: u8) -> Result<(Qwen3Model, Bpe), String> {
         let config_path = join(dir, "config.json");
         let config_src = fs::read_to_string(&config_path).map_err(|e| format!("{config_path}: {e}"))?;
         let config = json::parse(&config_src)?;
@@ -331,7 +334,7 @@ impl Qwen3Model {
         }
 
         let cfg = Qwen3Config { vocab, ctx, d, heads, kv_heads, head_dim, layers: layers_n, ff, eps, rope_theta, eos_token_id, moe: moe_cfg };
-        let model = Qwen3Model { cfg, tensors, layers, lm_head_name, matmul: gpu::Matmul::new(use_gpu) };
+        let model = Qwen3Model { cfg, tensors, layers, lm_head_name, matmul: gpu::Matmul::new(use_gpu, max_vram_pct) };
 
         let bpe = Bpe::load_qwen2(&join(dir, "vocab.json"), &join(dir, "merges.txt"), &join(dir, "tokenizer.json"))?;
         Ok((model, bpe))
@@ -608,7 +611,7 @@ mod tests {
     /// a generous budget; this test doesn't need that cache's speed
     /// benefit for a short prompt).
     fn load_real_model() -> Option<(Qwen3Model, Bpe)> {
-        match Qwen3Model::load("models/Qwen3-0.6B", 1, false, false) {
+        match Qwen3Model::load("models/Qwen3-0.6B", 1, false, false, gpu::DEFAULT_MAX_VRAM_PCT) {
             Ok(pair) => Some(pair),
             Err(_) => {
                 eprintln!("skipping: models/Qwen3-0.6B not present");

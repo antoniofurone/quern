@@ -110,7 +110,10 @@ src/
   ops.rs          numeric operations: matmul, layernorm, softmax, gelu, rmsnorm, RoPE
                    (+ llama3 frequency rescaling), causal_gqa_attention, silu
   gpu.rs          optional `gpu` feature (issue #61): cudarc/cuBLAS matmul,
-                   not called from any forward pass yet -- see "CLI flags" below
+                   wired into qwen3.rs's forward pass behind --gpu (issue #77)
+  cache.rs        BoundedCache: generic budget-bounded, LRU-evicting cache
+                   (issue #96) -- used by gpu.rs's weight-upload cache today,
+                   designed to also serve a future host-RAM decoded-weight cache
   rng.rs          pseudo-random generator (xorshift64*) for sampling
   generate.rs     CLI: arg parsing, autoregressive loop, sampling, LoadedModel dispatch
   server.rs       CLI: `quern serve`, minimal OpenAI-compatible HTTP server (issue #6)
@@ -398,7 +401,7 @@ non-ASCII output (see `Bpe::decode_token_streaming` in `src/bpe.rs`).
 
 ```bash
 quern --model-dir DIR [--seed N] [--temp X] [--max N] [--max-ram-pct N] [--quantize]
-      [--gpu] [--threads N] [--top-k N] [--top-p X] [--frequency-penalty X]
+      [--gpu] [--max-vram-pct N] [--threads N] [--top-k N] [--top-p X] [--frequency-penalty X]
       [--presence-penalty X]
       [--chat [--system TEXT] [--no-think] [--tools FILE]] "prompt"
 ```
@@ -508,7 +511,31 @@ quern --model-dir DIR [--seed N] [--temp X] [--max N] [--max-ram-pct N] [--quant
   cost — not yet measured. Requires a binary built with `cargo build
   --features gpu`; without that feature, or without a real CUDA device,
   `--gpu` logs a warning and falls back to the CPU rather than failing
-  — see `gpu::Matmul::new`.
+  — see `gpu::Matmul::new`. Each distinct weight tensor's device upload is
+  cached by name rather than repeated on every call
+  ([issue #84](https://github.com/antoniofurone/quern/issues/84)), bounded
+  by `--max-vram-pct` so the cache can't silently exhaust the device's VRAM
+  (issue #96 — see that flag's own entry below).
+- `--max-vram-pct N`: percentage (1-100) of the GPU's *free* VRAM, measured
+  once at startup via `cudarc`'s `mem_get_info`, that `--gpu`'s weight-upload
+  cache may use (see `cache::BoundedCache`,
+  [issue #96](https://github.com/antoniofurone/quern/issues/96)). Above that
+  budget, the least-recently-used cached tensor is evicted to make room —
+  preferring one no other thread is actively mid-call on under
+  `--continuous-batching`/`--max-concurrent`, though that preference narrows
+  rather than eliminates a real bookkeeping gap between this budget and the
+  VRAM genuinely still resident at a given instant (see `cache.rs`'s own doc
+  comment). Default `80` — deliberately higher than `--max-ram-pct`'s `50`,
+  since a GPU's VRAM isn't normally shared with an entire host OS the way
+  RAM is; the remaining headroom is for the per-call activation buffers
+  that are never cached. No effect without `--gpu`. Motivated by a real
+  measurement, not a hypothetical: an earlier, unbounded version of this
+  cache saturated an RTX 4090's 24GB VRAM in roughly 9 seconds against
+  `Qwen3-30B-A3B`'s MoE experts (see
+  `docs/benchmarks/gpu-weight-cache.md`) — handled gracefully even then
+  (the existing per-call GPU→CPU fallback caught every resulting
+  `CUDA_ERROR_OUT_OF_MEMORY`), but at a real throughput cost from the point
+  of saturation on.
 - `--top-k N`: restricts sampling to the `N` highest-probability tokens.
   Default `0` (disabled). Has no effect with `--temp 0` (greedy already
   picks the single best token, which is always inside any top-k).
@@ -785,8 +812,31 @@ re-measured the fix rather than assuming it worked: the worst-case
 configuration improved ~1.6–1.7x, but `--continuous-batching` is still
 slower than plain `--max-concurrent` at every `--threads` value tested
 — a genuine, fixed bug, not the whole explanation for why batching
-doesn't pay off here yet. What's still genuinely ahead: prefix/prompt
-caching across requests (issue #21). A scripted
+doesn't pay off here yet. The GPU weight-upload cache that issue #84
+added (caching each tensor's device upload by name instead of
+re-uploading it every call) turned out to have its own real, measured
+problem once run against a large enough model: unbounded growth
+genuinely saturates an RTX 4090's 24GB VRAM in roughly 9 seconds
+against `Qwen3-30B-A3B`'s MoE experts (see
+`docs/benchmarks/gpu-weight-cache.md`) — handled gracefully by the
+existing per-call GPU→CPU fallback, but at a real throughput cost from
+that point on. Issue #96's GPU-side fix (a generic, budget-bounded,
+least-recently-used-evicting `BoundedCache`, new `--max-vram-pct` flag)
+has landed and been verified locally (build, unit tests, the full
+real-model battery, clippy — see
+`docs/benchmarks/gpu-weight-cache-lru-eviction.md`), including a real
+concurrency hazard raised and addressed mid-implementation rather than
+found after the fact (a cache hit under `--continuous-batching`/
+`--max-concurrent` can be evicted while another thread is still using
+it — memory-safe either way, but it narrows rather than eliminates a
+budget-bookkeeping gap); not yet re-verified on real GPU hardware. The
+same host-RAM weight cache in `safetensors.rs` has an even cruder
+all-or-nothing caching scheme than the GPU one did, discovered while
+investigating this — split off into its own issue (#98), a
+deliberately larger, separate follow-up (it touches `get_f32_view`'s
+signature across all 5 model families), not yet started. What's still
+genuinely ahead:
+prefix/prompt caching across requests (issue #21). A scripted
 correctness/behavior test battery for qualifying any of this on real
 checkpoints and rented/company hardware, not just one-off manual runs, is
 tracked separately (issue #66; distinct from issue #42's throughput-only

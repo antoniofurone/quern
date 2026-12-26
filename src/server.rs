@@ -46,6 +46,7 @@
 
 use crate::chat::{ChatMessage, ChatTemplate, ToolCall};
 use crate::generate::{self, Batcher, CompletionRequest, LoadedModel, SamplingParams};
+use crate::gpu;
 use crate::hw;
 use crate::json;
 use std::collections::HashMap;
@@ -70,7 +71,8 @@ const CONTINUOUS_BATCHING_WINDOW: Duration = Duration::from_millis(2);
 
 fn usage() -> ! {
     eprintln!(
-        "uso: quern serve --model-dir DIR [--port N] [--max-ram-pct N] [--quantize] [--gpu] [--threads N] [--max-concurrent N] [--continuous-batching]\n\n\
+        "uso: quern serve --model-dir DIR [--port N] [--max-ram-pct N] [--quantize] [--gpu] [--max-vram-pct N]\n\
+         [--threads N] [--max-concurrent N] [--continuous-batching]\n\n\
          Avvia un server HTTP minimale compatibile con l'endpoint OpenAI\n\
          POST /v1/chat/completions (issue #6): un modello caricato una sola\n\
          volta all'avvio, fino a --max-concurrent richieste gestite davvero\n\
@@ -87,11 +89,13 @@ fn usage() -> ! {
          GET /health risponde 200 {{\"status\":\"ok\"}} una volta che il\n\
          modello e' caricato.\n\n\
          --port N: porta di ascolto, su tutte le interfacce. Default 8080.\n\
-         --max-ram-pct/--quantize/--gpu/--threads: stesso significato della\n\
-         CLI (vedi 'quern --help' / README), fissati una volta per l'intero\n\
-         processo. --gpu e' solo Qwen3 per ora (issue #77) e ricade sulla\n\
-         CPU con un avviso nei log se il binario non ha la feature 'gpu' o\n\
-         non c'e' un device CUDA reale. --threads limita i thread rayon\n\
+         --max-ram-pct/--quantize/--gpu/--max-vram-pct/--threads: stesso\n\
+         significato della CLI (vedi 'quern --help' / README), fissati una\n\
+         volta per l'intero processo. --gpu e' solo Qwen3 per ora (issue\n\
+         #77) e ricade sulla CPU con un avviso nei log se il binario non ha\n\
+         la feature 'gpu' o non c'e' un device CUDA reale. --max-vram-pct\n\
+         (issue #96) limita la cache dei pesi caricati sulla GPU; nessun\n\
+         effetto senza --gpu. --threads limita i thread rayon\n\
          usati per il matmul di *una* forward pass; --max-concurrent limita\n\
          quante richieste (e quindi quanti KvCache, cioe' quanta RAM\n\
          aggiuntiva) girano allo stesso tempo -- sono due manopole\n\
@@ -130,6 +134,7 @@ pub fn run(mut args: impl Iterator<Item = String>) {
     let mut max_ram_pct = 50u8;
     let mut quantize = false;
     let mut use_gpu = false;
+    let mut max_vram_pct = gpu::DEFAULT_MAX_VRAM_PCT;
     let mut threads = 0usize;
     let mut max_concurrent = 4usize;
     let mut continuous_batching = false;
@@ -141,6 +146,7 @@ pub fn run(mut args: impl Iterator<Item = String>) {
             "--max-ram-pct" => max_ram_pct = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
             "--quantize" => quantize = true,
             "--gpu" => use_gpu = true,
+            "--max-vram-pct" => max_vram_pct = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
             "--threads" => threads = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
             "--max-concurrent" => max_concurrent = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
             "--continuous-batching" => continuous_batching = true,
@@ -149,6 +155,9 @@ pub fn run(mut args: impl Iterator<Item = String>) {
     }
     let model_dir = model_dir.unwrap_or_else(|| usage());
     if max_ram_pct == 0 || max_ram_pct > 100 {
+        usage();
+    }
+    if max_vram_pct == 0 || max_vram_pct > 100 {
         usage();
     }
     if max_concurrent == 0 {
@@ -161,7 +170,7 @@ pub fn run(mut args: impl Iterator<Item = String>) {
     tracing::info!(simd = hw::simd_tier(), gpu = hw::gpu_summary(), "hardware");
 
     let load_start = Instant::now();
-    let model = LoadedModel::load(&model_dir, max_ram_pct, quantize, use_gpu).unwrap_or_else(|e| {
+    let model = LoadedModel::load(&model_dir, max_ram_pct, quantize, use_gpu, max_vram_pct).unwrap_or_else(|e| {
         tracing::error!(error = %e, "errore caricamento modello");
         process::exit(1);
     });
