@@ -652,12 +652,21 @@ instead of each running its own separate forward pass — confirmed to
 produce byte-identical output either way (see
 `docs/benchmarks/continuous-batching.md`), but **measured slower than
 plain `--max-concurrent` on CPU**, not faster, for a small dense model.
-Issue #88 parallelized the one concretely-identified inefficiency
+Issue #88 parallelized the first concretely-identified inefficiency
 (`rmsnorm`/residual/bias adds weren't rayon-parallel the way matmul
-is) and confirmed it wasn't the real cause: the gap barely moved. The
-actual bottleneck is still open (issue #90) — until it's found,
-`--continuous-batching` is opt-in, default off, and this README isn't
-recommending it. Without it, measured directly on
+is) and confirmed it wasn't the real cause: the gap barely moved.
+Issue #90 then instrumented the actual code (`collect_ms`/`forward_ms`/
+`reply_ms` per batch) instead of guessing again, and found it: a
+pre-existing dispatch-heuristic mismatch in `ops.rs`'s `matmul`/
+`matmul_wt` (predates #64/#88) that batching's `t == batch_size` calls
+expose — when `--threads` exceeds the batch size, every matmul call
+pays for `t` separate rayon dispatches instead of one, which measured
+as *catastrophically* slower (`--threads 12`: 58–62s vs. 25s at
+`--threads 6`, same 6-way load — see
+`docs/benchmarks/continuous-batching.md`'s "Follow-up: issue #90" for
+the full numbers). The fix itself is tracked separately (issue #92) —
+until it lands, `--continuous-batching` is opt-in, default off, and
+this README isn't recommending it. Without it, measured directly on
 `Qwen3-0.6B`/`--threads 2`: 3 requests one at a time
 (`--max-concurrent 1`) took ~14.2s total (~4.3–5.4s each, full CPU share);
 the same 3 requests with `--max-concurrent 3` all finished within ~10.9s
@@ -762,8 +771,12 @@ The first identified suspect — `ops.rs`'s elementwise kernels
 (`rmsnorm`, residual/bias adds) not being parallel the way
 `matmul`/`matmul_wt` already are — was fixed in issue #88, and
 confirmed, by re-measuring rather than assuming, *not* to be the real
-cause: the gap barely moved. The actual bottleneck is still open,
-tracked as issue #90. What's still genuinely ahead: prefix/prompt
+cause: the gap barely moved. Issue #90 then found the actual cause by
+instrumenting the code instead of guessing again: a pre-existing
+dispatch-heuristic mismatch in `matmul`/`matmul_wt` themselves, exposed
+by batching's `t == batch_size` calls landing in a regime that
+heuristic was never exercised against before — the fix is its own
+follow-up, issue #92. What's still genuinely ahead: prefix/prompt
 caching across requests (issue #21). A scripted
 correctness/behavior test battery for qualifying any of this on real
 checkpoints and rented/company hardware, not just one-off manual runs, is

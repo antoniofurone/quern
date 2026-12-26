@@ -356,6 +356,7 @@ impl Batcher {
 /// ends when `quern serve` shuts down, not an error condition.
 fn run_batcher(model: &LoadedModel, receiver: mpsc::Receiver<BatchSubmission>, max_batch: usize, window: std::time::Duration) {
     loop {
+        let collect_start = Instant::now();
         let first = match receiver.recv() {
             Ok(s) => s,
             Err(_) => return,
@@ -372,16 +373,29 @@ fn run_batcher(model: &LoadedModel, receiver: mpsc::Receiver<BatchSubmission>, m
                 Err(_) => break, // window elapsed, or every sender dropped
             }
         }
+        // `collect_ms` includes the first `receiver.recv()` above, which
+        // blocks on however long it takes the *next* request to even
+        // submit a step (e.g. idle time between generations) -- not
+        // itself a batching cost, but kept in rather than split out
+        // since issue #90 cares about where *wall-clock* goes overall,
+        // and a near-zero value here (the common case under real
+        // concurrent load, where requests queue up quickly) still shows
+        // that collection isn't where the time is going.
+        let collect_ms = collect_start.elapsed().as_secs_f64() * 1000.0;
 
         // Worth knowing on its own, separate from any one request's own
         // prefill/decode timing: how often, and how many requests at a
         // time, this coordinator actually found something to batch, not
         // just whether it's running at all.
-        tracing::debug!(batch_size = batch.len(), "forward pass batch");
+        let batch_size = batch.len();
+        let forward_start = Instant::now();
         let results = {
             let mut items: Vec<ForwardItem> = batch.iter_mut().map(|s| ForwardItem { new_toks: &s.new_toks, start_pos: s.start_pos, cache: &mut s.cache }).collect();
             model.forward_batch(&mut items)
         };
+        let forward_ms = forward_start.elapsed().as_secs_f64() * 1000.0;
+
+        let reply_start = Instant::now();
         for (submission, logits) in batch.into_iter().zip(results) {
             let BatchSubmission { cache, reply, .. } = submission;
             // Ignoring a send error: it would only mean the requester's
@@ -390,6 +404,8 @@ fn run_batcher(model: &LoadedModel, receiver: mpsc::Receiver<BatchSubmission>, m
             // it ever did.
             let _ = reply.send((logits, cache));
         }
+        let reply_ms = reply_start.elapsed().as_secs_f64() * 1000.0;
+        tracing::debug!(batch_size, collect_ms, forward_ms, reply_ms, "forward pass batch");
     }
 }
 
@@ -744,10 +760,25 @@ pub(crate) struct CompletionRequest<'a> {
 /// duration (see `BatchSubmission`'s doc comment) -- always put back,
 /// updated, before this returns.
 fn forward_step(model: &LoadedModel, batcher: Option<&Batcher>, toks: &[usize], pos: usize, cache: &mut Option<Cache>) -> Vec<f32> {
+    // Issue #90: times the *caller's* view of one step, directly
+    // comparable between the two paths -- `direct` calls `forward` in
+    // this same thread, `batched` additionally pays for the channel
+    // round trip to `run_batcher` and back (which logs its own
+    // `collect_ms`/`forward_ms`/`reply_ms` breakdown separately), so
+    // any gap between this `step_ms` and that `forward_ms` alone is
+    // overhead `run_batcher`'s own instrumentation doesn't already
+    // account for (e.g. the caller thread's own wake-up latency after
+    // the reply is sent).
+    let start = Instant::now();
     match batcher {
-        None => model.forward(toks, pos, cache.as_mut().expect("cache is only ever None mid-call, never across calls")),
+        None => {
+            let logits = model.forward(toks, pos, cache.as_mut().expect("cache is only ever None mid-call, never across calls"));
+            tracing::debug!(path = "direct", step_ms = start.elapsed().as_secs_f64() * 1000.0, "forward pass step");
+            logits
+        }
         Some(b) => {
             let (logits, new_cache) = b.forward(toks.to_vec(), pos, cache.take().expect("cache is only ever None mid-call, never across calls"));
+            tracing::debug!(path = "batched", step_ms = start.elapsed().as_secs_f64() * 1000.0, "forward pass step");
             *cache = Some(new_cache);
             logits
         }
