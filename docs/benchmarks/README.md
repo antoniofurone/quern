@@ -145,6 +145,22 @@ exactly this distinction).
   bound cost is real and still unexplained for this specific code path —
   reducing matmul call count by ~3x was never going to close a gap that
   large; the real bottleneck is elsewhere, not yet profiled.
+- `single-request-gpu-decode-profile.md` — issue #103's answer to that:
+  instrument (per-step, per-category, GPU upload/gemm/dtoh split, RAM
+  decode/lock split) and profile that same single-request decode step
+  on real GPU hardware instead of guessing a third time. **Found it: the
+  host-RAM BF16->F32 decode cache, not the GPU.** `ram_cache_hits=0` for
+  the entire run — every one of ~1,539 weight tensors per token was a
+  full decode, none ever reused, accounting for ~87% of a step's wall
+  time (GPU upload+GEMM+copy-back together: under 5%). Confirmed directly
+  in the code why a GPU cache hit doesn't help: the RAM-side decode runs
+  *unconditionally*, before the GPU cache is even checked. Caveat: the
+  0% hit rate itself is specific to this run's unusually RAM-constrained
+  pod (62GB nominal, vs. ~500GB nominal on earlier runs against the same
+  checkpoint) — RunPod's own provisioning doesn't guarantee a fixed RAM
+  size for a given GPU type. Opened issues #106 (skip the RAM decode on
+  a GPU cache hit) and #107 (size the RAM budget against the model's
+  real working set instead of a flat percentage).
 - `raw/` — the unedited log output `run_gpu_qualification.sh` downloads
   from each run, one file per run, timestamped and tagged by provider in
   the name (`-runpod-`, or `-gcp-`/untagged for the two kept for future
