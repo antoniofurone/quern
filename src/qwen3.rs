@@ -358,17 +358,17 @@ impl Qwen3Model {
     /// comment's "MoE" section).
     fn swiglu(&self, h: &[f32], rows: usize, d: usize, ff: usize, w: &SwiGluWeights) -> Vec<f32> {
         let gate_w = self.tensor(&w.gate_w);
-        let mut gate = self.matmul.matmul_wt(h, &gate_w, rows, d, ff);
+        let mut gate = self.matmul.matmul_wt_cached(h, &w.gate_w, &gate_w, rows, d, ff);
         drop(gate_w);
         for e in gate.iter_mut() {
             *e = silu(*e);
         }
         let up_w = self.tensor(&w.up_w);
-        let up = self.matmul.matmul_wt(h, &up_w, rows, d, ff);
+        let up = self.matmul.matmul_wt_cached(h, &w.up_w, &up_w, rows, d, ff);
         drop(up_w);
         let fuse: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| g * u).collect();
         let down_w = self.tensor(&w.down_w);
-        self.matmul.matmul_wt(&fuse, &down_w, rows, ff, d)
+        self.matmul.matmul_wt_cached(&fuse, &w.down_w, &down_w, rows, ff, d)
     }
 
     /// Runs the forward pass only on the new tokens `new_toks`, which start
@@ -461,13 +461,13 @@ impl Qwen3Model {
             let h = rmsnorm(&x, total_tn, d, &ln1_w, self.cfg.eps, false);
 
             let q_w = self.tensor(&layer.q_w);
-            let mut q = self.matmul.matmul_wt(&h, &q_w, total_tn, d, q_dim);
+            let mut q = self.matmul.matmul_wt_cached(&h, &layer.q_w, &q_w, total_tn, d, q_dim);
             drop(q_w);
             let k_w = self.tensor(&layer.k_w);
-            let mut k_new = self.matmul.matmul_wt(&h, &k_w, total_tn, d, kv_dim);
+            let mut k_new = self.matmul.matmul_wt_cached(&h, &layer.k_w, &k_w, total_tn, d, kv_dim);
             drop(k_w);
             let v_w = self.tensor(&layer.v_w);
-            let v_new = self.matmul.matmul_wt(&h, &v_w, total_tn, d, kv_dim);
+            let v_new = self.matmul.matmul_wt_cached(&h, &layer.v_w, &v_w, total_tn, d, kv_dim);
             drop(v_w);
 
             // QK-Norm: one head_dim-sized RMSNorm applied per head, before
@@ -539,7 +539,7 @@ impl Qwen3Model {
             }
 
             let o_w = self.tensor(&layer.o_w);
-            let proj = self.matmul.matmul_wt(&att, &o_w, total_tn, q_dim, d);
+            let proj = self.matmul.matmul_wt_cached(&att, &layer.o_w, &o_w, total_tn, q_dim, d);
             add_in_place(&mut x, &proj);
 
             // MLP block (pre-norm + residual): SwiGLU, silu(gate) * up --
@@ -558,7 +558,7 @@ impl Qwen3Model {
                     let mut out = vec![0f32; total_tn * d];
                     for t in 0..total_tn {
                         let h_t = &h[t * d..(t + 1) * d];
-                        let router_logits = self.matmul.matmul_wt(h_t, &router_w_view, 1, d, experts.len());
+                        let router_logits = self.matmul.matmul_wt_cached(h_t, router_w, &router_w_view, 1, d, experts.len());
                         for (expert_idx, weight) in moe_topk(&router_logits, moe.num_experts_per_tok, moe.norm_topk_prob) {
                             let expert_out = self.swiglu(h_t, 1, d, moe.moe_ff, &experts[expert_idx]);
                             for i in 0..d {
@@ -588,7 +588,7 @@ impl Qwen3Model {
             last_rows[i * d..(i + 1) * d].copy_from_slice(&x[(off + tn - 1) * d..(off + tn) * d]);
         }
         let lm_head = self.tensor(&self.lm_head_name);
-        let logits = self.matmul.matmul_wt(&last_rows, &lm_head, items.len(), d, self.cfg.vocab);
+        let logits = self.matmul.matmul_wt_cached(&last_rows, &self.lm_head_name, &lm_head, items.len(), d, self.cfg.vocab);
         logits.chunks(self.cfg.vocab).map(<[f32]>::to_vec).collect()
     }
 }

@@ -40,9 +40,12 @@ exactly this distinction).
   (`src/qwen3.rs` only, via `gpu::Matmul`): does `--gpu` produce the
   same tokens as the CPU path, and is the per-call host↔device transfer
   cost actually worth paying? **Run, on RunPod** — correctness passed
-  (byte-identical output); throughput is mixed on `Qwen3-0.6B`
-  (`--gpu` prefill faster, `--gpu` decode slower) — see that file for
-  the real numbers and why.
+  (byte-identical output); throughput, *as measured before issue #84's
+  weight cache*, was mixed on `Qwen3-0.6B` (`--gpu` prefill faster,
+  `--gpu` decode slower). **Superseded for decode by #84** (see
+  `gpu-weight-cache.md`) — kept as the honest record of what was true
+  before that fix, not deleted, but no longer describes `qwen3.rs`'s
+  current behavior.
 - `continuous-batching.md` — issue #64's `forward_batch` (Qwen3 only):
   does batching several in-flight requests' decode steps into one call
   produce the same tokens as running them unbatched, and does it
@@ -67,6 +70,24 @@ exactly this distinction).
   so at any of them. The GPU case (plausibly more favorable, per
   `gpu-wired-forward-pass.md`'s own finding about per-call transfer
   cost) is untested, a real gap, not assumed either way.
+- `gpu-weight-cache.md` — issue #84's device-side weight cache
+  (`src/gpu.rs`'s `GpuMatmul::matmul_wt_cached`, `qwen3.rs`'s only entry
+  point into the GPU path as of this change): does a cache hit still
+  match the CPU, does skipping the repeated `w` upload actually move
+  throughput, and does the cache's unbounded growth actually threaten
+  VRAM on the MoE checkpoint? **`Qwen3-0.6B`: run, on RunPod** —
+  correctness passed, and throughput is a real win, not just "less
+  bad": `--gpu` now wins on *both* prefill (~2.5x) and decode (~4.4x,
+  same pod/comparison), flipping `gpu-wired-forward-pass.md`'s own
+  decode-is-slower finding for this model. **`Qwen3-30B-A3B`: run, on
+  RunPod — the VRAM risk is real, and faster than expected**: the cache
+  saturates the RTX 4090's 24GB in ~9 seconds, during the prefill of a
+  6-token prompt — not gradually over a long session. The existing
+  per-call fallback path degrades gracefully once that happens (102,667
+  CPU fallbacks logged, no crash), but throughput reverts to roughly
+  CPU speed past that point. Motivated issue #96 (a shared, bounded
+  LRU cache for both this and the host-RAM weight cache) — see that
+  file for the full numbers.
 - `raw/` — the unedited log output `run_gpu_qualification.sh` downloads
   from each run, one file per run, timestamped and tagged by provider in
   the name (`-runpod-`, or `-gcp-`/untagged for the two kept for future
