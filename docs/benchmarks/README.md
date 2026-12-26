@@ -49,12 +49,14 @@ exactly this distinction).
   actually help throughput over #20's own concurrent-but-unbatched
   serving? **Correctness: pass.** Throughput, measured locally (no
   cloud needed, small model, no GPU involved): a reproducible
-  **regression** on CPU, root-caused to `ops.rs`'s elementwise kernels
-  (`rmsnorm`, residual/bias adds) not being rayon-parallel the way
-  `matmul`/`matmul_wt` are — tracked separately as issue #88. The GPU
-  case (plausibly more favorable, per `gpu-wired-forward-pass.md`'s own
-  finding about per-call transfer cost) is untested, a real gap, not
-  assumed either way.
+  **regression** on CPU. Issue #88 parallelized the first identified
+  suspect (`ops.rs`'s elementwise kernels — `rmsnorm`, residual/bias
+  adds — weren't rayon-parallel the way `matmul`/`matmul_wt` are) and
+  confirmed, by re-measuring, that it wasn't the real cause: the gap
+  barely moved. The actual bottleneck is still open, tracked as issue
+  #90. The GPU case (plausibly more favorable, per
+  `gpu-wired-forward-pass.md`'s own finding about per-call transfer
+  cost) is untested, a real gap, not assumed either way.
 - `raw/` — the unedited log output `run_gpu_qualification.sh` downloads
   from each run, one file per run, timestamped and tagged by provider in
   the name (`-runpod-`, or `-gcp-`/untagged for the two kept for future

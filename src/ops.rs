@@ -15,6 +15,16 @@ use rayon::prelude::*;
 /// this, more threads make matmul *slower*, not faster.
 const MIN_MATMUL_CHUNK: usize = 256;
 
+/// Floor for `add_in_place`'s per-task chunk size (in elements), separate
+/// from `MIN_MATMUL_CHUNK`: a plain scalar add costs roughly O(1) per
+/// element, versus matmul's O(n) (a full dot product) per output element --
+/// so a chunk sized for matmul's dispatch overhead to pay off is nowhere
+/// near big enough to pay off here. Found empirically on this project's
+/// own dev machine: a single unbatched residual add (one row, `d` often
+/// ~1024) measurably regressed end-to-end decode latency at
+/// `MIN_MATMUL_CHUNK`'s value, and stopped regressing at this one.
+const MIN_ADD_CHUNK: usize = 16384;
+
 /// `y[i] += a * x[i]` for every `i` (a "scaled vector add", classically
 /// called AXPY) -- `matmul`'s innermost loop, pulled out into its own
 /// function so SIMD and scalar versions can share one call site instead of
@@ -262,13 +272,42 @@ pub fn matmul_wt(a: &[f32], w: &[f32], t: usize, n: usize, m: usize) -> Vec<f32>
     out
 }
 
+/// How many rows one rayon task gets when splitting `t` rows across the
+/// current thread pool -- the same split `matmul`/`matmul_wt` use for
+/// their own "many rows" branch, pulled out here since every row-
+/// independent elementwise kernel below (`add_bias`, `layernorm`,
+/// `rmsnorm`, `add_in_place`) needs the identical split and, unlike
+/// matmul, never a column-split fallback: nothing here reduces *across*
+/// rows (each row's own mean/variance/RMS is independent of every other
+/// row's), so there's no "few rows, many columns" case worth a different
+/// strategy -- a single row (`t == 1`, the common decode-step shape)
+/// simply doesn't parallelize via this split, same as today.
+fn rows_per_chunk(t: usize) -> usize {
+    let threads = rayon::current_num_threads().max(1);
+    (t / threads).max(1)
+}
+
 /// Adds the bias (length m) to every row of y (t x m), in place.
 pub fn add_bias(y: &mut [f32], bias: &[f32], t: usize, m: usize) {
-    for i in 0..t {
-        for j in 0..m {
-            y[i * m + j] += bias[j];
+    // A single row always ends up as exactly one chunk below (see
+    // `rows_per_chunk`'s doc comment), so dispatching it through rayon
+    // would be pure scheduling overhead for zero actual parallelism --
+    // common enough (every plain, unbatched decode step) to special-case
+    // rather than pay that cost every time.
+    if t < 2 {
+        for (v, b) in y.iter_mut().zip(bias) {
+            *v += b;
         }
+        return;
     }
+    let rows_per_chunk = rows_per_chunk(t);
+    y.par_chunks_mut(rows_per_chunk * m).for_each(|chunk| {
+        for row in chunk.chunks_mut(m) {
+            for (v, b) in row.iter_mut().zip(bias) {
+                *v += b;
+            }
+        }
+    });
 }
 
 /// Row-wise LayerNorm with learned gain/bias (as in GPT-2): normalizes
@@ -276,16 +315,59 @@ pub fn add_bias(y: &mut [f32], bias: &[f32], t: usize, m: usize) {
 /// (both of length `d`). `d` stays generic for reuse but here it's always D.
 pub fn layernorm(x: &[f32], t: usize, d: usize, gain: &[f32], bias: &[f32], eps: f32) -> Vec<f32> {
     let mut out = vec![0f32; x.len()];
-    for i in 0..t {
-        let row = &x[i * d..(i + 1) * d];
+    let norm_row = |row: &[f32], out_row: &mut [f32]| {
         let mean = row.iter().sum::<f32>() / d as f32;
         let var = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / d as f32;
         let inv = 1.0 / (var + eps).sqrt();
         for k in 0..d {
-            out[i * d + k] = (row[k] - mean) * inv * gain[k] + bias[k];
+            out_row[k] = (row[k] - mean) * inv * gain[k] + bias[k];
         }
+    };
+    // See `add_bias`'s identical `t < 2` guard: a single row is always
+    // exactly one chunk, so skip rayon's dispatch overhead for it.
+    if t < 2 {
+        if t == 1 {
+            norm_row(x, &mut out);
+        }
+        return out;
     }
+    let rows_per_chunk = rows_per_chunk(t);
+    out.par_chunks_mut(rows_per_chunk * d).enumerate().for_each(|(c, out_chunk)| {
+        let row0 = c * rows_per_chunk;
+        for (ri, out_row) in out_chunk.chunks_mut(d).enumerate() {
+            norm_row(&x[(row0 + ri) * d..(row0 + ri + 1) * d], out_row);
+        }
+    });
     out
+}
+
+/// `dst[i] += src[i]` for every `i` -- every forward pass's residual add
+/// (`x += attention-output`, `x += MLP-output`), each position's addition
+/// fully independent of every other, so unlike the row-wise kernels above
+/// this splits the whole flat buffer directly rather than by row: there's
+/// no per-row reduction here for a row boundary to matter to.
+pub fn add_in_place(dst: &mut [f32], src: &[f32]) {
+    debug_assert_eq!(dst.len(), src.len());
+    let threads = rayon::current_num_threads().max(1);
+    let chunk = (dst.len() / threads).max(MIN_ADD_CHUNK);
+    // Same reasoning as `rmsnorm`/`layernorm`/`add_bias`'s `t < 2` guard:
+    // once the floor above is at least as big as the whole buffer, this
+    // would still dispatch into rayon's parallel iterator machinery for
+    // exactly one resulting chunk -- scheduling overhead paid for zero
+    // parallelism. A single, unbatched row (`dst.len() == d`) hits this
+    // on every decode step, so it's worth skipping explicitly rather
+    // than trusting the chunk size alone to make it a no-op.
+    if chunk >= dst.len() {
+        for (a, b) in dst.iter_mut().zip(src) {
+            *a += b;
+        }
+        return;
+    }
+    dst.par_chunks_mut(chunk).zip(src.par_chunks(chunk)).for_each(|(d, s)| {
+        for (a, b) in d.iter_mut().zip(s) {
+            *a += b;
+        }
+    });
 }
 
 /// Softmax in place, with max subtraction for numerical stability.
@@ -351,15 +433,31 @@ pub fn gelu(x: f32) -> f32 {
 /// about how it's called).
 pub fn rmsnorm(x: &[f32], t: usize, d: usize, weight: &[f32], eps: f32, unit_offset: bool) -> Vec<f32> {
     let mut out = vec![0f32; x.len()];
-    for i in 0..t {
-        let row = &x[i * d..(i + 1) * d];
+    let norm_row = |row: &[f32], out_row: &mut [f32]| {
         let mean_sq = row.iter().map(|v| v * v).sum::<f32>() / d as f32;
         let inv = 1.0 / (mean_sq + eps).sqrt();
         for k in 0..d {
             let w = if unit_offset { 1.0 + weight[k] } else { weight[k] };
-            out[i * d + k] = row[k] * inv * w;
+            out_row[k] = row[k] * inv * w;
         }
+    };
+    // See `add_bias`'s identical `t < 2` guard: a single row is always
+    // exactly one chunk, so skip rayon's dispatch overhead for it -- the
+    // common case for a plain, unbatched decode step, called ~4x/layer
+    // (`ln1`, `ln2`, Q-norm, K-norm), so that overhead isn't negligible.
+    if t < 2 {
+        if t == 1 {
+            norm_row(x, &mut out);
+        }
+        return out;
     }
+    let rows_per_chunk = rows_per_chunk(t);
+    out.par_chunks_mut(rows_per_chunk * d).enumerate().for_each(|(c, out_chunk)| {
+        let row0 = c * rows_per_chunk;
+        for (ri, out_row) in out_chunk.chunks_mut(d).enumerate() {
+            norm_row(&x[(row0 + ri) * d..(row0 + ri + 1) * d], out_row);
+        }
+    });
     out
 }
 

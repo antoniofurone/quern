@@ -651,14 +651,13 @@ together in time get merged into one batched `forward_batch` call
 instead of each running its own separate forward pass — confirmed to
 produce byte-identical output either way (see
 `docs/benchmarks/continuous-batching.md`), but **measured slower than
-plain `--max-concurrent` on CPU**, not faster, for a small dense model:
-the matmul calls do get cheaper (fewer, bigger calls), but every other
-per-layer operation (`rmsnorm`, residual/bias adds — see `ops.rs`) isn't
-rayon-parallel the way matmul is, so centralizing N requests' worth of
-that work onto one coordinator thread costs more than batching saves.
-Root-caused, not just observed, and tracked as its own follow-up (issue
-#88) — until that lands, `--continuous-batching` is opt-in, default off,
-and this README isn't recommending it. Without it, measured directly on
+plain `--max-concurrent` on CPU**, not faster, for a small dense model.
+Issue #88 parallelized the one concretely-identified inefficiency
+(`rmsnorm`/residual/bias adds weren't rayon-parallel the way matmul
+is) and confirmed it wasn't the real cause: the gap barely moved. The
+actual bottleneck is still open (issue #90) — until it's found,
+`--continuous-batching` is opt-in, default off, and this README isn't
+recommending it. Without it, measured directly on
 `Qwen3-0.6B`/`--threads 2`: 3 requests one at a time
 (`--max-concurrent 1`) took ~14.2s total (~4.3–5.4s each, full CPU share);
 the same 3 requests with `--max-concurrent 3` all finished within ~10.9s
@@ -758,13 +757,13 @@ dense and MoE alike) has also landed and been measured, with a genuine,
 useful negative result: it's *correct* (byte-identical output to
 running each sequence unbatched, see
 `docs/benchmarks/continuous-batching.md`) but currently *slower* than
-plain concurrent-but-unbatched serving on CPU for a small dense model —
-root-caused to `ops.rs`'s elementwise kernels (`rmsnorm`, residual/bias
-adds) not being parallel the way `matmul`/`matmul_wt` already are, so
-centralizing several requests' decode steps onto one coordinator thread
-costs more than the merged matmul calls save. That's now its own
-tracked follow-up (issue #88); until it lands, `--continuous-batching`
-stays opt-in, default off. What's still genuinely ahead: prefix/prompt
+plain concurrent-but-unbatched serving on CPU for a small dense model.
+The first identified suspect — `ops.rs`'s elementwise kernels
+(`rmsnorm`, residual/bias adds) not being parallel the way
+`matmul`/`matmul_wt` already are — was fixed in issue #88, and
+confirmed, by re-measuring rather than assuming, *not* to be the real
+cause: the gap barely moved. The actual bottleneck is still open,
+tracked as issue #90. What's still genuinely ahead: prefix/prompt
 caching across requests (issue #21). A scripted
 correctness/behavior test battery for qualifying any of this on real
 checkpoints and rented/company hardware, not just one-off manual runs, is

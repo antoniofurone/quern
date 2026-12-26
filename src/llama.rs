@@ -48,7 +48,7 @@
 use crate::bpe::Bpe;
 use crate::hw;
 use crate::json;
-use crate::ops::{apply_rope, causal_gqa_attention, matmul_wt, rmsnorm, silu, RopeScaling};
+use crate::ops::{add_in_place, apply_rope, causal_gqa_attention, matmul_wt, rmsnorm, silu, RopeScaling};
 use crate::safetensors::ModelWeights;
 use std::fs;
 
@@ -256,9 +256,7 @@ impl LlamaModel {
             let att = causal_gqa_attention(&q, &lc.k, &lc.v, tn, heads, kv_heads, hd, start_pos);
             let o_w = self.tensor(&layer.o_w);
             let proj = matmul_wt(&att, &o_w, tn, q_dim, d);
-            for i in 0..tn * d {
-                x[i] += proj[i];
-            }
+            add_in_place(&mut x, &proj);
 
             // MLP block (pre-norm + residual): SwiGLU, silu(gate) * up.
             let ln2_w = self.tensor(&layer.ln2_w);
@@ -275,9 +273,7 @@ impl LlamaModel {
             let fuse: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| g * u).collect();
             let down_w = self.tensor(&layer.down_w);
             let down = matmul_wt(&fuse, &down_w, tn, ff, d);
-            for i in 0..tn * d {
-                x[i] += down[i];
-            }
+            add_in_place(&mut x, &down);
         }
 
         let norm_w = self.tensor("model.norm.weight");
