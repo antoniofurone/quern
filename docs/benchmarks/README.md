@@ -189,21 +189,25 @@ exactly this distinction).
   enough that this fix's effect is implied by those numbers rather
   than needing a fresh cloud run to re-confirm from scratch.
 - `bf16-native-gpu-gemm.md` — issue #111's fix: a BF16-on-disk weight is
-  now uploaded to the GPU as its raw 16-bit pattern and run through
-  cuBLAS's mixed-precision `gemmEx` directly (weight in `CUDA_R_16BF`,
-  activation/output in `CUDA_R_32F`, accumulation in `f32`), instead of
-  being widened to `f32` on the host first — for the ~38% of calls that
-  are a genuine GPU cache miss, the complement of #106's own ~62%
-  cache-hit fix. Also halves that weight's VRAM footprint once cached.
-  **Built and locally verified** (5 new tests, the full real-model
-  battery, clippy restored to the same 18-warning baseline after fixing
-  two new lints and one real `large_enum_variant` regression this
-  change's own larger `GpuMatmul` struct caused). Scoped to the
+  uploaded to the GPU as its raw 16-bit pattern (halving that weight's
+  VRAM footprint once cached), widened to `f32` with a tiny CUDA kernel
+  compiled at runtime via `nvrtc` and run **on the device itself**, then
+  fed through the same `f32` `cublasGemm` call the rest of this module
+  already uses — for the ~38% of calls that are a genuine GPU cache
+  miss, the complement of #106's own ~62% cache-hit fix. **The first
+  attempt (raw `cublasGemmEx` FFI with a mixed BF16/F32 operand pair)
+  was run on real hardware and failed outright**
+  (`CUBLAS_STATUS_NOT_SUPPORTED` on every call, cascading to a VRAM/OOM
+  pressure the user spotted on the RunPod console) — cuBLAS's own
+  BF16 support requires both input operands to share the type, which
+  research confirmed from multiple independent sources. The device-side
+  widening kernel above is the fix that followed from that finding; it
+  has been **built and locally verified** (1 new GPU-only test beyond
+  the pre-existing three, clippy confirmed unchanged from `main`'s own
+  current baseline) but not yet run on real hardware. Scoped to the
   single-call GPU path only (q/k/v/o, router, `lm_head`, `swiglu`'s
   three calls) — the batched MoE expert-matmul path is split off into
-  issue #116, since that path's own mixed-precision cuBLAS entry point
-  isn't yet confirmed available the way this issue's was. Real-hardware
-  verification (RunPod) still pending.
+  issue #116. Real-hardware verification (RunPod) still pending.
 - `raw/` — the unedited log output `run_gpu_qualification.sh` downloads
   from each run, one file per run, timestamped and tagged by provider in
   the name (`-runpod-`, or `-gcp-`/untagged for the two kept for future

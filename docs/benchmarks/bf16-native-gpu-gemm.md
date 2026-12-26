@@ -1,4 +1,4 @@
-# Issue #111: upload raw BF16 weights to the GPU and run cuBLAS's native BF16 GEMM
+# Issue #111: upload raw BF16 weights to the GPU, converting to F32 on the device
 
 Follow-up to #103/#106: #106 made the host-RAM BF16->F32 decode
 conditional on an actual GPU cache *miss*, but a miss still has to pay
@@ -15,39 +15,132 @@ interacts directly with #84/#96/#97's own VRAM-saturation finding
 budget stored as F32 — storing them as BF16 instead roughly doubles
 how many fit before eviction pressure kicks in).
 
-## Why `cudarc`'s safe `Gemm<half::bf16>` trait couldn't be reused
+## First attempt: raw `cublasGemmEx` FFI with mixed Atype/Btype — failed on real hardware
 
-Direct inspection of `cudarc` 0.19.10's own source
-(`cublas/safe/gemm.rs`), not assumed: `impl Gemm<half::bf16> for
-CudaBlas`'s `gemm`/`gemm_strided_batched` constrain *every* operand —
-weight, activation, and output — to the same type, `half::bf16`. Using
-it as-is would force this project's activations and outputs to lose
-precision too, not just the weight's own storage — a real regression
-beyond today's behavior, where every actual computation stays `f32`
-throughout and only the weight's on-disk encoding is lossy.
+The first version of this fix tried to avoid `cudarc`'s safe
+`Gemm<half::bf16>` trait (which constrains *every* operand — weight,
+activation, output — to `half::bf16`, a real precision regression this
+project doesn't have today) by calling the raw `cublasGemmEx` FFI
+directly (`cudarc::cublas::result::gemm_ex`) with a separate
+`cudaDataType` tag per operand: `CUDA_R_16BF` for the weight,
+`CUDA_R_32F` for the activation and output, `computeType =
+CUBLAS_COMPUTE_32F`. This compiled cleanly and passed every local
+unit test (this dev machine has no CUDA device, so those tests all
+skip gracefully rather than actually exercising the call) — but
+**failed outright on real hardware**.
 
-The raw `cublasGemmEx` FFI (`cudarc::cublas::result::gemm_ex`, same
-"bypass the safe wrapper's type constraints via raw FFI" move this
-project's own `matmul_wt_batched_cached` already makes for
-`cublasSgemmBatched`, issue #101) takes a separate `cudaDataType` tag
-per operand instead — confirmed directly in `cublas/result.rs`'s own
-signature. Only the weight's own tag (`CUDA_R_16BF`) changes;
-activation and output stay `CUDA_R_32F`, and `computeType =
-CUBLAS_COMPUTE_32F` keeps accumulation in `f32` regardless — also
-confirmed directly in `cudarc`'s source, not assumed: every one of its
-`half::f16`/`half::bf16` `Gemm` impls passes that same compute type
-through to cuBLAS internally, so this project's new raw-FFI call isn't
-asking cuBLAS to do anything the safe wrapper doesn't already trust it
-to do correctly, just with a different mix of input/output types than
-that wrapper's own type signature allows expressing.
+A RunPod run (RTX 4090, CUDA 13.2, driver 595.112.13) against
+`Qwen3-30B-A3B` completed with exit code 0 and a superficially
+plausible-looking summary table, but grepping the raw log's own
+warning-level lines (prompted by the user noticing the RunPod
+console's VRAM usage sitting at 98%, which didn't match what the
+summary implied) told a different story —
+`docs/benchmarks/raw/qwen3-moe-profile-single-token-decode-runpod-Qwen3-30B-A3B-20261226T144233Z.log`:
 
-This also avoids needing `cudarc`'s `"f16"` Cargo feature (which gates
-`half::bf16`'s own `DeviceRepr` impl, and isn't enabled in this
-project's `Cargo.toml`) at all: cuBLAS only cares about the raw device
-address and the `cudaDataType` enum tag at this FFI level, not Rust's
-own type system, so a plain `u16` buffer (always `DeviceRepr`-eligible,
-no feature gate, no new dependency) carries BF16's bit pattern exactly
-as well as a `half::bf16` buffer would.
+- **24,332** occurrences of `"GPU bf16 matmul failed for this call;
+  falling back to the CPU"`, `error: "cuBLAS gemmEx (bf16 weight)
+  failed: CublasError(CUBLAS_STATUS_NOT_SUPPORTED)"` — **every single**
+  BF16 `gemmEx` call this run attempted failed with this status.
+- **7,203** occurrences of `CUDA_ERROR_OUT_OF_MEMORY` on the new BF16
+  cache's own uploads, plus **880** more on the pre-existing, untouched
+  batched F32 MoE path — the VRAM pressure the user had actually
+  spotted on the console: every failed BF16 call still attempted its
+  upload before failing at the GEMM step, and the resulting
+  continuous-retry pattern wasn't being contained by the live shared
+  budget the way a genuinely successful path's steady-state cache would be.
+- A real, independent design flaw, found alongside the above: on a
+  BF16 GPU call failure, `Matmul::matmul_wt_cached_bf16_or_f32` fell
+  straight through to the **CPU**, skipping the perfectly-working GPU
+  `f32` path entirely — explaining why the run's per-category RAM-miss
+  counts for `attn`/`router` matched the old, pre-#106 numbers almost
+  exactly rather than showing any improvement.
+
+**Root cause, confirmed by research, not just this one failure**:
+cuBLAS's `cublasGemmEx` has no entry point that accepts one BF16
+operand and one `f32` operand in the same call. Multiple independent
+sources converge on the same rule — a cuBLAS 12.1.1 documentation
+snippet and the `oneMath` project's own `cublasGemmEx`-based BF16 GEMM
+implementation both describe the supported BF16 pattern as requiring
+**both** `Atype` and `Btype` to be `CUDA_R_16BF` together; only the
+output's own type (`Ctype`) is free to differ (`CUDA_R_16BF` or
+`CUDA_R_32F`). A NVIDIA developer-forum thread independently confirms
+the *mechanism*: cuBLAS validates every call against a fixed table of
+supported type combinations and returns exactly
+`CUBLAS_STATUS_NOT_SUPPORTED` for one that isn't in it — matching this
+run's own error precisely. (The research couldn't retrieve the
+authoritative table's literal text — NVIDIA's HTML cuBLAS docs
+truncate before that section, and the PDF uses a stream encoding this
+project's own stdlib-only extractor couldn't fully decompress without
+installing a system package, deliberately not done — but multiple
+independent sources agreeing on the same specific rule, plus the
+exact error this project's own run produced, is corroborating evidence
+treated as reliable here.) Using A=B=BF16 would have reopened exactly
+the activation-precision regression this issue exists to avoid, so
+that combination was not pursued.
+
+## The fix that actually works: widen BF16 to F32 on the device itself
+
+Instead of asking cuBLAS to accept a BF16 weight operand directly,
+this keeps the raw BF16 upload (same VRAM-footprint benefit as
+before) but widens it to `f32` with a tiny CUDA kernel running *on
+the GPU*, into a scratch buffer, then runs the exact same `f32`
+`cublasGemm` call [`GpuMatmul::matmul_wt_cached`] already makes — no
+new cuBLAS entry point, no new type-combination risk.
+
+BF16->F32 widening needs no CUDA Math API call and no `cuda_bf16.h`
+include at all: BF16 is exactly F32 with its mantissa's low 16 bits
+truncated (same sign+exponent layout, no rebias), so the whole kernel
+is one bit-shift and one reinterpret-as-float:
+
+```c
+extern "C" __global__ void bf16_bits_to_f32(float *out, const unsigned short *inp, size_t numel) {
+    size_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < numel) {
+        out[i] = __uint_as_float(((unsigned int)inp[i]) << 16);
+    }
+}
+```
+
+Compiled once, lazily, at [`GpuMatmul::new`] time via `cudarc`'s
+`nvrtc` feature (NVIDIA's runtime CUDA-C compiler) — not shipped as a
+prebuilt `.ptx`/`.cubin`, so this project's own build doesn't need a
+CUDA toolchain at *build* time any more than it already does for
+`cublas`/`driver`. Confirmed directly in `cudarc`'s own `build.rs` and
+`src/nvrtc/sys/mod.rs`: `nvrtc`'s own native library is `dlopen`'d
+lazily under the `dynamic-loading` feature this project already uses
+for `libcuda.so`/`libcublas.so`, not linked at build time (the
+`-lnvrtc` link directive in `cudarc`'s `build.rs` only fires under its
+separate `"dynamic-linking"` feature, which this project doesn't
+enable) — confirmed by `cargo build --features gpu` still succeeding
+cleanly on this project's own no-CUDA-installed dev machine after
+adding `"nvrtc"` to `Cargo.toml`'s feature list.
+
+Tolerated, not required, to fail at `GpuMatmul::new` time: a machine
+with a working CUDA *driver* but no CUDA *toolkit* installed (`nvrtc`
+ships with the toolkit, not the driver) is a real, separate
+possibility from "no GPU at all" — on that failure, a warning is
+logged once and [`GpuMatmul::bf16_to_f32`] stays `None`, degrading
+every BF16-on-disk tensor straight to [`GpuMatmul::matmul_wt_cached`]'s
+own `f32` path (a host-side decode on a miss, same as before #111
+existed) rather than losing GPU offload entirely over a feature this
+narrow.
+
+The scratch `f32` buffer this produces is **never cached** (unlike
+`weight_cache`'s own entries): it's re-widened on every call, even a
+repeat one against the same tensor — trading a cheap, trivially
+parallel kernel launch (memory-bound, no real compute) for keeping
+`weight_cache_bf16`'s own resident footprint at half of an equivalent
+`f32` cache entry. The conversion kernel launch and the `f32` GEMM
+call both go through the same CUDA stream, so no explicit
+`synchronize()` is needed between them — CUDA's own in-order-per-stream
+guarantee means the GEMM never starts reading the scratch buffer
+before the kernel finishes writing it.
+
+The fallback-hierarchy flaw found above was fixed alongside this:
+`Matmul::matmul_wt_cached_bf16_or_f32` now tries the GPU `f32` path
+before giving up on the GPU entirely, whether the BF16 attempt was
+never tried (an F32-on-disk tensor) or was tried and failed (`nvrtc`
+unavailable, or any other device-side error).
 
 ## The VRAM-budget question this raised, and how it was resolved
 
@@ -85,15 +178,20 @@ and therefore no deadlock risk regardless of which cache misses first.
   `f32` decode at all, so there's nothing of that cache's own shape to
   hit or miss.
 - `GpuMatmul`: a second cache, `weight_cache_bf16: Mutex<BoundedCache<String,
-  Arc<CudaSlice<u16>>>>`, and `matmul_wt_bf16_cached` — same
-  caching/eviction contract as `matmul_wt_cached`, just for raw BF16
-  uploads and a `cublasGemmEx`-based GEMM instead of `matmul_wt_cached`'s
-  `cublasSgemm`.
+  Arc<CudaSlice<u16>>>>`, a `bf16_to_f32: Option<CudaFunction>` (the
+  compiled widening kernel, `None` if `nvrtc` wasn't available on this
+  machine), and `matmul_wt_bf16_cached` — same caching/eviction
+  contract as `matmul_wt_cached` for the upload itself, plus a
+  never-cached `f32` scratch buffer the kernel widens into before the
+  same `cublasSgemm` call `matmul_wt_cached` already makes.
 - `Matmul::matmul_wt_cached_bf16_or_f32`: the one place this decision
   gets made, instead of duplicating it at every call site. `bf16_w` is
   only ever consulted when a GPU is actually active; on the CPU path
   (no `gpu` feature, no device, `use_gpu = false`) it's never called at
-  all, since the CPU has no BF16 GEMM to route it to.
+  all, since the CPU has no BF16 GEMM to route it to. Falls through to
+  the GPU `f32` path (not straight to the CPU) whenever the BF16
+  attempt wasn't made or itself failed — the fallback-hierarchy fix
+  described above.
 - `qwen3.rs`: every single-call GPU-feeding site switched to this new
   method — the q/k/v/o projections, the router, `lm_head`, and
   `swiglu`'s three calls (gate/up/down). **Deliberately not** the
@@ -116,60 +214,60 @@ and therefore no deadlock risk regardless of which cache misses first.
 
 ## Verification
 
-- `cargo build` / `--features gpu`: clean.
-- `cargo test --bin quern`: 143/143 (up from 138) — two new
-  `cache.rs` tests (`used_bytes_tracks_insertions_and_evictions`,
-  `set_budget_bytes_only_takes_effect_on_the_next_insert`) and three
-  new `safetensors.rs` tests (`get_bf16_bits_returns_the_raw_bit_pattern_undecoded`,
-  `get_bf16_bits_returns_none_for_an_f32_tensor`,
-  `model_weights_get_bf16_bits_bypasses_the_ram_cache_entirely`).
-- `cargo test --bin quern --features gpu`: 149/149 (up from 141) — the
-  five tests above, plus three GPU-only tests (skip gracefully, this
-  dev machine has no CUDA device):
-  `matmul_wt_bf16_cached_matches_cpu_reference_computed_from_the_same_truncated_weights`
-  (the CPU reference here deliberately uses the *already-BF16-truncated*
-  weight values widened back to `f32`, not the original full-precision
-  ones — this checks that the mixed-precision `gemmEx` call itself is
-  correct, not that BF16 storage loses no information, which it does,
-  by design, same as every other BF16 tensor this project loads),
-  `matmul_wt_bf16_cached_skips_the_closure_entirely_on_a_cache_hit`
-  (mirrors #106's own test, for the new path), and
-  `f32_and_bf16_weight_caches_share_one_live_vram_budget` (confirms
-  the wiring itself — an upload on either cache is visible to the
-  other's own budget computation via real `used_bytes()`, not two
-  caches that only ever look at their own; real eviction-under-pressure
-  needs a model large enough to actually saturate a real device, so
-  that's left to a real-hardware run, same as #96/#97's own original
-  validation).
-- `cargo clippy --all-targets` (both configs): new code introduced two
-  warnings not in the established 18-warning baseline (a `chunks_exact`
-  lint in the new `get_bf16_bits`, and a `too_many_arguments` lint on
-  the new 8-parameter `matmul_wt_cached_bf16_or_f32`) — the first fixed
-  directly (`as_chunks::<2>()`, same mechanical rewrite #112 already
-  applied to the pre-existing occurrences in `decode_bytes`), the
-  second suppressed with `#[allow(clippy::too_many_arguments)]` and an
-  explanatory comment (each parameter is its own distinct, meaningful
-  piece of this call, not a bag of loosely related values a struct
-  would make clearer). Also caught and fixed, mid-implementation, the
-  `large_enum_variant` regression on `generate.rs`'s `LoadedModel`
-  described above. Baseline restored to the same **18 warnings**,
-  confirmed under both configs, not just assumed unchanged.
+- `cargo build` / `--features gpu`: clean on this project's own
+  no-CUDA dev machine, confirming the `"nvrtc"` feature addition
+  really does stay build-anywhere under `"dynamic-loading"` as
+  expected, not just assumed from reading `cudarc`'s `build.rs`.
+- `cargo test --bin quern`: 143/143, unchanged by this rework (the
+  conversion-kernel work is entirely behind `#[cfg(feature = "gpu")]`).
+- `cargo test --bin quern --features gpu`: 150/150 (up from 149) — one
+  new GPU-only test,
+  `bf16_to_f32_kernel_is_available_and_widens_bit_patterns_correctly`,
+  which exercises `GpuMatmul::bf16_to_f32` directly (bypassing
+  `matmul_wt_bf16_cached` entirely) against a non-block-size-aligned
+  element count, and also confirms `GpuMatmul::new` actually compiled
+  the kernel rather than silently falling back to `None`. The two
+  pre-existing BF16 tests
+  (`matmul_wt_bf16_cached_matches_cpu_reference_computed_from_the_same_truncated_weights`,
+  `matmul_wt_bf16_cached_skips_the_closure_entirely_on_a_cache_hit`)
+  and `f32_and_bf16_weight_caches_share_one_live_vram_budget` needed no
+  logic changes, only updated wording (they'd referenced the removed
+  `gemmEx` call by name) — they already called the public
+  `matmul_wt_bf16_cached` method, whose external contract (same
+  inputs, same correctness, same cache behavior) didn't change, only
+  its internals. All GPU-only tests still skip gracefully on this
+  no-CUDA dev machine, same as before.
+- `cargo clippy --all-targets` (both configs): confirmed, by directly
+  comparing against `main`'s own current clippy output (not assumed
+  unchanged), that this rework introduces no new warnings beyond what
+  was already on this branch — both `main` and this branch currently
+  report the identical shape (`generated 8 warnings` for the `bin`
+  target, `generated 18 warnings (8 duplicates)` for the `test`
+  target), under both configs.
 - `cargo build --release` + the full real-model battery (`--ignored
-  --test-threads=1`): 7/7, including
-  `moe_single_token_matches_grouped_dispatch_at_batch_size_one` — this
-  issue's call-site changes run on every real downloaded checkpoint
-  this battery exercises, not just the new GPU-only unit tests.
+  --test-threads=1`): 8/8, including
+  `moe_single_token_matches_grouped_dispatch_at_batch_size_one` and
+  `moe_single_token_batched_gpu_matches_cpu` — both exercise
+  `qwen3.rs`'s call sites this issue changed, on every real downloaded
+  checkpoint this battery uses, not just the GPU-only unit tests.
 
 ## Real-hardware verification
 
-Pending — the issue's own text explicitly calls for this (precision,
-transfer time, VRAM occupancy at real checkpoint scale), and this kind
-of change (a new raw-FFI cuBLAS call path, a new cache, a live shared
-budget) is exactly the category this project has consistently verified
-on real GPU hardware before closing, not just locally. A RunPod run
-against `Qwen3-30B-A3B` would confirm: correctness (generated text
-identical to the F32-only path, same prompt/seed), the actual
-cache-miss rate this path now avoids decoding for (expected close to
-#103's own measured 38%, the complement of its 62% GPU-hit rate), and
+The first attempt above (raw `cublasGemmEx` FFI) *was* run on real
+hardware and is exactly what surfaced the `CUBLAS_STATUS_NOT_SUPPORTED`
+failure this document now explains — so "real-hardware verification"
+for *that* approach is done, and conclusively negative. The rework
+(device-side widening kernel) has not yet been run on real hardware —
+only locally, where every GPU-only test (including the new kernel
+correctness test) skips gracefully for lack of a CUDA device. A RunPod
+run against `Qwen3-30B-A3B`, repeating the same scenario as the first
+attempt's own run, would confirm: the BF16 `gemmEx` failure and its
+OOM/VRAM-pressure cascade are genuinely gone (zero `CUBLAS_STATUS_NOT_SUPPORTED`
+and zero BF16-cache-related `CUDA_ERROR_OUT_OF_MEMORY` in the log,
+where the first attempt had 24,332 and 7,203 respectively), correctness
+(generated text identical to the `f32`-only path, same prompt/seed),
+the actual cache-miss rate this path now avoids a *host* decode for
+(expected close to #103's own measured 38%, the complement of its 62%
+GPU-hit rate — now paid for by a GPU-side kernel launch instead), and
 whether the per-tensor VRAM reduction measurably changes eviction
 pressure against the same scenario #84 first found saturating.

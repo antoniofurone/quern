@@ -94,17 +94,68 @@
 //! `cudarc::cublas::sys::cublasSgemmBatched` binding instead, same
 //! `unsafe`-with-a-safety-comment posture `matmul_wt`/`matmul_wt_cached`
 //! already use for their own single-call `gemm`.
+//!
+//! [`GpuMatmul::matmul_wt_bf16_cached`] (issue #111) targets a different
+//! cost than any of the above: on a *miss* against [`GpuMatmul::weight_cache`]
+//! (not #106's own target, a *hit*), the pre-#111 path still had to widen
+//! a BF16-on-disk tensor to `f32` on the host (`SafeTensors::get_f32_view`)
+//! before uploading it -- real CPU decode time, confirmed in
+//! `docs/benchmarks/single-request-gpu-decode-profile.md`. The first
+//! version of this fix tried to avoid that decode by uploading the raw
+//! BF16 bit pattern as-is and asking cuBLAS's raw `cublasGemmEx` FFI to
+//! run the GEMM directly against a BF16 weight operand alongside `f32`
+//! activation/output operands (an asymmetric `Atype`/`Btype` combination).
+//! **That failed on real hardware** (`docs/benchmarks/raw/qwen3-moe-profile-single-token-decode-runpod-Qwen3-30B-A3B-20261226T144233Z.log`,
+//! 24,332 occurrences of `CUBLAS_STATUS_NOT_SUPPORTED`) -- confirmed
+//! afterwards, from NVIDIA's own cuBLAS documentation and a real-world
+//! `cublasGemmEx` implementation (the `oneMath` project's own BF16 GEMM
+//! support), that cuBLAS's supported BF16 combinations always require
+//! **both** `Atype` and `Btype` to be `CUDA_R_16BF` together; only the
+//! output's own type is free to differ. There is no cuBLAS entry point
+//! this project found that accepts one BF16 operand and one `f32`
+//! operand in the same GEMM call.
+//!
+//! The fix that actually works: still upload the raw BF16 bits as-is
+//! (keeping the VRAM-footprint benefit -- half the bytes of the
+//! equivalent `f32` upload, directly easing the eviction pressure
+//! [`GpuMatmul::weight_cache`]'s own doc comment above describes), but
+//! widen them to `f32` with a tiny CUDA kernel running *on the device*
+//! instead of on the host, then run the ordinary, already-working `f32`
+//! `cublasGemm` against that widened buffer -- the exact same GEMM call
+//! [`GpuMatmul::matmul_wt_cached`] already makes, just fed a
+//! device-side-converted weight instead of a cache-resident one.
+//! BF16->F32 widening is a pure bit-shift (`f32_bits = u32(bf16_bits) <<
+//! 16`, since BF16 is exactly F32's sign+exponent with a truncated
+//! mantissa -- no exponent rebias, no special-case handling, unlike
+//! FP16<->F32 conversion), so the kernel needs no `cuda_bf16.h` include
+//! and no CUDA Math API call, just one shift and one reinterpret-as-float
+//! (`__uint_as_float`, a CUDA built-in, not a library call) per element.
+//! Compiled once, at [`GpuMatmul::new`] time, via `cudarc`'s `nvrtc`
+//! feature (NVIDIA's runtime CUDA-C compiler) rather than shipped as a
+//! prebuilt `.ptx`/`.cubin` file, so this project doesn't need a CUDA
+//! toolchain at *this* project's own build time, only (like every other
+//! GPU feature here) at whatever machine actually runs it with a real
+//! device -- confirmed directly in `cudarc`'s own `build.rs` and
+//! `src/nvrtc/sys/mod.rs` that `nvrtc`'s own native library is `dlopen`'d
+//! lazily under the `dynamic-loading` feature this project already uses
+//! for `libcuda.so`/`libcublas.so`, not linked at build time, so adding
+//! it doesn't reopen the no-CUDA-build-machine property described above.
+//! `nvrtc`'s own compile/load/lookup is tolerated, not required, to fail
+//! at startup: a machine with a working CUDA *driver* but no CUDA
+//! *toolkit* installed (nvrtc ships with the toolkit, not the driver) is
+//! a real, separate possibility from "no GPU at all" -- on that failure,
+//! [`GpuMatmul::new`] logs a warning and leaves
+//! [`GpuMatmul::bf16_to_f32`] `None`, which degrades a BF16-on-disk
+//! tensor straight to [`GpuMatmul::matmul_wt_cached`]'s own `f32` path
+//! (a host-side decode on a miss, same as before #111 existed) rather
+//! than losing GPU offload entirely over a feature this narrow.
 
 #[cfg(feature = "gpu")]
-use cudarc::cublas::result::gemm_ex;
-#[cfg(feature = "gpu")]
-use cudarc::cublas::sys::{cublasComputeType_t, cublasGemmAlgo_t, cublasOperation_t, cublasSgemmBatched, cudaDataType};
+use cudarc::cublas::sys::{cublasOperation_t, cublasSgemmBatched};
 #[cfg(feature = "gpu")]
 use cudarc::cublas::{CudaBlas, Gemm, GemmConfig};
 #[cfg(feature = "gpu")]
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream, DevicePtr, DevicePtrMut};
-#[cfg(feature = "gpu")]
-use std::ffi::c_void;
+use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, DevicePtrMut, LaunchConfig, PushKernelArg};
 #[cfg(feature = "gpu")]
 use std::sync::{Arc, Mutex};
 
@@ -120,6 +171,26 @@ use crate::cache::BoundedCache;
 /// every call, plus margin for concurrent requests under
 /// `--continuous-batching`.
 pub const DEFAULT_MAX_VRAM_PCT: u8 = 80;
+
+/// Source for the BF16->F32 device-side widening kernel compiled in
+/// [`GpuMatmul::new`] (issue #111, see this module's own doc comment for
+/// why this exists and why it's a kernel instead of a `cublasGemmEx`
+/// type-tag change). No `#include` of any kind: BF16->F32 widening is
+/// exactly `f32_bits = u32(bf16_bits) << 16` (BF16 and F32 share the same
+/// sign+exponent layout; BF16 is simply F32 with its mantissa's low 16
+/// bits truncated), and `__uint_as_float` is a CUDA built-in, not a
+/// library function -- so this needs neither `cuda_bf16.h` nor any CUDA
+/// Math API call, which keeps `nvrtc`'s own compile step fast and
+/// dependency-free.
+#[cfg(feature = "gpu")]
+const BF16_BITS_TO_F32_KERNEL_SRC: &str = r#"
+extern "C" __global__ void bf16_bits_to_f32(float *out, const unsigned short *inp, size_t numel) {
+    size_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < numel) {
+        out[i] = __uint_as_float(((unsigned int)inp[i]) << 16);
+    }
+}
+"#;
 
 /// Whether a CUDA device is actually available and could be initialized --
 /// not just "some NVIDIA driver file exists" the way `hw::gpu_summary`'s
@@ -262,13 +333,19 @@ impl Matmul {
     /// it's never consulted at all, since the CPU has no BF16 GEMM to
     /// route it to -- `f32_w` runs exactly as this method's pre-#111
     /// `f32`-only shape already did, same result either way. On the GPU
-    /// path, `bf16_w()` returning `Some`
-    /// routes this call through [`GpuMatmul::matmul_wt_bf16_cached`]'s
-    /// native BF16 upload/GEMM instead, skipping any F32 widening of
-    /// this weight on the host entirely; `None` (this tensor is F32 on
-    /// disk to begin with -- see `SafeTensors::get_bf16_bits`'s own doc
-    /// comment) falls through to the ordinary `f32_w`-based GPU path,
-    /// unchanged from before this issue.
+    /// path, `bf16_w()` returning `Some` tries
+    /// [`GpuMatmul::matmul_wt_bf16_cached`]'s native BF16 upload/device-side
+    /// widening first, skipping any F32 widening of this weight on the
+    /// *host* entirely; `None` (this tensor is F32 on disk to begin
+    /// with -- see `SafeTensors::get_bf16_bits`'s own doc comment), or a
+    /// `Some` whose GPU call itself errors (e.g. `nvrtc` unavailable on
+    /// this machine, see this module's own doc comment), both fall
+    /// through to the ordinary `f32_w`-based GPU path next -- not
+    /// straight to the CPU the way an earlier version of this method
+    /// did on a BF16 failure, which needlessly gave up a GPU that was
+    /// otherwise working fine, paying for a host-side BF16->F32 decode
+    /// instead (the same cost #106/#111 exist to avoid on the *common*
+    /// path, acceptable here only as this degraded path's own fallback).
     ///
     /// Calling `bf16_w()` eagerly here, before knowing whether `key`
     /// will turn out to be a cache hit or a miss, doesn't reopen #106's
@@ -294,13 +371,12 @@ impl Matmul {
             if let Some(bits) = bf16_w() {
                 match gpu.matmul_wt_bf16_cached(a, key, &|| &*bits, t, n, m) {
                     Ok(y) => return y,
-                    Err(e) => tracing::warn!(error = %e, "GPU bf16 matmul failed for this call; falling back to the CPU"),
+                    Err(e) => tracing::warn!(error = %e, "GPU bf16 matmul failed for this call; falling back to the GPU f32 path"),
                 }
-            } else {
-                match gpu.matmul_wt_cached(a, key, f32_w, t, n, m) {
-                    Ok(y) => return y,
-                    Err(e) => tracing::warn!(error = %e, "GPU matmul failed for this call; falling back to the CPU"),
-                }
+            }
+            match gpu.matmul_wt_cached(a, key, f32_w, t, n, m) {
+                Ok(y) => return y,
+                Err(e) => tracing::warn!(error = %e, "GPU matmul failed for this call; falling back to the CPU"),
             }
         }
         #[cfg(not(feature = "gpu"))]
@@ -359,11 +435,12 @@ impl Matmul {
         }
     }
 
-    /// Cumulative `(upload_ns, gemm_ns, dtoh_ns)` on the GPU path, or
-    /// `None` on the CPU path (issue #103) -- see `GpuMatmul::timing_stats`'s
-    /// own doc comment for what each phase covers and why it isn't a
-    /// clean 3-way split of "real" compute time.
-    pub fn gpu_timing_stats(&self) -> Option<(u64, u64, u64)> {
+    /// Cumulative `(upload_ns, gemm_ns, dtoh_ns, convert_ns)` on the GPU
+    /// path, or `None` on the CPU path (issue #103, `convert_ns` added
+    /// by #111) -- see `GpuMatmul::timing_stats`'s own doc comment for
+    /// what each phase covers and why it isn't a clean split of "real"
+    /// compute time.
+    pub fn gpu_timing_stats(&self) -> Option<(u64, u64, u64, u64)> {
         #[cfg(feature = "gpu")]
         {
             self.gpu.as_deref().map(GpuMatmul::timing_stats)
@@ -431,13 +508,32 @@ pub struct GpuMatmul {
     /// actual device compute time is folded into `dtoh_ns`, not
     /// `gemm_ns`, however misleading that split sounds from the names
     /// alone. Reported as measured, not relabeled to look cleaner than
-    /// it is. A call's own total minus these three is whatever's left
-    /// over -- cache lookup/bookkeeping, pointer-array construction for
-    /// the batched path, host-side `a`/`w` slice setup -- not timed
-    /// individually, since none of those involve the device at all.
+    /// it is. A call's own total minus these three (four, counting
+    /// `convert_ns` below) is whatever's left over -- cache
+    /// lookup/bookkeeping, pointer-array construction for the batched
+    /// path, host-side `a`/`w` slice setup -- not timed individually,
+    /// since none of those involve the device at all.
     upload_ns: std::sync::atomic::AtomicU64,
     gemm_ns: std::sync::atomic::AtomicU64,
     dtoh_ns: std::sync::atomic::AtomicU64,
+    /// Cumulative nanoseconds spent launching [`GpuMatmul::bf16_to_f32`]
+    /// (issue #111) -- `matmul_wt_bf16_cached`'s own extra phase beyond
+    /// `matmul_wt_cached`'s three above, zero on every call that never
+    /// touches a BF16-on-disk tensor. Same "launch overhead, not real
+    /// device time" caveat as `gemm_ns`'s own doc comment: the actual
+    /// widening happens asynchronously on the stream, folded into
+    /// `gemm_ns`'s own wait (the very next op on the same stream) rather
+    /// than counted here.
+    convert_ns: std::sync::atomic::AtomicU64,
+    /// Compiled once, lazily tolerant of failure, at construction time
+    /// (issue #111, see this module's own doc comment) -- `None` when
+    /// `nvrtc` itself, or compiling/loading/looking up this specific
+    /// kernel, didn't work on this machine (logged once, in
+    /// [`GpuMatmul::new`], not repeated per call): every BF16-on-disk
+    /// tensor then degrades to [`GpuMatmul::matmul_wt_cached`]'s own
+    /// `f32` path instead, a real GPU still being used, just without
+    /// this specific optimization.
+    bf16_to_f32: Option<CudaFunction>,
 }
 
 #[cfg(feature = "gpu")]
@@ -473,6 +569,23 @@ impl GpuMatmul {
             budget_mb = budget_bytes / 1_000_000,
             "GPU weight cache budget"
         );
+        // Tolerated, not propagated as this constructor's own `Err`
+        // (issue #111, see this module's own doc comment): a working
+        // CUDA driver (already confirmed above, or this function would
+        // already have returned) doesn't guarantee the CUDA *toolkit*
+        // nvrtc ships with is also installed -- degrading just this one
+        // optimization, rather than GPU offload entirely, over that gap.
+        let bf16_to_f32 = match cudarc::nvrtc::compile_ptx_with_opts(BF16_BITS_TO_F32_KERNEL_SRC, Default::default())
+            .map_err(|e| format!("nvrtc compile failed: {e:?}"))
+            .and_then(|ptx| ctx.load_module(ptx).map_err(|e| format!("module load failed: {e:?}")))
+            .and_then(|module| module.load_function("bf16_bits_to_f32").map_err(|e| format!("function lookup failed: {e:?}")))
+        {
+            Ok(f) => Some(f),
+            Err(e) => {
+                tracing::warn!(error = %e, "BF16->F32 GPU conversion kernel unavailable; BF16-on-disk weights will fall back to the host-decode GPU f32 path");
+                None
+            }
+        };
         Ok(Self {
             ctx,
             blas,
@@ -491,6 +604,8 @@ impl GpuMatmul {
             upload_ns: std::sync::atomic::AtomicU64::new(0),
             gemm_ns: std::sync::atomic::AtomicU64::new(0),
             dtoh_ns: std::sync::atomic::AtomicU64::new(0),
+            convert_ns: std::sync::atomic::AtomicU64::new(0),
+            bf16_to_f32,
         })
     }
 
@@ -504,12 +619,12 @@ impl GpuMatmul {
         (self.cache_hits.load(Relaxed), self.cache_misses.load(Relaxed), self.cache_miss_bytes.load(Relaxed))
     }
 
-    /// Cumulative `(upload_ns, gemm_ns, dtoh_ns)` since this `GpuMatmul`
-    /// was constructed (issue #103) -- see the fields' own doc comment
-    /// for what each covers.
-    pub fn timing_stats(&self) -> (u64, u64, u64) {
+    /// Cumulative `(upload_ns, gemm_ns, dtoh_ns, convert_ns)` since this
+    /// `GpuMatmul` was constructed (issue #103, `convert_ns` added by
+    /// #111) -- see the fields' own doc comment for what each covers.
+    pub fn timing_stats(&self) -> (u64, u64, u64, u64) {
         use std::sync::atomic::Ordering::Relaxed;
-        (self.upload_ns.load(Relaxed), self.gemm_ns.load(Relaxed), self.dtoh_ns.load(Relaxed))
+        (self.upload_ns.load(Relaxed), self.gemm_ns.load(Relaxed), self.dtoh_ns.load(Relaxed), self.convert_ns.load(Relaxed))
     }
 
     /// The byte budget `weight_cache` and `weight_cache_bf16` should
@@ -733,73 +848,77 @@ impl GpuMatmul {
     /// stay full `f32`, exactly as every other GEMM in this module:
     /// only the *weight*'s storage is BF16, not the computation.
     ///
-    /// cuBLAS's own `Gemm<half::bf16>` trait (`cudarc::cublas::safe`)
-    /// can't be reused here: it requires *every* operand -- weight,
-    /// activation, output -- to be the same type, `half::bf16`, which
+    /// cuBLAS itself has no entry point this project found that accepts
+    /// one BF16 operand and one `f32` operand in the same GEMM call --
+    /// see this module's own doc comment for the real-hardware failure
+    /// (`CUBLAS_STATUS_NOT_SUPPORTED`) and the documentation research
+    /// that explains it: `cublasGemmEx`'s BF16 support always requires
+    /// *both* `Atype` and `Btype` to be `CUDA_R_16BF` together, which
     /// would force `a`/`y` to lose precision too, a real regression this
     /// project's existing F32-throughout computation doesn't have today.
-    /// The raw `cublasGemmEx` FFI (`cudarc::cublas::result::gemm_ex`,
-    /// the same "bypass the safe wrapper's type constraints" move this
-    /// module's own `matmul_wt_batched_cached` already makes for
-    /// `cublasSgemmBatched`) takes a separate `cudaDataType` tag per
-    /// operand instead, so only the weight's own tag (`CUDA_R_16BF`)
-    /// changes; `a`/`y` stay `CUDA_R_32F`, and `computeType =
-    /// CUBLAS_COMPUTE_32F` keeps accumulation in `f32` regardless --
-    /// confirmed directly in `cudarc`'s own source, not assumed: every
-    /// one of its `half::f16`/`half::bf16` `Gemm` impls passes that same
-    /// compute type through to cuBLAS internally. This also avoids
-    /// needing `cudarc`'s "f16" feature (which gates `half::bf16`'s own
-    /// `DeviceRepr` impl, and isn't enabled in this project's
-    /// `Cargo.toml`) at all: cuBLAS only cares about the raw device
-    /// address and the `cudaDataType` enum tag at this FFI level, not
-    /// Rust's own type system, so a plain `u16` buffer (always
-    /// `DeviceRepr`-eligible, no feature gate) carries BF16's bit
-    /// pattern exactly as well as a `half::bf16` buffer would.
+    /// This widens the cached BF16 bits to `f32` with
+    /// [`GpuMatmul::bf16_to_f32`], a tiny kernel running on the device
+    /// itself, into a scratch buffer that's *never* cached (unlike
+    /// `weight_cache`'s own entries) -- re-widened on every call, even
+    /// a repeat one against the same `key`, trading a cheap, trivially
+    /// parallel bit-shift kernel launch for keeping this cache's own
+    /// footprint at half of `weight_cache`'s equivalent `f32` entries.
+    /// Returns `Err` immediately, without even uploading `w`, when
+    /// [`GpuMatmul::bf16_to_f32`] is `None` (`nvrtc` unavailable on this
+    /// machine) -- the caller's own fallback
+    /// ([`Matmul::matmul_wt_cached_bf16_or_f32`]) then retries via the
+    /// ordinary `f32` path instead.
     pub fn matmul_wt_bf16_cached<W: std::ops::Deref<Target = [u16]>>(&self, a: &[f32], key: &str, w: &dyn Fn() -> W, t: usize, n: usize, m: usize) -> Result<Vec<f32>, String> {
+        let Some(bf16_to_f32) = &self.bf16_to_f32 else {
+            return Err("BF16->F32 GPU conversion kernel unavailable (nvrtc)".to_string());
+        };
         let stream = self.ctx.default_stream();
         let w_dev = self.cached_upload_bf16(&stream, key, w)?;
+        let numel = m * n;
+        let mut w_f32 = stream.alloc_zeros::<f32>(numel).map_err(|e| format!("device alloc (bf16->f32 scratch) failed: {e:?}"))?;
+        let convert_start = std::time::Instant::now();
+        // Safety: `numel` is exactly `w_dev`'s own element count (fixed
+        // by whichever call first populated this cache entry, using
+        // this same `n`/`m` -- a tensor's own shape never changes
+        // between calls), and `w_f32` was just allocated to that same
+        // `numel`, so the kernel's own bounds check (`i < numel`) never
+        // reads or writes past either buffer.
+        unsafe {
+            stream
+                .launch_builder(bf16_to_f32)
+                .arg(&mut w_f32)
+                .arg(&*w_dev)
+                .arg(&numel)
+                .launch(LaunchConfig::for_num_elems(numel as u32))
+        }
+        .map_err(|e| format!("BF16->F32 conversion kernel launch failed: {e:?}"))?;
+        self.convert_ns.fetch_add(convert_start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+
         let a_dev = stream.clone_htod(a).map_err(|e| format!("host->device copy (a) failed: {e:?}"))?;
         let mut y_dev = stream.alloc_zeros::<f32>(t * m).map_err(|e| format!("device alloc failed: {e:?}"))?;
-        let alpha: f32 = 1.0;
-        let beta: f32 = 0.0;
-        let gemm_start = std::time::Instant::now();
-        // Safety: same dimension/stride justification as `matmul_wt`'s
-        // own safety comment -- `m`/`n`/`t` below are derived entirely
-        // from this call's own arguments, and `w_dev`/`a_dev`/`y_dev`
-        // were each allocated or uploaded to exactly those sizes
-        // (`w_dev`'s element count was fixed by whichever call first
-        // populated this cache entry, which used this same `n`/`m` --
-        // a tensor's own shape never changes between calls). The
-        // `device_ptr`/`device_ptr_mut` guards are bound in this same
-        // block, so they're still alive (keeping each address valid)
-        // for the full duration of the `gemm_ex` call below.
-        let status = unsafe {
-            let (wp, _rw) = w_dev.device_ptr(&stream);
-            let (ap, _ra) = a_dev.device_ptr(&stream);
-            let (yp, _ry) = y_dev.device_ptr_mut(&stream);
-            gemm_ex(
-                *self.blas.handle(),
-                cublasOperation_t::CUBLAS_OP_T,
-                cublasOperation_t::CUBLAS_OP_N,
-                m as i32,
-                t as i32,
-                n as i32,
-                &alpha as *const f32 as *const c_void,
-                wp as *const c_void,
-                cudaDataType::CUDA_R_16BF,
-                n as i32,
-                ap as *const c_void,
-                cudaDataType::CUDA_R_32F,
-                n as i32,
-                &beta as *const f32 as *const c_void,
-                yp as *mut c_void,
-                cudaDataType::CUDA_R_32F,
-                m as i32,
-                cublasComputeType_t::CUBLAS_COMPUTE_32F,
-                cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
-            )
+        let cfg = GemmConfig::<f32> {
+            transa: cublasOperation_t::CUBLAS_OP_T,
+            transb: cublasOperation_t::CUBLAS_OP_N,
+            m: m as i32,
+            n: t as i32,
+            k: n as i32,
+            alpha: 1.0,
+            lda: n as i32,
+            ldb: n as i32,
+            beta: 0.0,
+            ldc: m as i32,
         };
-        status.map_err(|e| format!("cuBLAS gemmEx (bf16 weight) failed: {e:?}"))?;
+        // Safety: same dimension/stride justification as
+        // `matmul_wt_cached`'s own safety comment -- `cfg` is derived
+        // entirely from `t`/`n`/`m`, and `w_f32`/`a_dev`/`y_dev` were
+        // each allocated/copied to exactly those sizes. The conversion
+        // kernel launch above and this `gemm` call both go through the
+        // same stream, so CUDA's own in-order-per-stream guarantee
+        // means this `gemm` never starts reading `w_f32` before the
+        // kernel above has finished writing it, with no explicit
+        // `synchronize()` needed between them.
+        let gemm_start = std::time::Instant::now();
+        unsafe { self.blas.gemm(cfg, &w_f32, &a_dev, &mut y_dev) }.map_err(|e| format!("cuBLAS gemm (widened bf16 weight) failed: {e:?}"))?;
         self.gemm_ns.fetch_add(gemm_start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         let dtoh_start = std::time::Instant::now();
         let y = stream.clone_dtoh(&y_dev).map_err(|e| format!("device->host copy failed: {e:?}"))?;
@@ -1109,14 +1228,56 @@ mod tests {
 
     #[test]
     #[cfg(feature = "gpu")]
+    fn bf16_to_f32_kernel_is_available_and_widens_bit_patterns_correctly() {
+        // Exercises `GpuMatmul::bf16_to_f32` directly, bypassing
+        // `matmul_wt_bf16_cached` entirely -- this is specifically a
+        // test of the `nvrtc`-compiled kernel's own correctness, not of
+        // the gemm call that consumes its output (already covered by
+        // `matmul_wt_bf16_cached_matches_cpu_reference...` below). Also
+        // confirms `GpuMatmul::new` actually compiled this kernel
+        // successfully on this real device, rather than silently
+        // falling back to `None` (see this module's own doc comment on
+        // why that fallback exists and when it triggers).
+        if !available() {
+            eprintln!("skipping: no CUDA device available");
+            return;
+        }
+        let gpu = GpuMatmul::new(DEFAULT_MAX_VRAM_PCT).expect("device available per the check above");
+        let bf16_to_f32 = gpu.bf16_to_f32.as_ref().expect("nvrtc should have compiled this kernel on a real device");
+        let mut rng = crate::rng::Rng::new(104);
+        let numel = 37; // deliberately not a multiple of a typical block size
+        let w_f32: Vec<f32> = (0..numel).map(|_| rng.uniform() * 2.0 - 1.0).collect();
+        let w_bits: Vec<u16> = w_f32.iter().map(|f| (f.to_bits() >> 16) as u16).collect();
+        let expected: Vec<f32> = w_bits.iter().map(|&b| f32::from_bits((b as u32) << 16)).collect();
+
+        let stream = gpu.ctx.default_stream();
+        let w_bits_dev = stream.clone_htod(&w_bits).unwrap();
+        let mut out_dev = stream.alloc_zeros::<f32>(numel).unwrap();
+        unsafe {
+            stream
+                .launch_builder(bf16_to_f32)
+                .arg(&mut out_dev)
+                .arg(&w_bits_dev)
+                .arg(&numel)
+                .launch(LaunchConfig::for_num_elems(numel as u32))
+        }
+        .expect("kernel launch should succeed on a real device");
+        let actual = stream.clone_dtoh(&out_dev).unwrap();
+
+        assert_eq!(actual, expected, "the widening kernel must reproduce exactly the same bits a host-side u32::<<16 widening would");
+    }
+
+    #[test]
+    #[cfg(feature = "gpu")]
     fn matmul_wt_bf16_cached_matches_cpu_reference_computed_from_the_same_truncated_weights() {
         // The CPU reference here deliberately uses the *already-BF16-
         // truncated* weight values widened back to f32, not the
         // original full-precision ones -- this test is checking that
-        // cuBLAS's mixed-precision gemmEx call itself is correct, not
-        // that storing a weight as BF16 loses no information (it does,
-        // by design, same as every other BF16 weight this project
-        // loads -- see `safetensors.rs`'s own `decode_bytes`).
+        // this call's own device-side widening kernel + f32 gemm is
+        // correct, not that storing a weight as BF16 loses no
+        // information (it does, by design, same as every other BF16
+        // weight this project loads -- see `safetensors.rs`'s own
+        // `decode_bytes`).
         if !available() {
             eprintln!("skipping: no CUDA device available");
             return;
@@ -1130,7 +1291,7 @@ mod tests {
 
         let a: Vec<f32> = (0..t * n).map(|_| rng.uniform() * 2.0 - 1.0).collect();
         let expected = crate::ops::matmul_wt(&a, &w_truncated, t, n, m);
-        let actual = gpu.matmul_wt_bf16_cached(&a, "bf16.weight", &|| w_bits.as_slice(), t, n, m).expect("gemmEx should succeed on a real device");
+        let actual = gpu.matmul_wt_bf16_cached(&a, "bf16.weight", &|| w_bits.as_slice(), t, n, m).expect("widen+gemm should succeed on a real device");
         for (e, g) in expected.iter().zip(actual.iter()) {
             assert!((e - g).abs() < 1e-3, "expected {e}, got {g}");
         }
@@ -1155,7 +1316,7 @@ mod tests {
             calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             w_bits.as_slice()
         }, t, n, m)
-            .expect("gemmEx should succeed on a real device");
+            .expect("widen+gemm should succeed on a real device");
         assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1, "first call is a miss, so the closure must run exactly once");
 
         for _ in 0..3 {
@@ -1163,7 +1324,7 @@ mod tests {
                 calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 w_bits.as_slice()
             }, t, n, m)
-                .expect("gemmEx should succeed on a real device");
+                .expect("widen+gemm should succeed on a real device");
         }
         assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1, "every later call is a cache hit, so the closure must never run again");
     }
@@ -1191,7 +1352,7 @@ mod tests {
         let a: Vec<f32> = (0..t * n).map(|_| rng.uniform() * 2.0 - 1.0).collect();
 
         gpu.matmul_wt_cached(&a, "f32.weight", &|| w_f32.as_slice(), t, n, m).expect("gemm should succeed on a real device");
-        gpu.matmul_wt_bf16_cached(&a, "bf16.weight", &|| w_bits.as_slice(), t, n, m).expect("gemmEx should succeed on a real device");
+        gpu.matmul_wt_bf16_cached(&a, "bf16.weight", &|| w_bits.as_slice(), t, n, m).expect("widen+gemm should succeed on a real device");
 
         let f32_used = gpu.weight_cache.lock().unwrap().used_bytes();
         let bf16_used = gpu.weight_cache_bf16.lock().unwrap().used_bytes();
