@@ -88,7 +88,8 @@ exactly this distinction).
   CPU speed past that point. Motivated issue #96 (a shared, bounded
   LRU cache for both this and the host-RAM weight cache) — see that
   file for the full numbers.
-- `gpu-weight-cache-lru-eviction.md` — issue #96's GPU-side fix: a
+- `gpu-weight-cache-lru-eviction.md` — issue #96's GPU-side fix (PR #97;
+  the host-RAM side is split off into #98): a
   generic `BoundedCache` (new `src/cache.rs`, not an `lru`-crate
   dependency — see its own doc comment for why) replacing the
   unconditional growth `gpu-weight-cache.md` found above, sized to

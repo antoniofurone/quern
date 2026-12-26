@@ -832,9 +832,10 @@ it — memory-safe either way, but it narrows rather than eliminates a
 budget-bookkeeping gap); not yet re-verified on real GPU hardware. The
 same host-RAM weight cache in `safetensors.rs` has an even cruder
 all-or-nothing caching scheme than the GPU one did, discovered while
-investigating this — that half of #96 is a deliberate, larger,
-separate follow-up (it touches `get_f32_view`'s signature across all 5
-model families), not yet started. What's still genuinely ahead:
+investigating this — split off into its own issue (#98), a
+deliberately larger, separate follow-up (it touches `get_f32_view`'s
+signature across all 5 model families), not yet started. What's still
+genuinely ahead:
 prefix/prompt caching across requests (issue #21). A scripted
 correctness/behavior test battery for qualifying any of this on real
 checkpoints and rented/company hardware, not just one-off manual runs, is

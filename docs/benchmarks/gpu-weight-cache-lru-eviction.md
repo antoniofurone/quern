@@ -15,8 +15,8 @@ already ran once).
 
 ## Question being answered
 
-1. Does a generic, bounded, LRU-evicting cache (reusable later for the
-   host-RAM side of #96, not just this GPU one) correctly bound VRAM usage
+1. Does a generic, bounded, LRU-evicting cache (reusable later for issue
+   #98's host-RAM cache, not just this GPU one) correctly bound VRAM usage
    instead of growing without limit, while staying correct under concurrent
    access from multiple request threads (`--continuous-batching`/
    `--max-concurrent`)?

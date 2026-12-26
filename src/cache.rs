@@ -24,7 +24,7 @@
 //!
 //! Generic over `K`/`V` so the same type serves both `gpu.rs`'s GPU
 //! weight cache (`V = Arc<CudaSlice<f32>>`, where dropping the last `Arc`
-//! frees real device memory) and, per issue #96's own discussion, a
+//! frees real device memory) and, per issue #98 (split off from #96), a
 //! future host-RAM decoded-weight cache in `safetensors.rs` (`V =
 //! Arc<Vec<f32>>`) -- deliberately *not* implemented here yet: that
 //! change also needs `get_f32_view`'s signature to return an owned `Arc`
@@ -32,7 +32,7 @@
 //! invalidate an in-flight borrow under `quern serve`'s concurrent
 //! requests) and a lock around what's an uncontended, lock-free
 //! `HashMap` lookup today -- both a larger, separate change than this
-//! module alone, left for a follow-up.
+//! module alone, left for issue #98.
 //!
 //! This cache's own instance IS always shared under a `Mutex` by both of
 //! those callers (`quern serve`'s `--max-concurrent`/`--continuous-batching`
