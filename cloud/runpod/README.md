@@ -62,20 +62,32 @@ file only calls out what's actually different.
 cloud/runpod/run_gpu_qualification.sh            # issue #61: bare cuBLAS kernel correctness, tests the current branch
 cloud/runpod/run_gpu_qualification.sh main        # or a specific branch/commit
 
-cloud/runpod/run_forward_pass_qualification.sh    # issue #77: real model, CPU vs --gpu, + scripts/qualify.py quality check
+cloud/runpod/run_forward_pass_qualification.sh    # issue #77: Qwen3-0.6B, CPU vs --gpu, + scripts/qualify.py quality check
 cloud/runpod/run_forward_pass_qualification.sh main
+
+cloud/runpod/run_qwen2_llama_gpu_qualification.sh # issue #85: Qwen2.5-0.5B + Llama-3.2-1B + Llama-3.1-8B, CPU vs --gpu, --quantize vs BF16, + qualify.py
+cloud/runpod/run_qwen2_llama_gpu_qualification.sh main
 ```
 
-Two separate orchestrator/remote-script pairs exist on purpose, not one
-parameterized script: `gpu_matmul_check.sh` answers "is the cuBLAS
+Three separate orchestrator/remote-script pairs exist on purpose, not
+one parameterized script: `gpu_matmul_check.sh` answers "is the cuBLAS
 kernel's math correct in isolation" (no model involved, a few seconds of
-GPU time); `gpu_forward_pass_check.sh` answers a different, larger
-question — does a whole real model's forward pass (`Qwen3-0.6B` today)
-produce the same tokens end-to-end, and is the per-call host<->device
-transfer cost actually worth paying — which needs a model download, a
-release build, and two `scripts/qualify.py` runs (CPU config and `--gpu`
-config) on top. Each writes its own result file(s) to
-`docs/benchmarks/raw/`, tagged by which check produced them.
+GPU time); `gpu_forward_pass_check.sh` and
+`gpu_forward_pass_check_qwen2_llama.sh` answer a different, larger
+question — does a whole real model's forward pass produce the same
+tokens end-to-end, and is the per-call host<->device transfer cost
+actually worth paying — which needs a model download, a release build,
+and `scripts/qualify.py` runs (CPU config and `--gpu` config) on top.
+The `qwen2_llama` variant (issue #85) additionally downloads a gated
+model (`meta-llama/Llama-3.2-1B`, then `meta-llama/Llama-3.1-8B` for a
+larger production-realistic cut) — its orchestrator scp's the local
+machine's own `~/.cache/huggingface/token` to the pod over the
+already-authenticated SSH connection (never put on a command line or in
+the environment, removed on the pod once used), and refuses to start if
+that file isn't there locally — and compares `--quantize` against the
+default BF16 weight-cache, both with `--gpu`, on `Qwen2.5-0.5B`. Each
+writes its own result file(s) to `docs/benchmarks/raw/`, tagged by which
+check produced them.
 
 Needs `runpodctl` installed and authenticated:
 
