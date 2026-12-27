@@ -295,3 +295,19 @@ production-realistic size).
   five `qualify.py` batteries on CPU for small models is the dominant
   cost) at $0.89/hr (≈$0.40 total), each torn down immediately via the
   orchestrator's own teardown trap.
+
+### Follow-up 4: the real fix, issue #125/PR #126 (not #121 after all)
+
+"Follow-up 3" above left `lm_head`'s hand-rolled CPU loop as a known
+gap, speculatively scoped to issue #121 — wrong, as that same
+follow-up's own re-measurement already showed (#121's SIMD `dequantize`
+fix landed, the `--quantize` gap didn't close). The actual fix was
+architectural, not arithmetic: `llama.rs`/`qwen2.rs`'s `lm_head` never
+went through `gpu::Matmul` at all, GPU or no GPU, `--quantize` or not —
+tracked and fixed as [issue #125](https://github.com/antoniofurone/quern/issues/125)/PR #126.
+Full write-up with real-hardware numbers:
+[`gpu-lm-head-qwen2-llama.md`](gpu-lm-head-qwen2-llama.md) — the
+`--quantize` decode penalty this file's "Quantize vs BF16" section and
+every one of its three follow-ups measured is gone as a side effect of
+that fix (~42-43x decode speedup, statistically matching plain `--gpu`),
+not merely reduced.

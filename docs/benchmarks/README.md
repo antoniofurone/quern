@@ -306,6 +306,18 @@ are each one question's full story.
   distinct experts failing to fit — a smaller per-entry footprint
   doesn't help that. Don't reach for `--quantize` as a VRAM-pressure
   mitigation for MoE models expecting fewer cache misses.
+- [`gpu-lm-head-qwen2-llama.md`](gpu-lm-head-qwen2-llama.md) — issue #125/PR #126's
+  fix: `qwen2.rs`'s/`llama.rs`'s tied-embedding `lm_head` was a
+  hand-rolled CPU-only loop, missed by #85's own GPU wiring. Routed
+  through the same `gpu::Matmul::matmul_wt_cached_bf16_or_f32`
+  dispatcher every other weight already used. **Large, consistent
+  decode speedup on real hardware**: ~12.9x-17.6x plain `--gpu`,
+  ~42.4x-43.4x `--gpu --quantize` (closing the long-standing
+  `--quantize` decode penalty `gpu-wired-forward-pass-qwen2-llama.md`
+  tracked across three follow-ups, as a side effect). Byte-identical
+  output on all four base-vs-PR pairs; VRAM delta (+640 to +1408 MiB,
+  caching the embedding table on GPU for the first time) stays well
+  within budget at these model sizes.
 - [`raw/`](raw/) — the unedited log output `run_gpu_qualification.sh` downloads
   from each run, one file per run, timestamped and tagged by provider in
   the name (`-runpod-`, or `-gcp-`/untagged for the two kept for future

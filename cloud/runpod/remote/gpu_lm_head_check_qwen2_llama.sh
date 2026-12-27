@@ -21,6 +21,15 @@
 # floating-point-accumulation-order caveat as every other CPU-vs-GPU
 # diff in this directory).
 #
+# Also runs the same base-vs-PR comparison under --quantize: before PR
+# #126, the old hand-rolled lm_head loop always called the plain f32
+# tensor view directly, bypassing quantization entirely for that one
+# matmul regardless of --quantize -- it worked, just never actually
+# used the int8 weights. matmul_wt_cached_bf16_or_f32's int8_w() closure
+# means lm_head now exercises the GPU int8-cached path for the first
+# time whenever --quantize is also set, a genuinely new code path this
+# script's plain --gpu runs above don't touch at all.
+#
 # Same cuBLAS-runtime-presence / Rust-toolchain setup as
 # gpu_forward_pass_check_qwen2_llama.sh. VRAM sampling loop copied from
 # qwen3_moe_gpu_vram_check.sh (issue #84) -- see that file's own comment
@@ -109,15 +118,17 @@ if [[ "$PR_BUILD_EXIT" -ne 0 ]]; then
   exit "$PR_BUILD_EXIT"
 fi
 
-# $1: branch tag (base/pr), $2: repo dir, $3: model tag (qwen2/llama),
-# $4: model dir. Writes $OUT_FILE/$LOG_FILE/$MEM_LOG as globals for the
-# caller to inspect afterwards (diff_branches, peak-VRAM reporting).
+# $1: branch tag (base/pr), $2: repo dir, $3: model tag (qwen2/llama/
+# qwen2-quant/llama-quant), $4: model dir, $5: extra quern flags beyond
+# --gpu (e.g. "--quantize", or "" for none). Writes
+# $OUT_FILE/$LOG_FILE/$MEM_LOG as globals for the caller to inspect
+# afterwards (diff_branches, peak-VRAM reporting).
 run_with_vram() {
-  local branch_tag="$1" repo_dir="$2" model_tag="$3" model_dir="$4"
+  local branch_tag="$1" repo_dir="$2" model_tag="$3" model_dir="$4" extra_flags="${5:-}"
   OUT_FILE="/tmp/${branch_tag}_${model_tag}.out"
   LOG_FILE="/tmp/${branch_tag}_${model_tag}.log"
   MEM_LOG="${MEM_LOG_PREFIX}-${branch_tag}-${model_tag}.csv"
-  echo "== CLI run: $branch_tag / $model_tag (--gpu) ==" | tee -a "$RESULT_FILE"
+  echo "== CLI run: $branch_tag / $model_tag (--gpu $extra_flags) ==" | tee -a "$RESULT_FILE"
   (
     echo "timestamp,memory.used_mib,memory.total_mib,utilization.gpu_pct"
     while true; do
@@ -128,8 +139,9 @@ run_with_vram() {
   local sampler_pid=$!
   disown "$sampler_pid" 2>/dev/null || true
   set +e
+  # shellcheck disable=SC2086
   QUERN_LOG_FORMAT=json "$repo_dir/target/release/quern" --model-dir "$model_dir" \
-    --seed 42 --temp 0 --max 64 --gpu "$PROMPT" >"$OUT_FILE" 2>"$LOG_FILE"
+    --seed 42 --temp 0 --max 64 --gpu $extra_flags "$PROMPT" >"$OUT_FILE" 2>"$LOG_FILE"
   local exit_code=$?
   set -e
   kill "$sampler_pid" 2>/dev/null || true
@@ -202,26 +214,62 @@ PR_LLAMA_NO_FALLBACK=0
 check_no_fallback "llama/pr" "$PR_LLAMA_LOG" || PR_LLAMA_NO_FALLBACK=$?
 diff_branches "Llama-3.2-1B" "$BASE_LLAMA_OUT" "$PR_LLAMA_OUT"
 
+# --- Same comparison again, under --quantize (int8 weights) -- the
+# genuinely new code path for lm_head this PR adds (see this file's
+# own doc comment above for why the old loop never touched it). ---
+BASE_QWEN2Q_EXIT=0
+run_with_vram base "$HOME/quern-base" qwen2-quant "$HOME/shared_models/Qwen2.5-0.5B" "--quantize" || BASE_QWEN2Q_EXIT=$?
+BASE_QWEN2Q_OUT="$OUT_FILE"; BASE_QWEN2Q_LOG="$LOG_FILE"
+
+PR_QWEN2Q_EXIT=0
+run_with_vram pr "$HOME/quern-pr" qwen2-quant "$HOME/shared_models/Qwen2.5-0.5B" "--quantize" || PR_QWEN2Q_EXIT=$?
+PR_QWEN2Q_OUT="$OUT_FILE"; PR_QWEN2Q_LOG="$LOG_FILE"
+PR_QWEN2Q_GPU_ACTIVATED=0
+check_gpu_activated "qwen2-quant/pr" "$PR_QWEN2Q_LOG" || PR_QWEN2Q_GPU_ACTIVATED=$?
+PR_QWEN2Q_NO_FALLBACK=0
+check_no_fallback "qwen2-quant/pr" "$PR_QWEN2Q_LOG" || PR_QWEN2Q_NO_FALLBACK=$?
+diff_branches "Qwen2.5-0.5B --quantize" "$BASE_QWEN2Q_OUT" "$PR_QWEN2Q_OUT"
+
+BASE_LLAMAQ_EXIT=0
+run_with_vram base "$HOME/quern-base" llama-quant "$HOME/shared_models/Llama-3.2-1B" "--quantize" || BASE_LLAMAQ_EXIT=$?
+BASE_LLAMAQ_OUT="$OUT_FILE"; BASE_LLAMAQ_LOG="$LOG_FILE"
+
+PR_LLAMAQ_EXIT=0
+run_with_vram pr "$HOME/quern-pr" llama-quant "$HOME/shared_models/Llama-3.2-1B" "--quantize" || PR_LLAMAQ_EXIT=$?
+PR_LLAMAQ_OUT="$OUT_FILE"; PR_LLAMAQ_LOG="$LOG_FILE"
+PR_LLAMAQ_GPU_ACTIVATED=0
+check_gpu_activated "llama-quant/pr" "$PR_LLAMAQ_LOG" || PR_LLAMAQ_GPU_ACTIVATED=$?
+PR_LLAMAQ_NO_FALLBACK=0
+check_no_fallback "llama-quant/pr" "$PR_LLAMAQ_LOG" || PR_LLAMAQ_NO_FALLBACK=$?
+diff_branches "Llama-3.2-1B --quantize" "$BASE_LLAMAQ_OUT" "$PR_LLAMAQ_OUT"
+
 echo "== Decode throughput, base vs PR (see each run's own 'generation complete' line above for the full figure) ==" | tee -a "$RESULT_FILE"
-for tag in qwen2 llama; do
-  base_log_var="BASE_${tag^^}_LOG"
-  pr_log_var="PR_${tag^^}_LOG"
-  echo "-- $tag --" | tee -a "$RESULT_FILE"
+# Explicit pairs, not a tag-driven ${tag^^} loop: a hyphenated tag like
+# "qwen2-quant" isn't a legal bash variable-name fragment, and silently
+# building "BASE_QWEN2-QUANT_LOG" would just read as empty via `${!...}`
+# instead of failing loudly.
+for pair in "qwen2:BASE_QWEN2_LOG:PR_QWEN2_LOG" "llama:BASE_LLAMA_LOG:PR_LLAMA_LOG" \
+            "qwen2-quant:BASE_QWEN2Q_LOG:PR_QWEN2Q_LOG" "llama-quant:BASE_LLAMAQ_LOG:PR_LLAMAQ_LOG"; do
+  IFS=: read -r label base_log_var pr_log_var <<<"$pair"
+  echo "-- $label --" | tee -a "$RESULT_FILE"
   echo "base:" | tee -a "$RESULT_FILE"
   grep -o '"decode_tokens_per_sec":[0-9.]*' "${!base_log_var}" | tail -1 | tee -a "$RESULT_FILE"
   echo "pr:" | tee -a "$RESULT_FILE"
   grep -o '"decode_tokens_per_sec":[0-9.]*' "${!pr_log_var}" | tail -1 | tee -a "$RESULT_FILE"
 done
 
-# Overall pass/fail: every run exited 0, and the PR branch's GPU path
-# activated with no mid-run fallback. The base-vs-PR output diff and
-# throughput comparison are informational only (see their own sections
-# above), same convention as every other qualification script here.
+# Overall pass/fail: every run exited 0, and every PR-branch GPU path
+# activated with no mid-run fallback (plain and --quantize alike). The
+# base-vs-PR output diffs and throughput comparisons are informational
+# only (see their own sections above), same convention as every other
+# qualification script here.
 OVERALL_EXIT=0
 if [[ "$BASE_QWEN2_EXIT" -ne 0 || "$PR_QWEN2_EXIT" -ne 0 || "$PR_QWEN2_GPU_ACTIVATED" -ne 0 || "$PR_QWEN2_NO_FALLBACK" -ne 0 \
-   || "$BASE_LLAMA_EXIT" -ne 0 || "$PR_LLAMA_EXIT" -ne 0 || "$PR_LLAMA_GPU_ACTIVATED" -ne 0 || "$PR_LLAMA_NO_FALLBACK" -ne 0 ]]; then
+   || "$BASE_LLAMA_EXIT" -ne 0 || "$PR_LLAMA_EXIT" -ne 0 || "$PR_LLAMA_GPU_ACTIVATED" -ne 0 || "$PR_LLAMA_NO_FALLBACK" -ne 0 \
+   || "$BASE_QWEN2Q_EXIT" -ne 0 || "$PR_QWEN2Q_EXIT" -ne 0 || "$PR_QWEN2Q_GPU_ACTIVATED" -ne 0 || "$PR_QWEN2Q_NO_FALLBACK" -ne 0 \
+   || "$BASE_LLAMAQ_EXIT" -ne 0 || "$PR_LLAMAQ_EXIT" -ne 0 || "$PR_LLAMAQ_GPU_ACTIVATED" -ne 0 || "$PR_LLAMAQ_NO_FALLBACK" -ne 0 ]]; then
   OVERALL_EXIT=1
 fi
 
-echo "== RESULT_MARKER exit=$OVERALL_EXIT (base_qwen2=$BASE_QWEN2_EXIT pr_qwen2=$PR_QWEN2_EXIT pr_qwen2_gpu_activated=$PR_QWEN2_GPU_ACTIVATED pr_qwen2_no_fallback=$PR_QWEN2_NO_FALLBACK base_llama=$BASE_LLAMA_EXIT pr_llama=$PR_LLAMA_EXIT pr_llama_gpu_activated=$PR_LLAMA_GPU_ACTIVATED pr_llama_no_fallback=$PR_LLAMA_NO_FALLBACK) ==" | tee -a "$RESULT_FILE"
+echo "== RESULT_MARKER exit=$OVERALL_EXIT (base_qwen2=$BASE_QWEN2_EXIT pr_qwen2=$PR_QWEN2_EXIT pr_qwen2_gpu_activated=$PR_QWEN2_GPU_ACTIVATED pr_qwen2_no_fallback=$PR_QWEN2_NO_FALLBACK base_llama=$BASE_LLAMA_EXIT pr_llama=$PR_LLAMA_EXIT pr_llama_gpu_activated=$PR_LLAMA_GPU_ACTIVATED pr_llama_no_fallback=$PR_LLAMA_NO_FALLBACK base_qwen2_quant=$BASE_QWEN2Q_EXIT pr_qwen2_quant=$PR_QWEN2Q_EXIT pr_qwen2_quant_gpu_activated=$PR_QWEN2Q_GPU_ACTIVATED pr_qwen2_quant_no_fallback=$PR_QWEN2Q_NO_FALLBACK base_llama_quant=$BASE_LLAMAQ_EXIT pr_llama_quant=$PR_LLAMAQ_EXIT pr_llama_quant_gpu_activated=$PR_LLAMAQ_GPU_ACTIVATED pr_llama_quant_no_fallback=$PR_LLAMAQ_NO_FALLBACK) ==" | tee -a "$RESULT_FILE"
 exit "$OVERALL_EXIT"
