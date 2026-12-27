@@ -30,6 +30,19 @@
 # time whenever --quantize is also set, a genuinely new code path this
 # script's plain --gpu runs above don't touch at all.
 #
+# Also runs plain --gpu base-vs-PR on Llama-3.1-8B (issue #132): #125/
+# #126's own qualification run (this script, pre-#132) only covered
+# Qwen2.5-0.5B and Llama-3.2-1B, leaving performance-summary.md's
+# Llama-3.1-8B row on its pre-fix #85 number. Same llama.rs code path,
+# so a comparable speedup is expected here too, not assumed. No
+# --quantize variant for this one -- the pre-fix #85 row being
+# superseded was plain --gpu only, so that's the only number this
+# closes the gap on. Llama-3.1-8B is gated like Llama-3.2-1B (same
+# token), but its access grant can lag behind acceptance (seen in
+# gpu_forward_pass_check_qwen2_llama.sh, issue #85) -- downloaded with
+# the same graceful skip-not-abort handling that file uses, rather than
+# failing the whole run over it.
+#
 # Same cuBLAS-runtime-presence / Rust-toolchain setup as
 # gpu_forward_pass_check_qwen2_llama.sh. VRAM sampling loop copied from
 # qwen3_moe_gpu_vram_check.sh (issue #84) -- see that file's own comment
@@ -88,10 +101,22 @@ set +e
 python3 "$HOME/quern-base/scripts/fetch_hf_model.py" --repo meta-llama/Llama-3.2-1B --out "$HOME/shared_models/Llama-3.2-1B" --token-file "$HOME/.hf_token" 2>&1 | tee -a "$RESULT_FILE"
 LLAMA_FETCH_EXIT=${PIPESTATUS[0]}
 set -e
-rm -f "$HOME/.hf_token"
 if [[ "$LLAMA_FETCH_EXIT" -ne 0 ]]; then
+  rm -f "$HOME/.hf_token"
   echo "== RESULT_MARKER exit=$LLAMA_FETCH_EXIT (Llama-3.2-1B download failed -- check the token was forwarded and has accepted the license) ==" | tee -a "$RESULT_FILE"
   exit "$LLAMA_FETCH_EXIT"
+fi
+
+echo "== Downloading Llama-3.1-8B (gated, same token -- issue #132) ==" | tee -a "$RESULT_FILE"
+set +e
+python3 "$HOME/quern-base/scripts/fetch_hf_model.py" --repo meta-llama/Llama-3.1-8B --out "$HOME/shared_models/Llama-3.1-8B" --token-file "$HOME/.hf_token" 2>&1 | tee -a "$RESULT_FILE"
+LLAMA8B_FETCH_EXIT=${PIPESTATUS[0]}
+set -e
+rm -f "$HOME/.hf_token"
+LLAMA8B_AVAILABLE=1
+if [[ "$LLAMA8B_FETCH_EXIT" -ne 0 ]]; then
+  echo "== Llama-3.1-8B download failed (exit=$LLAMA8B_FETCH_EXIT) -- skipping its qualification below, not aborting the run. See gpu_forward_pass_check_qwen2_llama.sh's own doc comment: Meta's access grant for this repo may not have propagated yet. ==" | tee -a "$RESULT_FILE"
+  LLAMA8B_AVAILABLE=0
 fi
 
 echo "== Building $BASE_BRANCH ($(cd "$HOME/quern-base" && git rev-parse HEAD)) ==" | tee -a "$RESULT_FILE"
@@ -214,6 +239,28 @@ PR_LLAMA_NO_FALLBACK=0
 check_no_fallback "llama/pr" "$PR_LLAMA_LOG" || PR_LLAMA_NO_FALLBACK=$?
 diff_branches "Llama-3.2-1B" "$BASE_LLAMA_OUT" "$PR_LLAMA_OUT"
 
+# --- Llama-3.1-8B, plain --gpu only (issue #132) -- see this file's own
+# doc comment for why no --quantize variant here. Guarded by
+# LLAMA8B_AVAILABLE since the gated download can fail even with a valid
+# token if Meta's access grant hasn't propagated yet (same risk
+# gpu_forward_pass_check_qwen2_llama.sh documents for issue #85). ---
+BASE_LLAMA8B_EXIT=0
+PR_LLAMA8B_EXIT=0
+PR_LLAMA8B_GPU_ACTIVATED=0
+PR_LLAMA8B_NO_FALLBACK=0
+if [[ "$LLAMA8B_AVAILABLE" -eq 1 ]]; then
+  run_with_vram base "$HOME/quern-base" llama8b "$HOME/shared_models/Llama-3.1-8B" || BASE_LLAMA8B_EXIT=$?
+  BASE_LLAMA8B_OUT="$OUT_FILE"; BASE_LLAMA8B_LOG="$LOG_FILE"
+
+  run_with_vram pr "$HOME/quern-pr" llama8b "$HOME/shared_models/Llama-3.1-8B" || PR_LLAMA8B_EXIT=$?
+  PR_LLAMA8B_OUT="$OUT_FILE"; PR_LLAMA8B_LOG="$LOG_FILE"
+  check_gpu_activated "llama8b/pr" "$PR_LLAMA8B_LOG" || PR_LLAMA8B_GPU_ACTIVATED=$?
+  check_no_fallback "llama8b/pr" "$PR_LLAMA8B_LOG" || PR_LLAMA8B_NO_FALLBACK=$?
+  diff_branches "Llama-3.1-8B" "$BASE_LLAMA8B_OUT" "$PR_LLAMA8B_OUT"
+else
+  echo "== Skipping Llama-3.1-8B qualification: download unavailable this run ==" | tee -a "$RESULT_FILE"
+fi
+
 # --- Same comparison again, under --quantize (int8 weights) -- the
 # genuinely new code path for lm_head this PR adds (see this file's
 # own doc comment above for why the old loop never touched it). ---
@@ -257,6 +304,13 @@ for pair in "qwen2:BASE_QWEN2_LOG:PR_QWEN2_LOG" "llama:BASE_LLAMA_LOG:PR_LLAMA_L
   echo "pr:" | tee -a "$RESULT_FILE"
   grep -o '"decode_tokens_per_sec":[0-9.]*' "${!pr_log_var}" | tail -1 | tee -a "$RESULT_FILE"
 done
+if [[ "$LLAMA8B_AVAILABLE" -eq 1 ]]; then
+  echo "-- llama8b --" | tee -a "$RESULT_FILE"
+  echo "base:" | tee -a "$RESULT_FILE"
+  grep -o '"decode_tokens_per_sec":[0-9.]*' "$BASE_LLAMA8B_LOG" | tail -1 | tee -a "$RESULT_FILE"
+  echo "pr:" | tee -a "$RESULT_FILE"
+  grep -o '"decode_tokens_per_sec":[0-9.]*' "$PR_LLAMA8B_LOG" | tail -1 | tee -a "$RESULT_FILE"
+fi
 
 # Overall pass/fail: every run exited 0, and every PR-branch GPU path
 # activated with no mid-run fallback (plain and --quantize alike). The
@@ -267,9 +321,10 @@ OVERALL_EXIT=0
 if [[ "$BASE_QWEN2_EXIT" -ne 0 || "$PR_QWEN2_EXIT" -ne 0 || "$PR_QWEN2_GPU_ACTIVATED" -ne 0 || "$PR_QWEN2_NO_FALLBACK" -ne 0 \
    || "$BASE_LLAMA_EXIT" -ne 0 || "$PR_LLAMA_EXIT" -ne 0 || "$PR_LLAMA_GPU_ACTIVATED" -ne 0 || "$PR_LLAMA_NO_FALLBACK" -ne 0 \
    || "$BASE_QWEN2Q_EXIT" -ne 0 || "$PR_QWEN2Q_EXIT" -ne 0 || "$PR_QWEN2Q_GPU_ACTIVATED" -ne 0 || "$PR_QWEN2Q_NO_FALLBACK" -ne 0 \
-   || "$BASE_LLAMAQ_EXIT" -ne 0 || "$PR_LLAMAQ_EXIT" -ne 0 || "$PR_LLAMAQ_GPU_ACTIVATED" -ne 0 || "$PR_LLAMAQ_NO_FALLBACK" -ne 0 ]]; then
+   || "$BASE_LLAMAQ_EXIT" -ne 0 || "$PR_LLAMAQ_EXIT" -ne 0 || "$PR_LLAMAQ_GPU_ACTIVATED" -ne 0 || "$PR_LLAMAQ_NO_FALLBACK" -ne 0 \
+   || ( "$LLAMA8B_AVAILABLE" -eq 1 && ( "$BASE_LLAMA8B_EXIT" -ne 0 || "$PR_LLAMA8B_EXIT" -ne 0 || "$PR_LLAMA8B_GPU_ACTIVATED" -ne 0 || "$PR_LLAMA8B_NO_FALLBACK" -ne 0 ) ) ]]; then
   OVERALL_EXIT=1
 fi
 
-echo "== RESULT_MARKER exit=$OVERALL_EXIT (base_qwen2=$BASE_QWEN2_EXIT pr_qwen2=$PR_QWEN2_EXIT pr_qwen2_gpu_activated=$PR_QWEN2_GPU_ACTIVATED pr_qwen2_no_fallback=$PR_QWEN2_NO_FALLBACK base_llama=$BASE_LLAMA_EXIT pr_llama=$PR_LLAMA_EXIT pr_llama_gpu_activated=$PR_LLAMA_GPU_ACTIVATED pr_llama_no_fallback=$PR_LLAMA_NO_FALLBACK base_qwen2_quant=$BASE_QWEN2Q_EXIT pr_qwen2_quant=$PR_QWEN2Q_EXIT pr_qwen2_quant_gpu_activated=$PR_QWEN2Q_GPU_ACTIVATED pr_qwen2_quant_no_fallback=$PR_QWEN2Q_NO_FALLBACK base_llama_quant=$BASE_LLAMAQ_EXIT pr_llama_quant=$PR_LLAMAQ_EXIT pr_llama_quant_gpu_activated=$PR_LLAMAQ_GPU_ACTIVATED pr_llama_quant_no_fallback=$PR_LLAMAQ_NO_FALLBACK) ==" | tee -a "$RESULT_FILE"
+echo "== RESULT_MARKER exit=$OVERALL_EXIT (base_qwen2=$BASE_QWEN2_EXIT pr_qwen2=$PR_QWEN2_EXIT pr_qwen2_gpu_activated=$PR_QWEN2_GPU_ACTIVATED pr_qwen2_no_fallback=$PR_QWEN2_NO_FALLBACK base_llama=$BASE_LLAMA_EXIT pr_llama=$PR_LLAMA_EXIT pr_llama_gpu_activated=$PR_LLAMA_GPU_ACTIVATED pr_llama_no_fallback=$PR_LLAMA_NO_FALLBACK base_qwen2_quant=$BASE_QWEN2Q_EXIT pr_qwen2_quant=$PR_QWEN2Q_EXIT pr_qwen2_quant_gpu_activated=$PR_QWEN2Q_GPU_ACTIVATED pr_qwen2_quant_no_fallback=$PR_QWEN2Q_NO_FALLBACK base_llama_quant=$BASE_LLAMAQ_EXIT pr_llama_quant=$PR_LLAMAQ_EXIT pr_llama_quant_gpu_activated=$PR_LLAMAQ_GPU_ACTIVATED pr_llama_quant_no_fallback=$PR_LLAMAQ_NO_FALLBACK llama8b_available=$LLAMA8B_AVAILABLE base_llama8b=$BASE_LLAMA8B_EXIT pr_llama8b=$PR_LLAMA8B_EXIT pr_llama8b_gpu_activated=$PR_LLAMA8B_GPU_ACTIVATED pr_llama8b_no_fallback=$PR_LLAMA8B_NO_FALLBACK) ==" | tee -a "$RESULT_FILE"
 exit "$OVERALL_EXIT"

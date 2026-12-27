@@ -27,6 +27,18 @@ it and are **not** being backfilled — per "How to keep this current"
 below, this file reports the latest consolidated number per model, not
 a history, so the fix lands the next time each row is re-measured.
 
+**Every number below is single-request, steady-state ("cache-warm")
+decode/prefill throughput** — one request at a time, with warm-up
+steps already excluded where the source `.md` file says so (see e.g.
+`single-request-gpu-decode-profile.md`'s own first-3-steps convention).
+It is **not** comparable to the concurrent/mixed-workload throughput
+numbers in `continuous-batching.md` or any future multi-request
+benchmark: those measure wall-clock under contention for shared
+resources (the rayon pool, a single GPU, `--max-concurrent`'s request
+threads), a different bottleneck than one request's own achievable
+decode speed. A slower per-request number under concurrent load is not
+a regression in this table's sense and should not be read against it.
+
 ## How to keep this current
 
 - **New model gets `--gpu` support, or gets measured for the first

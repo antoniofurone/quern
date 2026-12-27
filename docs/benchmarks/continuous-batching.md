@@ -90,6 +90,16 @@ accepted.
 
   Batching is consistently **~10–35% slower**, not faster, at both
   concurrency levels tested.
+
+  **Not comparable to `performance-summary.md`'s per-model numbers:**
+  these are wall-clock times for a *group* of concurrent requests
+  contending for the same resources (the rayon pool, in
+  `--continuous-batching`'s case one coordinator thread), not one
+  request's own steady-state ("cache-warm") decode speed. A single
+  request here is slower than its solo baseline because it's sharing
+  the machine with five others, not because anything changed about how
+  fast this model can decode in isolation — the two numbers answer
+  different questions and neither supersedes the other.
 - **Root cause, found by reading `ops.rs`, not guessed:** only
   `matmul`/`matmul_wt` dispatch work across `rayon`'s thread pool there.
   Every other per-layer operation in `Qwen3Model::forward`/
