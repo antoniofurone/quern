@@ -18,10 +18,10 @@ exactly this distinction).
 
 ## Files
 
-- `gpu-offload-cuda.md` — issue #61's real-GPU correctness check: does
+- [`gpu-offload-cuda.md`](gpu-offload-cuda.md) — issue #61's real-GPU correctness check: does
   `gpu::GpuMatmul::matmul_wt`'s cuBLAS call produce correct numbers on an
   actual CUDA device? **Passed**, on RunPod — see that file.
-- `qwen3-moe-qualification.md` — issue #65's MoE forward pass, against a
+- [`qwen3-moe-qualification.md`](qwen3-moe-qualification.md) — issue #65's MoE forward pass, against a
   real `Qwen3-30B-A3B`/`Qwen3-235B-A22B` checkpoint: does it load, run,
   and generate coherent text, does the "~3B active of 30B total"
   throughput claim hold up, and (issue #77) does `--gpu` help? **Load+run
@@ -36,7 +36,7 @@ exactly this distinction).
   total runs got OOM-killed on a too-tight per-pod cgroup memory
   limit, which also surfaced and fixed two real bugs in this
   qualification's own scripts — see that file for all six runs.
-- `gpu-wired-forward-pass.md` — issue #77's end-to-end GPU wiring
+- [`gpu-wired-forward-pass.md`](gpu-wired-forward-pass.md) — issue #77's end-to-end GPU wiring
   (`src/qwen3.rs` only, via `gpu::Matmul`): does `--gpu` produce the
   same tokens as the CPU path, and is the per-call host↔device transfer
   cost actually worth paying? **Run, on RunPod** — correctness passed
@@ -46,7 +46,7 @@ exactly this distinction).
   `gpu-weight-cache.md`) — kept as the honest record of what was true
   before that fix, not deleted, but no longer describes `qwen3.rs`'s
   current behavior.
-- `continuous-batching.md` — issue #64's `forward_batch` (Qwen3 only):
+- [`continuous-batching.md`](continuous-batching.md) — issue #64's `forward_batch` (Qwen3 only):
   does batching several in-flight requests' decode steps into one call
   produce the same tokens as running them unbatched, and does it
   actually help throughput over #20's own concurrent-but-unbatched
@@ -70,7 +70,7 @@ exactly this distinction).
   so at any of them. The GPU case (plausibly more favorable, per
   `gpu-wired-forward-pass.md`'s own finding about per-call transfer
   cost) is untested, a real gap, not assumed either way.
-- `gpu-weight-cache.md` — issue #84's device-side weight cache
+- [`gpu-weight-cache.md`](gpu-weight-cache.md) — issue #84's device-side weight cache
   (`src/gpu.rs`'s `GpuMatmul::matmul_wt_cached`, `qwen3.rs`'s only entry
   point into the GPU path as of this change): does a cache hit still
   match the CPU, does skipping the repeated `w` upload actually move
@@ -88,7 +88,7 @@ exactly this distinction).
   CPU speed past that point. Motivated issue #96 (a shared, bounded
   LRU cache for both this and the host-RAM weight cache) — see that
   file for the full numbers.
-- `gpu-weight-cache-lru-eviction.md` — issue #96's GPU-side fix (PR #97;
+- [`gpu-weight-cache-lru-eviction.md`](gpu-weight-cache-lru-eviction.md) — issue #96's GPU-side fix (PR #97;
   the host-RAM side is split off into #98): a
   generic `BoundedCache` (new `src/cache.rs`, not an `lru`-crate
   dependency — see its own doc comment for why) replacing the
@@ -109,7 +109,7 @@ exactly this distinction).
   activation buffers/context overhead) instead of saturating, and the
   fallback storm is gone entirely (0 events vs. #84's 102,667) across
   a full 200-token run.
-- `host-ram-weight-cache.md` — issue #98's host-RAM-side fix (the other
+- [`host-ram-weight-cache.md`](host-ram-weight-cache.md) — issue #98's host-RAM-side fix (the other
   half of #96's split): the same `BoundedCache` shape, now
   `Arc<Vec<f32>>`-valued and behind a `Mutex`, replacing
   `safetensors.rs`'s old all-or-nothing BF16 decode cache. **Correctness
@@ -124,7 +124,7 @@ exactly this distinction).
   magnitude above what a real forward pass ever reaches, since each real
   call is followed by milliseconds of matmul, not another lock
   acquisition microseconds later.
-- `moe-grouped-expert-matmul.md` — issue #99's grouping of MoE expert
+- [`moe-grouped-expert-matmul.md`](moe-grouped-expert-matmul.md) — issue #99's grouping of MoE expert
   matmuls by selected expert *within one batch call*: does it speed up
   real `Qwen3-30B-A3B` decoding, and does real top-8-of-128 routing
   produce enough same-expert overlap for it to matter? **Run, on RunPod —
@@ -134,7 +134,7 @@ exactly this distinction).
   real mixed traffic would likely see a smaller but still real win.
   Opened issue #101 for the case this doesn't touch: a single, unbatched
   request's own decode step, with no other token to group against.
-- `moe-single-token-batched-gemm.md` — issue #101's answer to that: batch
+- [`moe-single-token-batched-gemm.md`](moe-single-token-batched-gemm.md) — issue #101's answer to that: batch
   one token's own 8 selected experts via `cublasSgemmBatched` (pointer-
   array batched GEMM, called via raw FFI since `cudarc` doesn't safely
   wrap it) instead of 8 separate small matmul calls. **Correctness: run,
@@ -145,7 +145,7 @@ exactly this distinction).
   bound cost is real and still unexplained for this specific code path —
   reducing matmul call count by ~3x was never going to close a gap that
   large; the real bottleneck is elsewhere, not yet profiled.
-- `single-request-gpu-decode-profile.md` — issue #103's answer to that:
+- [`single-request-gpu-decode-profile.md`](single-request-gpu-decode-profile.md) — issue #103's answer to that:
   instrument (per-step, per-category, GPU upload/gemm/dtoh split, RAM
   decode/lock split) and profile that same single-request decode step
   on real GPU hardware instead of guessing a third time. **Found it: the
@@ -163,7 +163,7 @@ exactly this distinction).
   reconfirmed on real hardware.) Opened issues #106 (skip the RAM decode on
   a GPU cache hit) and #107 (size the RAM budget against the model's
   real working set instead of a flat percentage).
-- `gpu-cache-hit-skips-ram-decode.md` — issue #106's fix: `gpu.rs`'s
+- [`gpu-cache-hit-skips-ram-decode.md`](gpu-cache-hit-skips-ram-decode.md) — issue #106's fix: `gpu.rs`'s
   cached-matmul functions (single-call and batched) now take `w` as a
   closure, only invoked on an actual GPU cache miss, instead of an
   already-materialized slice the RAM decode had to produce
@@ -176,7 +176,7 @@ exactly this distinction).
   ~2.3x for its GPU-dispatched tensors specifically, while categories
   with no GPU path at all (`embed`, `mlp_norm`) were correctly
   unaffected. Total RAM misses/step: 1,587→672, ~2.4x fewer.
-- `embed-row-only-decode.md` — issue #112's fix: the embedding lookup
+- [`embed-row-only-decode.md`](embed-row-only-decode.md) — issue #112's fix: the embedding lookup
   now reads/decodes just the one row a token actually needs
   (`SafeTensors::get_f32_row`, bypassing `ModelWeights::Cached`'s
   whole-tensor cache entirely) instead of the whole embedding matrix.
@@ -188,7 +188,7 @@ exactly this distinction).
   run already measured `embed`'s remaining cost (~630ms/step) closely
   enough that this fix's effect is implied by those numbers rather
   than needing a fresh cloud run to re-confirm from scratch.
-- `bf16-native-gpu-gemm.md` — issue #111's fix: a BF16-on-disk weight is
+- [`bf16-native-gpu-gemm.md`](bf16-native-gpu-gemm.md) — issue #111's fix: a BF16-on-disk weight is
   uploaded to the GPU as its raw 16-bit pattern (halving that weight's
   VRAM footprint once cached), widened to `f32` with a tiny CUDA kernel
   compiled at runtime via `nvrtc` and run **on the device itself**, then
@@ -231,7 +231,7 @@ exactly this distinction).
   #106's own 0.32 baseline). Scoped to the single-call GPU path only
   (q/k/v/o, router, `lm_head`, `swiglu`'s three calls); the batched
   MoE expert-matmul path is split off into issue #116.
-- `moe-batched-native-bf16-gemm.md` — issue #116's extension of #111's
+- [`moe-batched-native-bf16-gemm.md`](moe-batched-native-bf16-gemm.md) — issue #116's extension of #111's
   own fix to the *batched* MoE expert-matmul path (#101), deliberately
   left out of #111 itself since the batched equivalent of the cuBLAS
   call that issue found broken for mixed BF16/F32 wasn't confirmed
@@ -255,7 +255,7 @@ exactly this distinction).
   step) and its own weight cache shows zero misses, meaning it's
   CPU-bound compute (RoPE/QK-norm/attention), not something this
   issue's own fix touches.
-- `raw/` — the unedited log output `run_gpu_qualification.sh` downloads
+- [`raw/`](raw/) — the unedited log output `run_gpu_qualification.sh` downloads
   from each run, one file per run, timestamped and tagged by provider in
   the name (`-runpod-`, or `-gcp-`/untagged for the two kept for future
   use). The `.md` files above are the write-up; `raw/` is the evidence
