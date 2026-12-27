@@ -1,0 +1,266 @@
+== 2026-12-27T21:20:20Z ==
+== nvidia-smi ==
+Sun Dec 27 21:20:20 2026       
++-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 595.112.07             Driver Version: 595.112.07     CUDA Version: 13.2     |
++-----------------------------------------+------------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|                                         |                        |               MIG M. |
+|=========================================+========================+======================|
+|   0  NVIDIA A100 80GB PCIe          On  |   00000000:00:0F.0 Off |                    0 |
+| N/A   33C    P0             54W /  300W |       0MiB /  81920MiB |      0%      Default |
+|                                         |                        |             Disabled |
++-----------------------------------------+------------------------+----------------------+
+
++-----------------------------------------------------------------------------------------+
+| Processes:                                                                              |
+|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |
+|        ID   ID                                                               Usage      |
+|=========================================================================================|
+|  No running processes found                                                             |
++-----------------------------------------------------------------------------------------+
+== nproc (vCPU count) ==
+252
+== free -h (system RAM) ==
+               total        used        free      shared  buff/cache   available
+Mem:           944Gi       152Gi       323Gi        42Gi       515Gi       792Gi
+Swap:             0B          0B          0B
+== Checking for cuBLAS runtime (matches quern's pinned cuda-12000 feature) ==
+libcublas.so already present -- skipping install
+== Installing Rust (rustup, stable) ==
+rustc 1.101.0 (4fe83d837 2026-12-22)
+== Cloning quern @ issue-121-simd-dequantize ==
+07d84fdaeca9b818176397669c3189d97153364c
+== cargo build --release --features gpu ==
+   Compiling libloading v0.9.1
+   Compiling smallvec v1.16.7
+   Compiling sharded-slab v0.1.7
+   Compiling httpdate v1.0.4
+   Compiling either v1.19.0
+   Compiling tiny_http v0.12.0
+   Compiling tracing-log v0.2.0
+   Compiling syn v3.0.10
+   Compiling regex-automata v0.4.19
+   Compiling memmap2 v0.9.12
+   Compiling sysinfo v0.40.5
+   Compiling rayon v1.12.0
+   Compiling tracing-serde v0.2.1
+   Compiling matchers v0.2.0
+   Compiling minijinja-contrib v3.1.0
+   Compiling tracing-attributes v0.1.32
+   Compiling tracing v0.1.45
+   Compiling tracing-subscriber v0.3.24
+   Compiling quern v0.1.0 (/root/quern)
+    Finished `release` profile [optimized] target(s) in 10.20s
+== Downloading Qwen/Qwen3-30B-A3B (sharded, ~61GB) ==
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/config.json -> /root/models/Qwen3-30B-A3B/config.json
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/vocab.json -> /root/models/Qwen3-30B-A3B/vocab.json
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/merges.txt -> /root/models/Qwen3-30B-A3B/merges.txt
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/tokenizer.json -> /root/models/Qwen3-30B-A3B/tokenizer.json
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/tokenizer_config.json -> /root/models/Qwen3-30B-A3B/tokenizer_config.json
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model.safetensors.index.json -> /root/models/Qwen3-30B-A3B/model.safetensors.index.json
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00001-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00001-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00002-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00002-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00003-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00003-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00004-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00004-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00005-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00005-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00006-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00006-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00007-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00007-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00008-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00008-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00009-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00009-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00010-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00010-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00011-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00011-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00012-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00012-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00013-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00013-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00014-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00014-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00015-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00015-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00016-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00016-of-00016.safetensors
+fatto: modello pronto in /root/models/Qwen3-30B-A3B
+== Generation: BF16 (60 tokens, --max-vram-pct 50, RUST_LOG=debug) ==
+== Generated text (BF16) ==
+{"timestamp":"2026-12-27T21:26:02.631088Z","level":"INFO","fields":{"message":"GPU active for matmul (cuBLAS)"},"target":"quern::gpu"}
+{"timestamp":"2026-12-27T21:26:02.951740Z","level":"INFO","fields":{"message":"model weights loaded","load_ms":64064.31},"target":"quern::generate"}
+{"timestamp":"2026-12-27T21:26:02.951816Z","level":"INFO","fields":{"message":"model loaded","family":"qwen3","layers":48,"d":2048,"heads":32,"kv_heads":4,"vocab":151936,"ctx":40960},"target":"quern::generate"}
+,{"timestamp":"2026-12-27T21:26:10.790255Z","level":"INFO","fields":{"message":"generation complete","prefill_tokens":10,"prefill_ms":1881.78,"prefill_tokens_per_sec":5.31,"decode_tokens":60,"decode_ms":5956.26,"decode_tokens_per_sec":10.07,"context_len":69,"finish_reason":"length"},"target":"quern::generate"}
+
+
+== Per-decode-step breakdown (BF16) ==
+n=59 decode steps
+
+        step       attn_ms        moe_ms      embed_ms    lm_head_ms   gpu_gemm_ns   gpu_dtoh_ns  ram_decode_ns   ram_lock_ns      gpu_miss      ram_miss
+           1         25.17         99.88         0.007          5.78       2825083      34939753             0        104876           282             0
+           2         24.51         92.85         0.005          5.67       2505078      36384382             0        104885           318             0
+           3         24.38         74.07         0.004          4.55       2307397      40182936             0         98102           177             0
+           4         25.50        147.09         0.004          5.40       2793841      33452208             0        109672           270             0
+           5         25.15         67.88         0.005          4.48       2392183      37296751             0        103551           159             0
+           6         26.14         74.47         0.005          4.90       2642643      36744989             0        115191           165             0
+           7         26.02         74.97         0.004         14.41       2490816      36772493             0        102453           135             0
+           8         26.88         71.56         0.004          4.03       2556159      36511642             0        100978           111             0
+           9         26.88         68.95         0.004          4.55       2423650      38230206             0        102249           159             0
+          10         27.27         63.91         0.004          4.00       2329676      42274958             0        112425           102             0
+          11         28.77         60.73         0.004         10.00       2415400      38758616             0         99488            66             0
+          12         28.10         64.71         0.004          3.90       2419613      37701239             0        100661            87             0
+          13         28.17         48.76         0.004          3.44       2184270      39425293             0         97478            33             0
+          14         29.98         64.06         0.004          3.97       2678906      37759406             0        102637            93             0
+          15         29.11         63.87         0.004         24.71       2499818      37211423             0        102001           129             0
+          16         31.48         68.03         0.006          3.87       2823108      36700829             0        121336            78             0
+          17         31.09         58.53         0.005          3.75       2441046      38616059             0        127188            63             0
+          18         32.11         56.79         0.006          3.89       2615207      37441708             0        111408            84             0
+          19         32.59         57.06         0.005          4.00       2542636      37628469             0        121014            87             0
+          20         33.37         62.73         0.004          3.61       2574998      37359823             0        109673            54             0
+          21         37.54         69.65         0.005          4.67       2659317      36656038             0        186994           156             0
+          22         34.51         53.54         0.004          3.78       2545641      37617470             0        220926            60             0
+          23         33.62         55.16         0.004          3.84       2524937      37601187             0        126393            72             0
+          24         33.49         59.66         0.004          7.79       2384500      37428599             0        104503            51             0
+          25         33.61         51.73         0.004          3.60       2295372      38891931             0        101502            51             0
+          26         34.04         48.30         0.004          3.46       2265422      39464754             0        100824            30             0
+          27         34.80         54.64         0.004          3.57       2274082      41990758             0        213702            42             0
+          28         35.12         56.25         0.008          8.95       2358894      37365362             0        158318            48             0
+          29         35.13         58.25         0.005          3.79       2414825      37517047             0        106674            75             0
+          30         35.51         53.06         0.004          3.69       2307364      38439185             0        107363            63             0
+          31         42.16         57.40         0.004          4.23       2431259      38140096             0        112034            87             0
+          32         36.58         53.90         0.004          6.57       2361342      39324534             0        106146            45             0
+          33         36.46         47.02         0.004          3.30       2187781      39831291             0        103259            12             0
+          34         37.00         46.97         0.004          3.52       2236520      39454152             0        102371            21             0
+          35         41.57         46.65         0.005          3.38       2216983      39891314             0        102518            18             0
+          36         38.30         49.59         0.004          5.41       2305863      39291574             0        105034            36             0
+          37         38.32         60.32         0.005          3.64       2439139      37192587             0        106350            54             0
+          38         38.71         46.52         0.004          3.32       2203054      39861089             0        104372            18             0
+          39         38.82         51.81         0.005          3.41       2228980      40011707             0        105345            24             0
+          40         39.56         50.73         0.004          3.47       2331169      39527589             0        100225            42             0
+          41         41.98         49.25         0.004          7.74       2213457      39577649             0        105043            21             0
+          42         44.54         47.12         0.004          3.39       2246248      39756475             0        104340            21             0
+          43         40.25         46.03         0.005          3.43       2193959      39779187             0        103341            15             0
+          44         41.25         65.15         0.005          4.29       2462227      37516883             0        105155           138             0
+          45         42.02         91.55         0.005          4.50       2649774      35755755             0        110396           165             0
+          46         42.02         53.25         0.004          3.59       2241488      43629446             0        103979            33             0
+          47         42.06         56.36         0.005          3.88       2362105      37901001             0        107535            84             0
+          48         42.90         48.59         0.005          3.48       2289455      39403749             0        106351            30             0
+          49         47.13         58.34         0.004          3.57       2371649      38282066             0        103281            48             0
+          50         43.54         47.73         0.004          3.48       2269013      39289932             0        104244            27             0
+          51         44.43         46.32         0.005          3.40       2319367      39561162             0        118694            15             0
+          52         44.83         46.20         0.004          3.33       2433946      39600621             0        104189            12             0
+          53         45.02         52.49         0.004          6.17       2370879      43433356             0        112311            15             0
+          54         44.96         45.37         0.004          3.31       2252962      40130467             0        108090             9             0
+          55         45.75         46.98         0.013          3.39       2330852      39801839             0        103489            21             0
+          56         45.47         48.63         0.005          3.45       2266351      39543709             0        105593            30             0
+          57         45.65         49.67         0.005          5.01       2245038      44108499             0        100952             9             0
+          58         46.40         52.82         0.004          3.67       2282885      38831806             0        103553            45             0
+          59         46.98         47.05         0.005          3.43       2239715      39820811             0        114096            21             0
+
+Steady-state average over the last 56 of 59 decode steps (first 3 skipped as cold-cache warm-up):
+  embed_ms=0.005  attn_ms=36.80  moe_ms=57.93  lm_head_ms=4.84  (sum=99.57)
+  share: embed=0.0%  attn=37.0%  moe=58.2%  lm_head=4.9%
+
+Per-category cache misses, summed over the same 56 steady-state steps:
+  category    gpu_miss      gpu_MB    ram_miss      ram_MB
+     embed           0         0.0           0         0.0
+      attn           0         0.0           0         0.0
+  mlp_norm           0         0.0           0         0.0
+    router           0         0.0           0         0.0
+   experts        3639     11447.3           0         0.0
+   lm_head           0         0.0           0         0.0
+
+GPU time split over the 56 steady-state steps (upload_ns is cache-miss uploads only; gemm_ns is launch overhead, not kernel time -- see comment above):
+  upload=552.10ms  gemm=133.84ms  dtoh(includes device compute)=2171.11ms
+  share: upload=19.3%  gemm=4.7%  dtoh=76.0%
+
+Host-RAM decode-cache time split over the 56 steady-state steps (decode_ns is BF16->F32 conversion on a miss; lock_ns is every Mutex acquisition on this cache, hit or miss, including the O(n) LRU-eviction scan):
+  decode=0.00ms  lock=6.34ms
+
+GPU weight cache over all 59 decode steps (cumulative, not just steady-state): hits=77771 misses=4416 hit_rate=94.6% miss_bytes=13891534848 (13891.5 MB decoded+uploaded on misses)
+== Generation: INT8 (--quantize) (60 tokens, --max-vram-pct 50, RUST_LOG=debug) ==
+== Generated text (INT8 (--quantize)) ==
+{"timestamp":"2026-12-27T21:29:24.517098Z","level":"INFO","fields":{"message":"GPU active for matmul (cuBLAS)"},"target":"quern::gpu"}
+{"timestamp":"2026-12-27T21:29:24.834227Z","level":"INFO","fields":{"message":"model weights loaded","load_ms":189058.75},"target":"quern::generate"}
+{"timestamp":"2026-12-27T21:29:24.834309Z","level":"INFO","fields":{"message":"model loaded","family":"qwen3","layers":48,"d":2048,"heads":32,"kv_heads":4,"vocab":151936,"ctx":40960},"target":"quern::generate"}
+,{"timestamp":"2026-12-27T21:29:35.036150Z","level":"INFO","fields":{"message":"generation complete","prefill_tokens":10,"prefill_ms":3054.9,"prefill_tokens_per_sec":3.27,"decode_tokens":60,"decode_ms":7146.48,"decode_tokens_per_sec":8.4,"context_len":69,"finish_reason":"length"},"target":"quern::generate"}
+
+
+== Per-decode-step breakdown (INT8 (--quantize)) ==
+n=59 decode steps
+
+        step       attn_ms        moe_ms      embed_ms    lm_head_ms   gpu_gemm_ns   gpu_dtoh_ns  ram_decode_ns   ram_lock_ns      gpu_miss      ram_miss
+           1         26.82        139.90         0.004          4.52       3326715      34167314             0             0           285             0
+           2         26.65        187.18         0.003          4.58       3277694      34922527             0             0           333             0
+           3         28.15         97.14         0.003          3.96       3003406      35301430             0             0           159             0
+           4         31.89        203.75         0.008          4.72       4440877      30892599             0             0           276             0
+           5         30.93        111.32         0.004          4.05       3688358      33020828             0             0           153             0
+           6         31.54        120.53         0.004          4.30       3759078      31993823             0             0           177             0
+           7         29.77        121.56         0.004          3.85       3230788      35474700             0             0           135             0
+           8         29.57        103.26         0.006          4.02       2823535      36930838             0             0           120             0
+           9         30.58         99.85         0.002         17.49       2630279      38545728             0             0           165             0
+          10         32.29        101.94         0.003          3.72       2953736      37027815             0             0           102             0
+          11         29.35         75.99         0.007          3.64       2684515      38373750             0             0            75             0
+          12         29.85         72.86         0.002          3.68       2716236      38680625             0             0            84             0
+          13         32.24         76.60         0.003         10.30       2693464      45392317             0             0            36             0
+          14         30.58         98.35         0.003          3.82       2753962      36622362             0             0           132             0
+          15         31.58         91.77         0.006          3.63       2780058      37507209             0             0            90             0
+          16         32.26         73.32         0.003          6.23       2514155      39268290             0             0            60             0
+          17         39.29         80.34         0.003          3.56       2674805      43830966             0             0            75             0
+          18         31.95         65.19         0.003          3.57       2517810      39065128             0             0            57             0
+          19         32.27         84.91         0.007          4.01       2702727      37098160             0             0           165             0
+          20         32.76         84.89         0.003          9.14       2608907      38487655             0             0            54             0
+          21         33.36         72.16         0.002          3.64       2564652      38758327             0             0            72             0
+          22         33.49         69.75         0.003          3.61       2559896      38250384             0             0            66             0
+          23         34.01         85.81         0.003          8.03       2642535      38036491             0             0            72             0
+          24         34.20         78.27         0.003          3.56       2460725      38192778             0             0            72             0
+          25         34.78         73.46         0.007          3.66       2495437      38905961             0             0            72             0
+          26         35.07         59.02         0.003          3.51       2342258      39436124             0             0            39             0
+          27         35.27         68.53         0.003          4.72       2346893      40247771             0             0            27             0
+          28         35.82         69.85         0.006          3.51       2444119      39512479             0             0            39             0
+          29         39.16         79.98         0.003          3.64       2470607      38471306             0             0            69             0
+          30         36.39         50.86         0.002          3.41       2330244      40492661             0             0            24             0
+          31         38.71         68.90         0.003          6.34       2402699      39794823             0             0            30             0
+          32         37.86         70.03         0.003          3.53       2411817      39945898             0             0            39             0
+          33         38.02         49.54         0.003          3.43       2348015      40936564             0             0            15             0
+          34         38.20         62.72         0.009          7.40       2400248      43554110             0             0            33             0
+          35         39.81         63.85         0.004          8.59       2808869      38810401             0             0            30             0
+          36         38.89         97.81         0.003          3.95       2773695      36876325             0             0           153             0
+          37         38.72         92.80         0.015          3.99       2598674      42345664             0             0           144             0
+          38         40.40         74.11         0.004          6.18       2785340      38174294             0             0            45             0
+          39         38.94         87.93         0.003          3.69       2597667      37325810             0             0            96             0
+          40         47.18         69.73         0.003          3.58       2655529      44040441             0             0            57             0
+          41         41.70         65.95         0.007          6.41       2515477      39250242             0             0            54             0
+          42         42.54         64.92         0.004          3.41       2618189      38688264             0             0            30             0
+          43         42.08         56.23         0.003          3.41       2370600      40500288             0             0            21             0
+          44         42.91         59.18         0.003          3.41       2361556      40235897             0             0            15             0
+          45         43.21         56.33         0.003          5.20       2360540      40508945             0             0            18             0
+          46         46.52         47.78         0.003          3.40       2362180      40720180             0             0             9             0
+          47         43.30         61.62         0.008          3.44       2407645      46069721             0             0            18             0
+          48         46.32         56.89         0.003          3.39       2415840      40362336             0             0            24             0
+          49         44.23         52.86         0.003          4.93       2324420      40300915             0             0            12             0
+          50         46.10         74.42         0.008          3.47       2509873      38782735             0             0            51             0
+          51         49.07         57.01         0.002          3.52       2450294      39934902             0             0            24             0
+          52         47.82         48.67         0.003          3.39       2532723      40765310             0             0             6             0
+          53         45.79         59.83         0.003          8.28       2673966      42437936             0             0            21             0
+          54         46.70         57.47         0.005          3.33       2663434      39639987             0             0            15             0
+          55         48.22         53.34         0.003          3.46       2442863      39848032             0             0            18             0
+          56         50.02         48.28         0.003          3.46       2319808      41030504             0             0             3             0
+          57         51.88         53.84         0.003          3.41       2381582      40039371             0             0            18             0
+          58         49.52         51.66         0.002          3.33       2323778      40847962             0             0             9             0
+          59         47.26         47.45         0.005          3.32       2236559      41221798             0             0             9             0
+
+Steady-state average over the last 56 of 59 decode steps (first 3 skipped as cold-cache warm-up):
+  embed_ms=0.004  attn_ms=38.61  moe_ms=74.74  lm_head_ms=4.67  (sum=118.02)
+  share: embed=0.0%  attn=32.7%  moe=63.3%  lm_head=4.0%
+
+Per-category cache misses, summed over the same 56 steady-state steps:
+  category    gpu_miss      gpu_MB    ram_miss      ram_MB
+     embed           0         0.0           0         0.0
+      attn           0         0.0           0         0.0
+  mlp_norm           0         0.0           0         0.0
+    router           0         0.0           0         0.0
+   experts        3525      5561.2           0         0.0
+   lm_head           0         0.0           0         0.0
+
+GPU time split over the 56 steady-state steps (upload_ns is cache-miss uploads only; gemm_ns is launch overhead, not kernel time -- see comment above):
+  upload=268.67ms  gemm=146.88ms  dtoh(includes device compute)=2201.51ms
+  share: upload=10.3%  gemm=5.6%  dtoh=84.1%
+
+Host-RAM decode-cache time split over the 56 steady-state steps (decode_ns is BF16->F32 conversion on a miss; lock_ns is every Mutex acquisition on this cache, hit or miss, including the O(n) LRU-eviction scan):
+  decode=0.00ms  lock=0.00ms
+
+GPU weight cache over all 59 decode steps (cumulative, not just steady-state): hits=77885 misses=4302 hit_rate=94.8% miss_bytes=6787018752 (6787.0 MB decoded+uploaded on misses)
+== RESULT_MARKER exit=0 (bf16=0 quantize=0) ==

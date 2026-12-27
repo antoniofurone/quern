@@ -294,6 +294,18 @@ are each one question's full story.
   slowdown after the same fixes — traced to a *different*, pre-existing
   cause (their `lm_head`'s hand-rolled CPU loop, never wired to the GPU
   cache at all) now squarely issue #121's scope, not this one's.
+- [`moe-int8-vram-residency-qwen3-30b.md`](moe-int8-vram-residency-qwen3-30b.md) — tests #118's own
+  original motivation directly: does int8's smaller GPU-cache
+  footprint let more of `Qwen3-30B-A3B`'s MoE experts stay resident
+  under VRAM pressure (fewer cache misses) than BF16? **No** — on an
+  A100 80GB at a constrained `--max-vram-pct 50`, BF16 and
+  `--quantize` show essentially the same cache hit rate (94.6% vs
+  94.8%, within noise), and `--quantize` ends up ~1.2x *slower*
+  (10.07 → 8.40 decode tok/s), not faster. Eviction here is driven by
+  genuinely first-touch expert routing each decode step, not by
+  distinct experts failing to fit — a smaller per-entry footprint
+  doesn't help that. Don't reach for `--quantize` as a VRAM-pressure
+  mitigation for MoE models expecting fewer cache misses.
 - [`raw/`](raw/) — the unedited log output `run_gpu_qualification.sh` downloads
   from each run, one file per run, timestamped and tagged by provider in
   the name (`-runpod-`, or `-gcp-`/untagged for the two kept for future
