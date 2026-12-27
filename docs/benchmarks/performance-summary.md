@@ -27,6 +27,18 @@ it and are **not** being backfilled — per "How to keep this current"
 below, this file reports the latest consolidated number per model, not
 a history, so the fix lands the next time each row is re-measured.
 
+**Every number below is single-request, steady-state ("cache-warm")
+decode/prefill throughput** — one request at a time, with warm-up
+steps already excluded where the source `.md` file says so (see e.g.
+`single-request-gpu-decode-profile.md`'s own first-3-steps convention).
+It is **not** comparable to the concurrent/mixed-workload throughput
+numbers in `continuous-batching.md` or any future multi-request
+benchmark: those measure wall-clock under contention for shared
+resources (the rayon pool, a single GPU, `--max-concurrent`'s request
+threads), a different bottleneck than one request's own achievable
+decode speed. A slower per-request number under concurrent load is not
+a regression in this table's sense and should not be read against it.
+
 ## How to keep this current
 
 - **New model gets `--gpu` support, or gets measured for the first
@@ -51,7 +63,7 @@ a history, so the fix lands the next time each row is re-measured.
 | Qwen3-0.6B | 0.6B | Yes (#77, cache: #84) | RTX 4090, RunPod | 10.53 → 26.16 | 13.09 → 57.85 | 4.4x | [`gpu-weight-cache.md`](gpu-weight-cache.md), 2026-12-26 |
 | Qwen2.5-0.5B | 0.5B | Yes (#85, `lm_head` GPU-routed: #125/#126) | CPU: RTX 4090 (#85); `--gpu`: H100 (#125/#126), RunPod — different pods, kept until a same-pod re-measurement exists | 19.9 → 31.7 | 4.94 → 83.88 | **17.0x** | [`gpu-lm-head-qwen2-llama.md`](gpu-lm-head-qwen2-llama.md), 2026-12-27 (supersedes `gpu-wired-forward-pass-qwen2-llama.md`'s own 1.19x — `lm_head` is now GPU-routed too, see that file's own "Follow-up 4") |
 | Llama-3.2-1B | 1B | Yes (#85, `lm_head` GPU-routed: #125/#126) | CPU: RTX 4090 (#85); `--gpu`: H100 (#125/#126), RunPod — different pods, kept until a same-pod re-measurement exists | 9.42 → 19.23 | 2.51 → 59.23 | **23.6x** | [`gpu-lm-head-qwen2-llama.md`](gpu-lm-head-qwen2-llama.md), 2026-12-27 (supersedes `gpu-wired-forward-pass-qwen2-llama.md`'s own 1.26x) |
-| Llama-3.1-8B | 8B | Yes (#85); `lm_head` fix not yet re-measured at this size | RTX 4090, RunPod | 1.68 → 5.81 | 0.81 → 1.40 | 1.73x | [`gpu-wired-forward-pass-qwen2-llama.md`](gpu-wired-forward-pass-qwen2-llama.md), 2026-12-27 — larger-cut addition, not issue #85's core scope, no `qualify.py` battery run against it. Same `llama.rs` code path as the 1B row above, so expected to see a comparable `lm_head` speedup once re-measured — not assumed here. |
+| Llama-3.1-8B | 8B | Yes (#85); `lm_head` fix checked, doesn't apply (#132) | RTX 4090, RunPod | 1.68 → 5.81 | 0.81 → 1.40 | 1.73x | [`gpu-wired-forward-pass-qwen2-llama.md`](gpu-wired-forward-pass-qwen2-llama.md), 2026-12-27 — larger-cut addition, not issue #85's core scope, no `qualify.py` battery run against it. Unlike the row above, `Llama-3.1-8B` has `tie_word_embeddings: false` (a separate, untied `lm_head.weight`), so #125/#126's tied-embedding fix never touched it — confirmed by measurement, not assumed: base-vs-PR decode was statistically unchanged (6.96 → 6.64 tok/s, see `gpu-lm-head-qwen2-llama.md`'s "Follow-up: Llama-3.1-8B"). This row's 1.73x stands as current, not stale. |
 | Gemma 1 | up to 7B | **No** — deferred to whenever Gemma 2/3/4 support lands as a new model (1st-gen only, already superseded upstream) | — | — | — | — | #85 (scope decision, no measurement) |
 | GPT-2 (`model.rs`) | up to 1.5B (`gpt2-xl`) | **No** — no realistic production use at any size this family ships; kept as an educational/baseline model, not a `--gpu` target | — | — | — | — | #85 (scope decision, no measurement) |
 
@@ -60,8 +72,12 @@ a history, so the fix lands the next time each row is re-measured.
 `lm_head` through the same GPU matmul every other weight already
 used — see `gpu-lm-head-qwen2-llama.md` for the full before/after
 (same pod, not mixed with the older CPU baseline the way this table's
-own numbers are). `Llama-3.1-8B`'s row still reflects the pre-fix
-number: not yet re-measured at that size, so not assumed equal here.
+own numbers are). `Llama-3.1-8B`'s row keeps its pre-fix number on
+purpose, not because it's stale: issue #132 measured it directly and
+found the fix doesn't
+apply to this checkpoint at all (`tie_word_embeddings: false`, a
+separate `lm_head.weight` already going through the ordinary GPU
+matmul path since #85 — no hand-rolled loop for #125/#126 to replace).
 `Qwen3-0.6B`'s `lm_head` was already GPU-routed from the start (#77),
 so its 4.4x was never affected by this gap in the first place.
 
