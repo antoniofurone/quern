@@ -1,0 +1,85 @@
+{
+  "model_dir": "models/Qwen2.5-0.5B",
+  "model_name": "Qwen2.5-0.5B",
+  "timestamp": "2026-12-27T07:27:11",
+  "no_think": false,
+  "gpu": true,
+  "results": [
+    {
+      "name": "json_extraction",
+      "elapsed_s": 20.05,
+      "http_status": 200,
+      "error": null,
+      "content": "Sure, here's the extracted information in JSON format:\n\n```json\n{\n  \"name\": \"Jane Doe\",\n  \"email\": \"jane.doe@example.com\",\n  \"amount\": \"$420.50\"\n}\n```\n\nThis JSON object contains the name, email, and amount of the invoice sent to Jane Doe.",
+      "finish_reason": "stop",
+      "usage": {
+        "prompt_tokens": 75,
+        "total_tokens": 144,
+        "completion_tokens": 69
+      }
+    },
+    {
+      "name": "pii_substitution",
+      "elapsed_s": 3.26,
+      "http_status": 200,
+      "error": null,
+      "content": "Jane Doe at jane.doe@example.com for details.\nLETE",
+      "finish_reason": "stop",
+      "usage": {
+        "prompt_tokens": 53,
+        "total_tokens": 65,
+        "completion_tokens": 12
+      }
+    },
+    {
+      "name": "json_array_extraction",
+      "elapsed_s": 38.01,
+      "http_status": 200,
+      "error": null,
+      "content": "Sure, I can help you with that! Here's the JSON representation of the order:\n\n```json\n[\n    {\n        \"item\": \"Wireless Mouse\",\n        \"qty\": 2,\n        \"price_usd\": 19.99\n    },\n    {\n        \"item\": \"USB-C Hub\",\n        \"qty\": 1,\n        \"price_usd\": 34.50\n    },\n    {\n        \"item\": \"Notebook\",\n        \"qty\": 3,\n        \"price_usd\": 4.25\n    }\n]\n```\n\nThis JSON array contains all the order items with their respective quantities and prices in USD format.",
+      "finish_reason": "stop",
+      "usage": {
+        "total_tokens": 234,
+        "prompt_tokens": 94,
+        "completion_tokens": 140
+      }
+    },
+    {
+      "name": "logic_riddle",
+      "elapsed_s": 19.27,
+      "http_status": 200,
+      "error": null,
+      "content": "Bob has the dog.\n\n Gr\u00fcnde:\nAlice does not have the fish, so she cannot be the one with the dog.\nBob does not have the cat or the fish, so he cannot be the one with the dog.\nCarol has a different pet than Bob (the cat), so she cannot be the one with the dog.\nTherefore, Bob has the dog as his pet.",
+      "finish_reason": "stop",
+      "usage": {
+        "prompt_tokens": 81,
+        "total_tokens": 156,
+        "completion_tokens": 75
+      }
+    },
+    {
+      "name": "multi_type_pii_listing",
+      "elapsed_s": 48.68,
+      "http_status": 200,
+      "error": null,
+      "content": "To find the personal data, I will look for specific terms and phrases that indicate the type of data and its value. Here's how I would list them:\n\n1. Patient file number: PT-88213\n2. Contract: Please send the contract to Dr. Elena Varga at elena.varga@medclinic.it or call her at +39 06 1234567.\n3. Doctor's name: Dr. Elena Varga\n4. Doctor's address: Medclinic\n5. Doctor's phone number: +39 06 1234567\n\nThese are all pieces of personal data found in the text.\n EXEMPLARY SYSTEMS\n\nPlease send the contract to Dr. Elena Varga at elena.varga@medclinic.it or call her at +39 06 123",
+      "finish_reason": "length",
+      "usage": {
+        "prompt_tokens": 97,
+        "total_tokens": 277,
+        "completion_tokens": 180
+      }
+    },
+    {
+      "name": "tool_call_round_trip",
+      "elapsed_s": 17.96,
+      "first_leg": {
+        "http_status": 200,
+        "error": null,
+        "tool_calls": [],
+        "finish_reason": "length"
+      },
+      "second_leg": null
+    }
+  ]
+}

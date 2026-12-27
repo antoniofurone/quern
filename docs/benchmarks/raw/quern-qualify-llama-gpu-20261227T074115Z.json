@@ -1,0 +1,99 @@
+{
+  "model_dir": "models/Llama-3.2-1B-Instruct",
+  "model_name": "Llama-3.2-1B-Instruct",
+  "timestamp": "2026-12-27T08:02:29",
+  "no_think": false,
+  "gpu": true,
+  "results": [
+    {
+      "name": "json_extraction",
+      "elapsed_s": 15.06,
+      "http_status": 200,
+      "error": null,
+      "content": "Here's the extracted information in JSON format:\n\n```json\n{\n  \"name\": \"Invoice\",\n  \"email\": \"jane.doe@example.com\",\n  \"amount\": 420.50\n}\n```",
+      "finish_reason": "stop",
+      "usage": {
+        "completion_tokens": 43,
+        "total_tokens": 131,
+        "prompt_tokens": 88
+      }
+    },
+    {
+      "name": "pii_substitution",
+      "elapsed_s": 3.81,
+      "http_status": 200,
+      "error": null,
+      "content": "Contact Jane Doe at [EMAIL] for details.",
+      "finish_reason": "stop",
+      "usage": {
+        "completion_tokens": 10,
+        "total_tokens": 79,
+        "prompt_tokens": 69
+      }
+    },
+    {
+      "name": "json_array_extraction",
+      "elapsed_s": 37.23,
+      "http_status": 200,
+      "error": null,
+      "content": "Here's the JSON array of extracted line items:\n\n```json\n[\n  {\n    \"item\": \"2x Wireless Mouse\",\n    \"qty\": 2,\n    \"price_usd\": 19.98\n  },\n  {\n    \"item\": \"1x USB-C Hub\",\n    \"qty\": 1,\n    \"price_usd\": 34.50\n  },\n  {\n    \"item\": \"3x Notebook\",\n    \"qty\": 3,\n    \"price_usd\": 4.25\n  }\n]\n```",
+      "finish_reason": "stop",
+      "usage": {
+        "total_tokens": 217,
+        "prompt_tokens": 105,
+        "completion_tokens": 112
+      }
+    },
+    {
+      "name": "logic_riddle",
+      "elapsed_s": 1.23,
+      "http_status": 200,
+      "error": null,
+      "content": "Fish",
+      "finish_reason": "stop",
+      "usage": {
+        "completion_tokens": 1,
+        "prompt_tokens": 97,
+        "total_tokens": 98
+      }
+    },
+    {
+      "name": "multi_type_pii_listing",
+      "elapsed_s": 20.05,
+      "http_status": 200,
+      "error": null,
+      "content": "Here's the list of personal data found in the text:\n\n1. TYPE: Elena Varga\n2. TYPE: elena.varga@medclinic.it\n3. TYPE: +39 06\n4. TYPE: 1234567\n5. TYPE: PT-88213",
+      "finish_reason": "stop",
+      "usage": {
+        "completion_tokens": 59,
+        "prompt_tokens": 104,
+        "total_tokens": 163
+      }
+    },
+    {
+      "name": "tool_call_round_trip",
+      "elapsed_s": 12.65,
+      "first_leg": {
+        "http_status": 200,
+        "error": null,
+        "tool_calls": [
+          {
+            "id": "call_5",
+            "type": "function",
+            "function": {
+              "arguments": "{\"city\":\"Paris\"}",
+              "name": "get_weather"
+            }
+          }
+        ],
+        "finish_reason": "tool_calls"
+      },
+      "second_leg": {
+        "http_status": 200,
+        "error": null,
+        "content": "I'm sorry, but I cannot verify the weather in Paris.",
+        "finish_reason": "stop"
+      }
+    }
+  ]
+}

@@ -16,8 +16,31 @@ write results down later" — that belongs here instead, as a memory-note
 habit, not as its own issue (issue #68 was opened, then closed, over
 exactly this distinction).
 
+**[`performance-summary.md`](performance-summary.md)** is the one-table
+answer to "what's the current throughput for model X, and on what
+hardware" — one row per model, updated in place as new runs supersede
+old ones, maintained as new models get `--gpu` support or get
+re-measured. Start there for a cross-model comparison; the files below
+are each one question's full story.
+
 ## Files
 
+- [`performance-summary.md`](performance-summary.md) — the maintained cross-model
+  table (see above) — not a per-issue write-up, kept separate from the
+  list below.
+- [`gpu-wired-forward-pass-qwen2-llama.md`](gpu-wired-forward-pass-qwen2-llama.md) — issue #85's end-to-end GPU
+  wiring for `arch/qwen2.rs` and `arch/llama.rs` (mirroring #77's own
+  `qwen3.rs` wiring, reusing #84's weight cache from the start — no
+  separate uncached measurement needed here). **Run, on RunPod** —
+  correctness: byte-identical CPU vs. `--gpu` on all three checkpoints
+  tested (`Qwen2.5-0.5B`, `Llama-3.2-1B`, and a larger, out-of-scope
+  cut, `Llama-3.1-8B`). Throughput: `--gpu` wins on both prefill and
+  decode at every size tested, decode speedup growing with model size
+  (1.19x → 1.26x → 1.73x). Also answers a second question on the same
+  hardware: `--quantize` combined with `--gpu` is ~3.3-3.7x **slower**
+  than the default BF16 cache combined with `--gpu` — confirms, not
+  contradicts, the README's own "`--quantize` is a RAM optimization,
+  not a speed one" note.
 - [`gpu-offload-cuda.md`](gpu-offload-cuda.md) — issue #61's real-GPU correctness check: does
   `gpu::GpuMatmul::matmul_wt`'s cuBLAS call produce correct numbers on an
   actual CUDA device? **Passed**, on RunPod — see that file.
