@@ -237,24 +237,60 @@ extern "C" __global__ void bf16_bits_to_f32(float *out, const unsigned short *in
 /// [`BF16_BITS_TO_F32_KERNEL_SRC`] above). Unlike BF16's pure bit-shift,
 /// int8 widening is `f32 = i8_value * row_scale` (symmetric per-row
 /// quantization, see `safetensors.rs`'s own `QuantizedTensor` doc
-/// comment) -- `row_width` elements per row, so element `i` belongs to
-/// row `i / row_width`. `inp` is passed as `unsigned char` rather than
-/// `signed char` only because `cudarc`'s own `DeviceRepr` support is
-/// exercised elsewhere in this module for `u16` (see `bf16_bits_to_f32`
-/// above), not `i8` -- the Rust side uploads each `i8` byte's own bit
-/// pattern as a `u8` (`v as u8`, a lossless reinterpretation, not a
-/// value conversion), and this kernel casts it straight back to
-/// `signed char` before the multiply, so the round trip is exact.
+/// comment) -- `row_width` elements per row. Launched on a **2D** grid
+/// (see [`int8_widen_launch_config`]) with `blockIdx.y` carrying the row
+/// index directly and `blockIdx.x`/`threadIdx.x` the column within it,
+/// so every thread gets its row for free from the launch geometry
+/// instead of computing `i / row_width` itself -- found on real hardware
+/// (RunPod, 2026-12-27, after this issue's first cache-sharing fix
+/// landed) to be the actual reason `--quantize` stayed as slow on GPU as
+/// before that fix: a 64-bit integer division per element, once per
+/// matmul call (every cache hit still re-widens), versus BF16's own
+/// widening kernel paying only a bit-shift. `inp` is passed as `unsigned
+/// char` rather than `signed char` only because `cudarc`'s own
+/// `DeviceRepr` support is exercised elsewhere in this module for `u16`
+/// (see `bf16_bits_to_f32` above), not `i8` -- the Rust side uploads
+/// each `i8` byte's own bit pattern as a `u8` (`v as u8`, a lossless
+/// reinterpretation, not a value conversion), and this kernel casts it
+/// straight back to `signed char` before the multiply, so the round
+/// trip is exact.
 #[cfg(feature = "gpu")]
 const INT8_BITS_TO_F32_KERNEL_SRC: &str = r#"
 extern "C" __global__ void int8_bits_to_f32(float *out, const unsigned char *inp, const float *scales, size_t row_width, size_t numel) {
-    size_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < numel) {
-        signed char v = (signed char)inp[i];
-        out[i] = ((float)v) * scales[i / row_width];
+    size_t row = blockIdx.y;
+    size_t col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col < row_width) {
+        size_t i = row * row_width + col;
+        if (i < numel) {
+            signed char v = (signed char)inp[i];
+            out[i] = ((float)v) * scales[row];
+        }
     }
 }
 "#;
+
+/// Thread-block width for [`INT8_BITS_TO_F32_KERNEL_SRC`]'s column
+/// dimension -- arbitrary beyond "a multiple of the warp size", chosen to
+/// match [`cudarc::driver::LaunchConfig::for_num_elems`]'s own default so
+/// this kernel's per-thread occupancy is the same ballpark as every other
+/// kernel in this module.
+#[cfg(feature = "gpu")]
+const INT8_WIDEN_BLOCK_DIM_X: u32 = 1024;
+
+/// Builds the 2D [`LaunchConfig`] [`INT8_BITS_TO_F32_KERNEL_SRC`] needs:
+/// `grid_dim.y == rows` puts each row in its own block row, so the
+/// kernel reads it straight from `blockIdx.y` -- never a per-element
+/// division. Shared by every call site (the single-call path, the
+/// batched path, and the unit test below) so this geometry is computed
+/// in exactly one place.
+#[cfg(feature = "gpu")]
+fn int8_widen_launch_config(row_width: usize, rows: usize) -> LaunchConfig {
+    LaunchConfig {
+        grid_dim: ((row_width as u32).div_ceil(INT8_WIDEN_BLOCK_DIM_X), rows as u32, 1),
+        block_dim: (INT8_WIDEN_BLOCK_DIM_X, 1, 1),
+        shared_mem_bytes: 0,
+    }
+}
 
 /// Whether a CUDA device is actually available and could be initialized --
 /// not just "some NVIDIA driver file exists" the way `hw::gpu_summary`'s
@@ -1240,10 +1276,11 @@ impl GpuMatmul {
         // (fixed by whichever call first populated this cache entry,
         // using this same `n`/`m` -- a tensor's own shape never changes
         // between calls), `w_dev.scales` has exactly `m` elements (one
-        // per row, `numel / row_width`), and `w_f32` was just allocated
-        // to that same `numel` -- the kernel's own bounds check (`i <
-        // numel`) never reads or writes past any of the three buffers,
-        // and `i / row_width` never exceeds `scales`'s own last index.
+        // per row), and `w_f32` was just allocated to that same `numel`
+        // -- the kernel's own bounds checks (`col < row_width`, then `i <
+        // numel`) never read or write past any of the three buffers, and
+        // `blockIdx.y` (passed as `m` rows below) never exceeds
+        // `scales`'s own last index.
         unsafe {
             stream
                 .launch_builder(int8_to_f32)
@@ -1252,7 +1289,7 @@ impl GpuMatmul {
                 .arg(&w_dev.scales)
                 .arg(&row_width)
                 .arg(&numel)
-                .launch(LaunchConfig::for_num_elems(numel as u32))
+                .launch(int8_widen_launch_config(row_width, m))
         }
         .map_err(|e| format!("INT8->F32 conversion kernel launch failed: {e:?}"))?;
         self.convert_ns.fetch_add(convert_start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -1374,7 +1411,7 @@ impl GpuMatmul {
         let row_width = n;
         let mut w_dev: Vec<Arc<CudaSlice<f32>>> = Vec::with_capacity(batch_size);
         for i in 0..batch_size {
-            let int8_widened = self.int8_to_f32.as_ref().and_then(|int8_to_f32| int8_w_batch[i]().map(|(data, scales)| self.upload_and_widen_int8(&stream, int8_to_f32, keys[i], &data, &scales, row_width, numel)));
+            let int8_widened = self.int8_to_f32.as_ref().and_then(|int8_to_f32| int8_w_batch[i]().map(|(data, scales)| self.upload_and_widen_int8(&stream, int8_to_f32, keys[i], &data, &scales, row_width, m, numel)));
             let bf16_widened = || self.bf16_to_f32.as_ref().and_then(|bf16_to_f32| bf16_w_batch[i]().map(|bits| self.upload_and_widen_bf16(&stream, bf16_to_f32, keys[i], &|| &*bits, numel)));
             let dev = match int8_widened.or_else(bf16_widened) {
                 Some(Ok(w)) => w,
@@ -1424,7 +1461,7 @@ impl GpuMatmul {
     // Same `too_many_arguments` allowance and reasoning as
     // `matmul_wt_int8_cached`'s own.
     #[allow(clippy::too_many_arguments)]
-    fn upload_and_widen_int8(&self, stream: &Arc<CudaStream>, int8_to_f32: &CudaFunction, key: &str, data: &[i8], scales: &[f32], row_width: usize, numel: usize) -> Result<Arc<CudaSlice<f32>>, String> {
+    fn upload_and_widen_int8(&self, stream: &Arc<CudaStream>, int8_to_f32: &CudaFunction, key: &str, data: &[i8], scales: &[f32], row_width: usize, rows: usize, numel: usize) -> Result<Arc<CudaSlice<f32>>, String> {
         let w_dev = self.cached_upload_int8(stream, key, data, scales)?;
         let mut w_f32 = stream.alloc_zeros::<f32>(numel).map_err(|e| format!("device alloc (int8->f32 scratch) failed: {e:?}"))?;
         let convert_start = std::time::Instant::now();
@@ -1438,7 +1475,7 @@ impl GpuMatmul {
                 .arg(&w_dev.scales)
                 .arg(&row_width)
                 .arg(&numel)
-                .launch(LaunchConfig::for_num_elems(numel as u32))
+                .launch(int8_widen_launch_config(row_width, rows))
         }
         .map_err(|e| format!("INT8->F32 conversion kernel launch failed: {e:?}"))?;
         self.convert_ns.fetch_add(convert_start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -1935,7 +1972,7 @@ mod tests {
                 .arg(&scales_dev)
                 .arg(&row_width)
                 .arg(&numel)
-                .launch(LaunchConfig::for_num_elems(numel as u32))
+                .launch(int8_widen_launch_config(row_width, rows))
         }
         .expect("kernel launch should succeed on a real device");
         let actual = stream.clone_dtoh(&out_dev).unwrap();
