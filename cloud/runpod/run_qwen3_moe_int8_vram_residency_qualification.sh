@@ -51,12 +51,15 @@ SSH="ssh -i $KEY_FILE -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 -o
 echo "== Uploading remote/qwen3_moe_int8_vram_residency_check.sh ==" >&2
 scp -i "$KEY_FILE" -o StrictHostKeyChecking=accept-new -P "$SSH_PORT" -q \
   "$SCRIPT_DIR/remote/qwen3_moe_int8_vram_residency_check.sh" "root@$PUBLIC_IP:~/qwen3_moe_int8_vram_residency_check.sh"
-echo "== Uploading remote/analyze_breakdown.py (shared parser) ==" >&2
-scp -i "$KEY_FILE" -o StrictHostKeyChecking=accept-new -P "$SSH_PORT" -q \
-  "$SCRIPT_DIR/remote/analyze_breakdown.py" "root@$PUBLIC_IP:~/analyze_breakdown.py"
 
+# No need to separately upload remote/analyze_breakdown.py: it's already
+# tracked in the repo at that same path, so the remote script's own `git
+# clone` brings it in. A prior version of this script pre-created
+# ~/quern/cloud/runpod/remote via `mkdir -p` to scp it there ahead of
+# time -- that left a non-empty ~/quern behind, which made `git clone`
+# fail outright (confirmed on a real pod, 2026-12-27).
 echo "== Running it on the pod (model download alone is ~61GB -- expect a while; two full generations back to back, BF16 then --quantize) ==" >&2
-$SSH "root@$PUBLIC_IP" "mkdir -p ~/quern/cloud/runpod/remote && cp ~/analyze_breakdown.py ~/quern/cloud/runpod/remote/analyze_breakdown.py 2>/dev/null; chmod +x ~/qwen3_moe_int8_vram_residency_check.sh && ~/qwen3_moe_int8_vram_residency_check.sh '$BRANCH' '$MODEL_REPO' '$MAX_TOKENS' '$VRAM_PCT'"
+$SSH "root@$PUBLIC_IP" "chmod +x ~/qwen3_moe_int8_vram_residency_check.sh && ~/qwen3_moe_int8_vram_residency_check.sh '$BRANCH' '$MODEL_REPO' '$MAX_TOKENS' '$VRAM_PCT'"
 REMOTE_EXIT=$?
 
 echo "== Downloading result summary and both raw JSON-trace logs ==" >&2
