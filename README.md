@@ -44,7 +44,7 @@ the whole system, which buries any one model's forward pass under a
 scheduler, a batching engine, kernel dispatch.
 
 `quern` takes the opposite trade on both fronts: each architecture gets its
-own direct forward pass (`model.rs` for GPT-2, `gemma.rs` for Gemma, ...),
+own direct forward pass (`arch/model.rs` for GPT-2, `arch/gemma.rs` for Gemma, ...),
 plain `Vec<f32>` with explicit shapes, no generic tensor type, no trait
 dispatch. Each forward pass reads top to bottom as the literal sequence of
 operations on its real weights. This isn't just aesthetics: it's why the
@@ -95,28 +95,38 @@ actually running, not to deciding the next command.
 ```
 Cargo.toml
 src/
-  main.rs         entry point: dispatches to models::run ("models" subcommand) or generate::run
+  main.rs         entry point: dispatches to cli::models::run ("models" subcommand),
+                   serve::server::run ("serve") or generate::run
   json.rs         minimal JSON parser (config.json, vocab.json, safetensors header)
-  safetensors.rs  reader for model.safetensors, single-file or sharded, F32/BF16
-  bpe.rs          byte-level BPE tokenizer shared by GPT-2, Qwen2 (vocab.json +
-                   merges.txt) and Llama 3 (same scheme, embedded in tokenizer.json),
-                   each with its own pre-tokenizer regex
-  sp_bpe.rs       Gemma's SentencePiece-style BPE tokenizer (tokenizer.json, byte-fallback)
-  model.rs        Gpt2Model struct: weight loading and inference forward pass
-  gemma.rs        GemmaModel struct: weight loading and inference forward pass
-  qwen2.rs        Qwen2Model struct: weight loading and inference forward pass
-  llama.rs        LlamaModel struct: weight loading and inference forward pass
-  models.rs       CLI: `quern models list|rm`, local model folder management
   ops.rs          numeric operations: matmul, layernorm, softmax, gelu, rmsnorm, RoPE
                    (+ llama3 frequency rescaling), causal_gqa_attention, silu
   gpu.rs          optional `gpu` feature (issue #61): cudarc/cuBLAS matmul,
-                   wired into qwen3.rs's forward pass behind --gpu (issue #77)
-  cache.rs        BoundedCache: generic budget-bounded, LRU-evicting cache
-                   (issue #96) -- used by gpu.rs's weight-upload cache today,
-                   designed to also serve a future host-RAM decoded-weight cache
+                   wired into qwen2/llama/qwen3's forward passes behind --gpu
+                   (issues #77/#85)
   rng.rs          pseudo-random generator (xorshift64*) for sampling
   generate.rs     CLI: arg parsing, autoregressive loop, sampling, LoadedModel dispatch
-  server.rs       CLI: `quern serve`, minimal OpenAI-compatible HTTP server (issue #6)
+  arch/           model-architecture forward passes, one file per family (issue #85)
+    model.rs        Gpt2Model struct: weight loading and inference forward pass
+    gemma.rs        GemmaModel struct: weight loading and inference forward pass
+    qwen2.rs        Qwen2Model struct: weight loading and inference forward pass
+    llama.rs        LlamaModel struct: weight loading and inference forward pass
+    qwen3.rs        Qwen3Model struct: weight loading and inference forward pass (dense + MoE)
+  weights/        tensor loading and the RAM/BF16 decode caching layer
+    safetensors.rs  reader for model.safetensors, single-file or sharded, F32/BF16
+    cache.rs        BoundedCache: generic budget-bounded, LRU-evicting cache
+                     (issue #96) -- used by gpu.rs's weight-upload cache and the
+                     host-RAM decoded-weight cache
+  serve/          HTTP server and chat-template rendering
+    server.rs       CLI: `quern serve`, minimal OpenAI-compatible HTTP server (issue #6)
+    chat.rs         chat-template rendering for --chat/serve (issue #54), real Jinja2
+                     via minijinja, not reimplemented by hand per family
+  text/           tokenizers
+    bpe.rs          byte-level BPE tokenizer shared by GPT-2, Qwen2 (vocab.json +
+                     merges.txt) and Llama 3 (same scheme, embedded in tokenizer.json),
+                     each with its own pre-tokenizer regex
+    sp_bpe.rs       Gemma's SentencePiece-style BPE tokenizer (tokenizer.json, byte-fallback)
+  cli/            non-generation CLI subcommands
+    models.rs       `quern models list|rm`, local model folder management
 scripts/
   fetch_hf_model.py   downloads config/tokenizer/weights from a (possibly gated,
                        possibly sharded) Hugging Face repo into a folder
@@ -126,14 +136,18 @@ scripts/
                        (see Qualification below)
 ```
 
-Modules are split by responsibility: `json.rs`/`safetensors.rs` only know how to read
-bytes and know nothing about the model; `bpe.rs`/`sp_bpe.rs` only know how to convert
-text<->id for their own family; `model.rs`/`gemma.rs`/`qwen2.rs`/`llama.rs` only know
-how to run their forward pass; `generate.rs` orchestrates everything for the CLI,
-dispatching to whichever family a given `config.json` declares. A piece of math
-genuinely identical across families (e.g. `ops::causal_gqa_attention`, shared by
-Gemma, Qwen2 and Llama 3) lives once in `ops.rs` rather than being copied into each
-model's own file.
+Modules are split by responsibility, grouped into directories once there was more
+than one file per concern: `json.rs`/`weights/safetensors.rs` only know how to read
+bytes and know nothing about the model; `text/bpe.rs`/`text/sp_bpe.rs` only know how
+to convert text<->id for their own family; `arch/model.rs`/`arch/gemma.rs`/
+`arch/qwen2.rs`/`arch/llama.rs`/`arch/qwen3.rs` only know how to run their forward
+pass; `generate.rs` orchestrates everything for the CLI, dispatching to whichever
+family a given `config.json` declares. A piece of math genuinely identical across
+families (e.g. `ops::causal_gqa_attention`, shared by Gemma, Qwen2 and Llama 3) lives
+once in `ops.rs` rather than being copied into each model's own file. `main.rs`,
+`generate.rs`, `gpu.rs`, `ops.rs`, `hw.rs`, `rng.rs` and `json.rs` stay at the `src/`
+root: either the entry point, or genuinely cross-cutting leaf code every group above
+depends on.
 
 ## Supported model families
 
@@ -142,19 +156,30 @@ with its full forward-pass diagram, config parameters, and weight/tokenizer
 format:
 
 - [GPT-2](docs/models/gpt2.md) (`gpt2`, `distilgpt2`, `gpt2-medium`, ...) — the
-  first supported family.
+  first supported family. **No `--gpu` support** and none planned: this
+  family tops out around 1.5B params (`gpt2-xl`), with no realistic
+  production use at any size it ships, so GPU dispatch isn't worth wiring
+  in (see issue #85).
 - [Gemma](docs/models/gemma.md) (1st generation, e.g. `google/gemma-2b`) —
   the first non-GPT-2 architecture: RoPE, RMSNorm, grouped/multi-query
   attention, GeGLU. Gemma 2, 3, 3n and 4 use different config shapes and are rejected
-  with an explicit error rather than silently mishandled.
+  with an explicit error rather than silently mishandled. **No `--gpu`
+  support yet**: deferred (issue #85) to whenever a newer Gemma
+  generation lands as its own model here, rather than wiring it into a
+  1st-generation architecture Google itself has moved past.
 - [Qwen2/Qwen2.5](docs/models/qwen2.md) (e.g. `Qwen/Qwen2.5-0.5B`, ungated) —
   closest to Gemma's architecture (RoPE, GQA reuse the same code), but plain
   RMSNorm, SwiGLU, and q/k/v projection biases that Gemma 1 doesn't have.
+  **`--gpu` supported** (issue #85): scales to 72B and is actively deployed
+  in production today, unlike GPT-2/Gemma 1 above.
 - [Llama 3.2](docs/models/llama.md) (e.g. `meta-llama/Llama-3.2-1B`,
   **gated**) — closest to Qwen2's architecture (RoPE, GQA, RMSNorm, SwiGLU
   all reuse the same code), but no bias anywhere (like Gemma 1) and a RoPE
   frequency rescaling (`ops::RopeScaling`) none of the other three families
   need, letting it run at a much longer context than it was pretrained on.
+  **`--gpu` supported** (issue #85): the same reasoning as Qwen2/2.5 above
+  — Llama 3's wider family scales to 70B+ and is probably the single most
+  deployed open-weight LLM family today.
 - [Qwen3](docs/models/qwen3.md) (e.g. `Qwen/Qwen3-0.6B`, ungated) —
   closest to Qwen2's architecture; the one real addition is QK-Norm (a
   per-head RMSNorm on Q and K before RoPE), plus no attention bias and an
@@ -166,14 +191,24 @@ format:
   #65](https://github.com/antoniofurone/quern/issues/65)) — same file,
   same attention code; only the FFN block differs per layer (a per-token
   router picks a top-k subset of expert MLPs instead of running one dense
-  one, see `src/qwen3.rs`'s own doc comment). Correctness of the routing
+  one, see `src/arch/qwen3.rs`'s own doc comment). Correctness of the routing
   math (`ops::moe_topk`) is unit-tested locally; neither MoE checkpoint
   fits this project's own dev machine (30B+ total params), so the
   forward pass itself was qualified on rented hardware instead (see
   [Qualification](#qualification)) — **confirmed working** against real
   `Qwen3-30B-A3B` weight data, including a same-pod CPU-vs-`--gpu`
   comparison; see `docs/benchmarks/qwen3-moe-qualification.md` for the
-  full results (and the real, still-slow throughput numbers).
+  full results (and the real, still-slow throughput numbers). **`--gpu`
+  supported** (issue #77), both dense and MoE paths — the first family
+  this was wired into.
+
+`--gpu` support is per model family, not global (see
+[Build](#build) below for the `--features gpu` build flag it also
+needs): wired into `arch/qwen2.rs`, `arch/llama.rs` and `arch/qwen3.rs`
+(dense + MoE) as of issue #85, specifically because all three still scale
+to a production-realistic size and are actively used/maintained upstream
+— not into `arch/model.rs` (GPT-2) or `arch/gemma.rs` (Gemma 1), for the
+reasons given next to each above.
 
 See [issue #2](https://github.com/antoniofurone/quern/issues/2) for
 extending the forward pass to further architectures.
@@ -187,9 +222,34 @@ cargo build --release
 The binary is created at `target/release/quern` — run it as
 `./target/release/quern ...`, or `cargo install --path .` to put a plain
 `quern` on your `PATH` (typically `~/.cargo/bin`, already there if Rust
-was installed via `rustup`). Every example below uses the bare `quern`
-form for readability; substitute `./target/release/quern` for it if you
-haven't installed it.
+was installed via `rustup`). Concrete, directly copy-pasteable example
+commands below (the ones with a `$` prompt or a real model path) spell
+out `./target/release/quern` so they work whether or not you've
+installed it; abstract usage lines (e.g. `quern --model-dir DIR [...]`)
+use the bare `quern` form since they're a signature to read, not a
+command to run as-is — substitute `./target/release/quern` or your
+installed `quern` for those too.
+
+GPU offload (`--gpu`, see [Generating text](#generating-text) below) is
+an opt-in **build-time** feature, not just a runtime flag — the default
+build above does not include it:
+
+```bash
+cargo build --release --features gpu
+```
+
+This links `cudarc`'s CUDA/cuBLAS bindings (loaded at *runtime* via
+`dlopen`, so no CUDA toolkit needs to be installed just to build — see
+`Cargo.toml`'s `[features]` section) and is required for `--gpu`/
+`--max-vram-pct` to have any effect on `arch/qwen2.rs`, `arch/llama.rs`
+and `arch/qwen3.rs` (dense and MoE) — GPT-2 and Gemma 1 don't read either
+flag (see their own sections under
+[Supported model families](#supported-model-families) for why). Passing
+`--gpu` to a binary built *without* this feature, or running it where no
+real CUDA device is available, logs a warning and falls back to the CPU
+path rather than failing — see issues #61/#77/#85 and
+`docs/benchmarks/gpu-offload-cuda.md` for how that's confirmed on real
+hardware.
 
 ## Testing
 
@@ -207,7 +267,7 @@ same logits as a single pass over the whole sequence:
 - GPT-2's two such tests need `models/distilgpt2` (see below).
 - Qwen2's two such tests need `models/Qwen2.5-0.5B`, ungated, same as
   `distilgpt2` — no token required, just a download.
-- Qwen3's one such test needs `models/Qwen3-0.6B`, ungated, same as
+- Qwen3's three such tests need `models/Qwen3-0.6B`, ungated, same as
   `Qwen2.5-0.5B` (dense checkpoint only — see
   [Supported model families](#supported-model-families) for why the MoE
   variants aren't covered by a real-weights test here).
@@ -217,23 +277,43 @@ same logits as a single pass over the whole sequence:
   themselves with a message rather than failing if the folder isn't
   present, since not every contributor will have gone through that.
 
-The five `incremental_forward_matches_single_pass_forward` tests above
-(one per family: `model.rs`/`gemma.rs`/`qwen2.rs`/`qwen3.rs`/`llama.rs`)
-are `#[ignore]`d by default — `cargo test` alone skips all five and
-finishes in seconds rather than minutes, since every other test is a
-cheap pure-unit one. Each loads a full real model and runs two forward
-passes, which `cargo test`'s default parallelism runs concurrently with
-everything else, several heavy loads competing for RAM at once (seen
-directly, running `cargo test` for the MoE work in #65: ~7GB peak RSS
-with all five in parallel). Running them serially instead doesn't make
-them faster — same total CPU-bound work either way, confirmed: 1103s in
-parallel vs. 1107s serial on this project's own dev machine — but it
-caps peak RAM to roughly one model's worth instead of five's, which
-matters more on a constrained machine than wall-clock time does. Run
-them explicitly, before a PR that touches a forward pass:
+The seven `#[ignore]`d tests above (one `incremental_forward_matches_single_pass_forward`
+each for `arch/model.rs`/`arch/gemma.rs`/`arch/qwen2.rs`/`arch/llama.rs`, plus
+`arch/qwen3.rs`'s three: the same test, `batched_forward_matches_sequential_forward_per_item`
+and `moe_single_token_matches_grouped_dispatch_at_batch_size_one`) are skipped
+by `cargo test` alone, which finishes in seconds rather than minutes since
+every other test is a cheap pure-unit one. Each loads a full real model and
+runs at least two forward passes, which `cargo test`'s default parallelism
+runs concurrently with everything else, several heavy loads competing for
+RAM at once (seen directly, running `cargo test` for the MoE work in #65:
+~7GB peak RSS with all five families-worth in parallel, back when there were
+five of these tests, one per family). Running them serially instead doesn't
+make them faster — same total CPU-bound work either way, confirmed: 1103s in
+parallel vs. 1107s serial on this project's own dev machine at the time — but
+it caps peak RAM to roughly one model's worth instead of five's, which
+matters more on a constrained machine than wall-clock time does. Run them
+explicitly, before a PR that touches a forward pass:
 
 ```bash
 cargo test -- --ignored --test-threads=1
+```
+
+`arch/qwen3.rs`'s three tests used to each call its `load_real_model()` test
+helper independently — three separate disk loads of `Qwen3-0.6B` in one
+`cargo test` run. Issue #85 made that helper cache the load in a
+`static OnceLock` instead, so every test after the first just borrows the
+same loaded model: measured directly on this project's current dev machine,
+the full `--ignored --test-threads=1` run (all seven tests) went from ~51s to
+~43s.
+
+When a change only touches one family's forward pass, running all seven is
+wasted time: filter by the module path `cargo test` prints for each
+(`arch::qwen2::tests::...` etc.) to run just that family's real-weights
+test(s), e.g. after a `qwen2.rs`/`llama.rs` change:
+
+```bash
+cargo test --release -- --ignored --test-threads=1 arch::qwen2
+cargo test --release -- --ignored --test-threads=1 arch::llama
 ```
 
 ## Benchmarking
@@ -290,18 +370,33 @@ full list of options.
 
 Provisioning and tearing down that rented hardware itself is scripted
 too, not done by hand against a cloud console under time pressure:
-**`cloud/runpod/` is the default platform for this** (currently just
-issue #61's GPU correctness check, the first thing this project
-actually needed real cloud hardware for — see `docs/benchmarks/` for
-recorded results). It's the default because it's the one that actually
-worked: AWS and GCP were both tried first and both blocked on the same
-cause, a new/low-usage account's GPU quota defaulting to `0` (AWS:
-manual review with no fixed turnaround; GCP: denied outright, same
-underlying wall surfacing differently). `cloud/aws/` and `cloud/gcp/`
-are kept, not deleted — ready for whenever a reason to use a
-hyperscaler specifically comes up (a GPU model RunPod doesn't offer, a
-company landing zone requirement, etc.) — but RunPod is where to start
-unless something concrete calls for one of the other two.
+**`cloud/runpod/` is the default platform for this**. It's the default
+because it's the one that actually worked: AWS and GCP were both tried
+first and both blocked on the same cause, a new/low-usage account's GPU
+quota defaulting to `0` (AWS: manual review with no fixed turnaround;
+GCP: denied outright, same underlying wall surfacing differently).
+`cloud/aws/` and `cloud/gcp/` are kept, not deleted — ready for whenever
+a reason to use a hyperscaler specifically comes up (a GPU model RunPod
+doesn't offer, a company landing zone requirement, etc.) — but RunPod is
+where to start unless something concrete calls for one of the other two.
+
+Each qualification run is a single script, invoked manually (provision →
+run → download result → always tear down, whether it passed or not), not
+left running unattended:
+
+```bash
+cloud/runpod/run_gpu_qualification.sh             # issue #61: bare cuBLAS kernel correctness
+cloud/runpod/run_forward_pass_qualification.sh    # issue #77: Qwen3-0.6B, CPU vs --gpu + qualify.py
+cloud/runpod/run_qwen3_moe_qualification.sh       # issue #65: Qwen3-30B-A3B MoE forward pass
+```
+
+See `cloud/runpod/README.md`'s own "Usage" section for the full current
+list (several more MoE-specific variants exist for the GPU
+weight-cache/batched-GEMM work under `docs/benchmarks/`) and for cost
+and safety notes — every script accepts an optional branch/commit
+argument (defaults to the current one) and tears its pod down on exit
+either way. Results land in `docs/benchmarks/raw/`, written up in
+`docs/benchmarks/*.md`.
 
 ## Downloading a model
 
@@ -363,7 +458,7 @@ quern models rm NAME [--models-dir DIR] [--yes]
 ```
 
 ```
-$ quern models list
+$ ./target/release/quern models list
 distilgpt2             337.9 MB   6 layer, d=768, 12 head, vocab=50257, ctx=1024
 ```
 
@@ -524,7 +619,7 @@ quern --model-dir DIR [--seed N] [--temp X] [--max N] [--max-ram-pct N] [--quant
   preferring one no other thread is actively mid-call on under
   `--continuous-batching`/`--max-concurrent`, though that preference narrows
   rather than eliminates a real bookkeeping gap between this budget and the
-  VRAM genuinely still resident at a given instant (see `cache.rs`'s own doc
+  VRAM genuinely still resident at a given instant (see `weights/cache.rs`'s own doc
   comment). Default `80` — deliberately higher than `--max-ram-pct`'s `50`,
   since a GPU's VRAM isn't normally shared with an entire host OS the way
   RAM is; the remaining headroom is for the per-call activation buffers
@@ -567,7 +662,7 @@ quern --model-dir DIR [--seed N] [--temp X] [--max N] [--max-ram-pct N] [--quant
   `tokenizer_config.json`'s `chat_template`, a Jinja2 template string
   executed with an actual Jinja engine -- `minijinja` plus
   `minijinja-contrib`'s `pycompat` for the Python string methods these
-  templates lean on -- not reimplemented by hand per family; see `chat.rs`,
+  templates lean on -- not reimplemented by hand per family; see `serve/chat.rs`,
   [issue #54](https://github.com/antoniofurone/quern/issues/54)) instead of
   treating `"prompt"` as raw-text completion: `"prompt"` becomes the user
   turn. Fails with a clear error if the repo doesn't publish a
@@ -711,7 +806,7 @@ internally; the HTTP layer doesn't expose it in this first version). A
 real multi-turn tool-execution loop — the model calls
 a tool, the caller runs it, the result is fed back as a new turn, a
 second request asks the model to continue — now works end to end (issue
-#60; see `examples/agents/langchain_tool_loop.py`, actually run against a
+#60; see `examples/agents/lc/langchain_tool_loop.py`, actually run against a
 live server, not just curl). One caveat found while testing it: an
 open-ended agent-executor loop (letting a framework decide on its own
 when to stop calling tools, rather than bounding it to one round like
@@ -777,7 +872,7 @@ landed and been qualified on real hardware, not just written: a real
 GPU offload path (issue #61, closed — a `GpuMatmul` cuBLAS kernel
 confirmed correct on real hardware, see
 `docs/benchmarks/gpu-offload-cuda.md`; issue #77, closed — wires it
-into `qwen3.rs`'s forward pass behind `--gpu`, confirmed correct
+into `arch/qwen3.rs`'s forward pass behind `--gpu`, confirmed correct
 end-to-end on a real RTX 4090 for both the dense and MoE paths, see
 `docs/benchmarks/gpu-wired-forward-pass.md`: on `Qwen3-0.6B`, `--gpu`
 decode is actually *slower* than CPU, prefill faster; on the much
@@ -830,7 +925,7 @@ found after the fact (a cache hit under `--continuous-batching`/
 `--max-concurrent` can be evicted while another thread is still using
 it — memory-safe either way, but it narrows rather than eliminates a
 budget-bookkeeping gap); not yet re-verified on real GPU hardware. The
-same host-RAM weight cache in `safetensors.rs` has an even cruder
+same host-RAM weight cache in `weights/safetensors.rs` has an even cruder
 all-or-nothing caching scheme than the GPU one did, discovered while
 investigating this — split off into its own issue (#98), a
 deliberately larger, separate follow-up (it touches `get_f32_view`'s

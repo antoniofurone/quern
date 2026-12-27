@@ -45,11 +45,12 @@
 //! as for the other three families: `forward` only processes the new
 //! tokens, starting at `start_pos`.
 
-use crate::bpe::Bpe;
+use crate::text::bpe::Bpe;
+use crate::gpu;
 use crate::hw;
 use crate::json;
-use crate::ops::{add_in_place, apply_rope, causal_gqa_attention, matmul_wt, rmsnorm, silu, RopeScaling};
-use crate::safetensors::{ModelWeights, TensorView};
+use crate::ops::{add_in_place, apply_rope, causal_gqa_attention, rmsnorm, silu, RopeScaling};
+use crate::weights::safetensors::{ModelWeights, TensorView};
 use std::fs;
 
 pub struct LlamaConfig {
@@ -85,6 +86,11 @@ pub struct LlamaModel {
     pub cfg: LlamaConfig,
     tensors: ModelWeights,
     layers: Vec<Layer>,
+    /// GPU/CPU matmul dispatch (issue #85, mirroring Qwen3's #77 wiring) --
+    /// see `gpu::Matmul`'s own doc comment. Every weight-matrix matmul in
+    /// `forward` goes through this instead of calling `ops::matmul_wt`
+    /// directly.
+    matmul: gpu::Matmul,
 }
 
 /// Accumulated K/V for one layer: each entry is one position,
@@ -111,8 +117,13 @@ impl LlamaModel {
     /// `hw.rs`); above that, the model is memory-mapped instead of read
     /// whole into memory (see `ModelWeights::load_dir`). `quantize`
     /// converts weight matrices to int8 after loading (see
-    /// `ModelWeights::quantize`, issue #4).
-    pub fn load(dir: &str, max_ram_pct: u8, quantize: bool) -> Result<(LlamaModel, Bpe), String> {
+    /// `ModelWeights::quantize`, issue #4). `use_gpu`/`max_vram_pct`
+    /// request GPU offload for every matmul in `forward` (issue #85) --
+    /// same contract as `Qwen3Model::load`'s: `gpu::Matmul::new` itself
+    /// falls back to the CPU when the `gpu` feature isn't built in, no
+    /// CUDA device is available, or GPU init fails, in which case
+    /// `max_vram_pct` is simply unused.
+    pub fn load(dir: &str, max_ram_pct: u8, quantize: bool, use_gpu: bool, max_vram_pct: u8) -> Result<(LlamaModel, Bpe), String> {
         let config_path = join(dir, "config.json");
         let config_src = fs::read_to_string(&config_path).map_err(|e| format!("{config_path}: {e}"))?;
         let config = json::parse(&config_src)?;
@@ -192,7 +203,7 @@ impl LlamaModel {
         }
 
         let cfg = LlamaConfig { vocab, ctx, d, heads, kv_heads, head_dim, layers: layers_n, ff, eps, rope_theta, rope_scaling, eos_token_id };
-        let model = LlamaModel { cfg, tensors, layers };
+        let model = LlamaModel { cfg, tensors, layers, matmul: gpu::Matmul::new(use_gpu, max_vram_pct) };
 
         let bpe = Bpe::load_llama3(&join(dir, "tokenizer.json"))?;
         Ok((model, bpe))
@@ -204,6 +215,15 @@ impl LlamaModel {
     /// `forward` ever passes here.
     fn tensor(&self, name: &str) -> TensorView<'_> {
         self.tensors.get_f32_view(name).unwrap_or_else(|e| panic!("tensore '{name}' risolto a load() ma non a forward(): {e}"))
+    }
+
+    /// `name`'s raw BF16 bit pattern, or `None` if it's F32 on disk (see
+    /// `gpu::Matmul::matmul_wt_cached_bf16_or_f32`'s own doc) -- same
+    /// panic contract as [`LlamaModel::tensor`] for the "name genuinely
+    /// missing" case (ruled out by `load`), but a missing BF16 encoding is
+    /// a legitimate, expected outcome here, not a bug.
+    fn tensor_bf16_bits(&self, name: &str) -> Option<std::borrow::Cow<'_, [u16]>> {
+        self.tensors.get_bf16_bits(name).unwrap_or_else(|e| panic!("tensore '{name}' risolto a load() ma non a forward(): {e}"))
     }
 
     /// Creates an empty KV cache, one entry per layer, for a new sequence.
@@ -238,15 +258,9 @@ impl LlamaModel {
             let ln1_w = self.tensor(&layer.ln1_w);
             let h = rmsnorm(&x, tn, d, &ln1_w, self.cfg.eps, false);
 
-            let q_w = self.tensor(&layer.q_w);
-            let mut q = matmul_wt(&h, &q_w, tn, d, q_dim);
-            drop(q_w);
-            let k_w = self.tensor(&layer.k_w);
-            let mut k_new = matmul_wt(&h, &k_w, tn, d, kv_dim);
-            drop(k_w);
-            let v_w = self.tensor(&layer.v_w);
-            let v_new = matmul_wt(&h, &v_w, tn, d, kv_dim);
-            drop(v_w);
+            let mut q = self.matmul.matmul_wt_cached_bf16_or_f32(&h, &layer.q_w, &|| self.tensor_bf16_bits(&layer.q_w), &|| self.tensor(&layer.q_w), tn, d, q_dim);
+            let mut k_new = self.matmul.matmul_wt_cached_bf16_or_f32(&h, &layer.k_w, &|| self.tensor_bf16_bits(&layer.k_w), &|| self.tensor(&layer.k_w), tn, d, kv_dim);
+            let v_new = self.matmul.matmul_wt_cached_bf16_or_f32(&h, &layer.v_w, &|| self.tensor_bf16_bits(&layer.v_w), &|| self.tensor(&layer.v_w), tn, d, kv_dim);
 
             apply_rope(&mut q, tn, heads, hd, start_pos, self.cfg.rope_theta, scaling);
             apply_rope(&mut k_new, tn, kv_heads, hd, start_pos, self.cfg.rope_theta, scaling);
@@ -254,25 +268,19 @@ impl LlamaModel {
             lc.v.extend_from_slice(&v_new);
 
             let att = causal_gqa_attention(&q, &lc.k, &lc.v, tn, heads, kv_heads, hd, start_pos);
-            let o_w = self.tensor(&layer.o_w);
-            let proj = matmul_wt(&att, &o_w, tn, q_dim, d);
+            let proj = self.matmul.matmul_wt_cached_bf16_or_f32(&att, &layer.o_w, &|| self.tensor_bf16_bits(&layer.o_w), &|| self.tensor(&layer.o_w), tn, q_dim, d);
             add_in_place(&mut x, &proj);
 
             // MLP block (pre-norm + residual): SwiGLU, silu(gate) * up.
             let ln2_w = self.tensor(&layer.ln2_w);
             let h = rmsnorm(&x, tn, d, &ln2_w, self.cfg.eps, false);
-            let gate_w = self.tensor(&layer.gate_w);
-            let mut gate = matmul_wt(&h, &gate_w, tn, d, ff);
-            drop(gate_w);
+            let mut gate = self.matmul.matmul_wt_cached_bf16_or_f32(&h, &layer.gate_w, &|| self.tensor_bf16_bits(&layer.gate_w), &|| self.tensor(&layer.gate_w), tn, d, ff);
             for e in gate.iter_mut() {
                 *e = silu(*e);
             }
-            let up_w = self.tensor(&layer.up_w);
-            let up = matmul_wt(&h, &up_w, tn, d, ff);
-            drop(up_w);
+            let up = self.matmul.matmul_wt_cached_bf16_or_f32(&h, &layer.up_w, &|| self.tensor_bf16_bits(&layer.up_w), &|| self.tensor(&layer.up_w), tn, d, ff);
             let fuse: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| g * u).collect();
-            let down_w = self.tensor(&layer.down_w);
-            let down = matmul_wt(&fuse, &down_w, tn, ff, d);
+            let down = self.matmul.matmul_wt_cached_bf16_or_f32(&fuse, &layer.down_w, &|| self.tensor_bf16_bits(&layer.down_w), &|| self.tensor(&layer.down_w), tn, ff, d);
             add_in_place(&mut x, &down);
         }
 
@@ -299,7 +307,7 @@ mod tests {
     /// a generous budget; this test doesn't need that cache's speed
     /// benefit for a five-token prompt).
     fn load_real_model() -> Option<(LlamaModel, Bpe)> {
-        match LlamaModel::load("models/Llama-3.2-1B", 1, false) {
+        match LlamaModel::load("models/Llama-3.2-1B", 1, false, false, gpu::DEFAULT_MAX_VRAM_PCT) {
             Ok(pair) => Some(pair),
             Err(_) => {
                 eprintln!("skipping: models/Llama-3.2-1B not present (gated model, needs a Hugging Face token)");

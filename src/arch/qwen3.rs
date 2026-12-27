@@ -87,12 +87,12 @@
 //! KV cache and incremental decoding work exactly as for GPT-2/Gemma/
 //! Qwen2: `forward` only processes the new tokens, starting at `start_pos`.
 
-use crate::bpe::Bpe;
+use crate::text::bpe::Bpe;
 use crate::gpu;
 use crate::hw;
 use crate::json;
 use crate::ops::{add_in_place, apply_rope, causal_gqa_attention, moe_topk, rmsnorm, silu};
-use crate::safetensors::{ModelWeights, TensorView};
+use crate::weights::safetensors::{ModelWeights, TensorView};
 use rayon::prelude::*;
 use std::fs;
 use std::time::Instant;
@@ -1018,14 +1018,24 @@ mod tests {
     /// families' tests loading concurrently, can OOM a modest machine at
     /// a generous budget; this test doesn't need that cache's speed
     /// benefit for a short prompt).
-    fn load_real_model() -> Option<(Qwen3Model, Bpe)> {
-        match Qwen3Model::load("models/Qwen3-0.6B", 1, false, false, gpu::DEFAULT_MAX_VRAM_PCT) {
-            Ok(pair) => Some(pair),
-            Err(_) => {
-                eprintln!("skipping: models/Qwen3-0.6B not present");
-                None
-            }
-        }
+    ///
+    /// Loads once per test binary run, not once per test (issue #85's
+    /// local-test-time measurement): three `#[ignore]`d tests below each
+    /// used to call this independently, so `cargo test -- --ignored
+    /// --test-threads=1` paid for three separate disk loads of the same
+    /// `Qwen3-0.6B` checkpoint -- `OnceLock` makes every caller after the
+    /// first just borrow the same loaded model instead.
+    fn load_real_model() -> Option<&'static (Qwen3Model, Bpe)> {
+        static MODEL: std::sync::OnceLock<Option<(Qwen3Model, Bpe)>> = std::sync::OnceLock::new();
+        MODEL
+            .get_or_init(|| match Qwen3Model::load("models/Qwen3-0.6B", 1, false, false, gpu::DEFAULT_MAX_VRAM_PCT) {
+                Ok(pair) => Some(pair),
+                Err(_) => {
+                    eprintln!("skipping: models/Qwen3-0.6B not present");
+                    None
+                }
+            })
+            .as_ref()
     }
 
     /// Same property `model.rs`/`gemma.rs`/`qwen2.rs`'s equivalent tests

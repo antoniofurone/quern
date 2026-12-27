@@ -1,0 +1,275 @@
+== 2026-12-27T07:41:32Z ==
+== nvidia-smi ==
+Sun Dec 27 07:41:32 2026       
++-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 595.112.13             Driver Version: 595.112.13     CUDA Version: 13.2     |
++-----------------------------------------+------------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|                                         |                        |               MIG M. |
+|=========================================+========================+======================|
+|   0  NVIDIA GeForce RTX 4090        On  |   00000000:C1:00.0 Off |                  Off |
+|  0%   33C    P8             18W /  450W |       1MiB /  24564MiB |      0%      Default |
+|                                         |                        |                  N/A |
++-----------------------------------------+------------------------+----------------------+
+
++-----------------------------------------------------------------------------------------+
+| Processes:                                                                              |
+|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |
+|        ID   ID                                                               Usage      |
+|=========================================================================================|
+|  No running processes found                                                             |
++-----------------------------------------------------------------------------------------+
+== Checking for cuBLAS runtime (matches quern's pinned cuda-12000 feature) ==
+libcublas.so already present -- skipping install
+== Installing Rust (rustup, stable) ==
+rustc 1.101.0 (4fe83d837 2026-12-22)
+== Cloning quern @ issue-85-gpu-qwen2-llama-and-reorg ==
+d5be4073fe5362beafb6d1b4ec2e651e271856bd
+== Downloading Qwen2.5-0.5B (ungated, no token needed) ==
+scarico https://huggingface.co/Qwen/Qwen2.5-0.5B/resolve/main/config.json -> models/Qwen2.5-0.5B/config.json
+scarico https://huggingface.co/Qwen/Qwen2.5-0.5B/resolve/main/vocab.json -> models/Qwen2.5-0.5B/vocab.json
+scarico https://huggingface.co/Qwen/Qwen2.5-0.5B/resolve/main/merges.txt -> models/Qwen2.5-0.5B/merges.txt
+scarico https://huggingface.co/Qwen/Qwen2.5-0.5B/resolve/main/tokenizer.json -> models/Qwen2.5-0.5B/tokenizer.json
+scarico https://huggingface.co/Qwen/Qwen2.5-0.5B/resolve/main/tokenizer_config.json -> models/Qwen2.5-0.5B/tokenizer_config.json
+scarico https://huggingface.co/Qwen/Qwen2.5-0.5B/resolve/main/model.safetensors -> models/Qwen2.5-0.5B/model.safetensors
+fatto: modello pronto in models/Qwen2.5-0.5B
+== Downloading Llama-3.2-1B (gated -- using ~/.hf_token, scp'd in by the orchestrator, not logged) ==
+scarico https://huggingface.co/meta-llama/Llama-3.2-1B/resolve/main/config.json -> models/Llama-3.2-1B/config.json
+scarico https://huggingface.co/meta-llama/Llama-3.2-1B/resolve/main/tokenizer.json -> models/Llama-3.2-1B/tokenizer.json
+scarico https://huggingface.co/meta-llama/Llama-3.2-1B/resolve/main/tokenizer_config.json -> models/Llama-3.2-1B/tokenizer_config.json
+scarico https://huggingface.co/meta-llama/Llama-3.2-1B/resolve/main/model.safetensors -> models/Llama-3.2-1B/model.safetensors
+fatto: modello pronto in models/Llama-3.2-1B
+== Downloading Llama-3.2-1B-Instruct (gated, same license as the base repo -- quern serve/qualify.py need a real chat_template, which the base repo doesn't publish) ==
+scarico https://huggingface.co/meta-llama/Llama-3.2-1B-Instruct/resolve/main/config.json -> models/Llama-3.2-1B-Instruct/config.json
+scarico https://huggingface.co/meta-llama/Llama-3.2-1B-Instruct/resolve/main/tokenizer.json -> models/Llama-3.2-1B-Instruct/tokenizer.json
+scarico https://huggingface.co/meta-llama/Llama-3.2-1B-Instruct/resolve/main/tokenizer_config.json -> models/Llama-3.2-1B-Instruct/tokenizer_config.json
+scarico https://huggingface.co/meta-llama/Llama-3.2-1B-Instruct/resolve/main/model.safetensors -> models/Llama-3.2-1B-Instruct/model.safetensors
+fatto: modello pronto in models/Llama-3.2-1B-Instruct
+== Downloading Llama-3.1-8B (gated, larger production-realistic cut -- issue #85) ==
+scarico https://huggingface.co/meta-llama/Llama-3.1-8B/resolve/main/config.json -> models/Llama-3.1-8B/config.json
+scarico https://huggingface.co/meta-llama/Llama-3.1-8B/resolve/main/tokenizer.json -> models/Llama-3.1-8B/tokenizer.json
+scarico https://huggingface.co/meta-llama/Llama-3.1-8B/resolve/main/tokenizer_config.json -> models/Llama-3.1-8B/tokenizer_config.json
+scarico https://huggingface.co/meta-llama/Llama-3.1-8B/resolve/main/model.safetensors.index.json -> models/Llama-3.1-8B/model.safetensors.index.json
+scarico https://huggingface.co/meta-llama/Llama-3.1-8B/resolve/main/model-00001-of-00004.safetensors -> models/Llama-3.1-8B/model-00001-of-00004.safetensors
+scarico https://huggingface.co/meta-llama/Llama-3.1-8B/resolve/main/model-00002-of-00004.safetensors -> models/Llama-3.1-8B/model-00002-of-00004.safetensors
+scarico https://huggingface.co/meta-llama/Llama-3.1-8B/resolve/main/model-00003-of-00004.safetensors -> models/Llama-3.1-8B/model-00003-of-00004.safetensors
+scarico https://huggingface.co/meta-llama/Llama-3.1-8B/resolve/main/model-00004-of-00004.safetensors -> models/Llama-3.1-8B/model-00004-of-00004.safetensors
+fatto: modello pronto in models/Llama-3.1-8B
+== cargo build --release --features gpu ==
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded lazy_static v1.5.1
+  Downloaded matchers v0.2.0
+  Downloaded httpdate v1.0.4
+  Downloaded cfg-if v1.0.5
+  Downloaded chunked_transfer v1.5.0
+  Downloaded itoa v1.0.19
+  Downloaded tracing-serde v0.2.1
+  Downloaded either v1.19.0
+  Downloaded libloading v0.9.1
+  Downloaded crossbeam-deque v0.8.8
+  Downloaded quote v1.0.47
+  Downloaded nu-ansi-term v0.50.3
+  Downloaded thread_local v1.1.10
+  Downloaded zmij v1.0.23
+  Downloaded tracing-log v0.2.0
+  Downloaded crossbeam-utils v0.8.23
+  Downloaded memmap2 v0.9.12
+  Downloaded once_cell v1.21.4
+  Downloaded minijinja-contrib v3.1.0
+  Downloaded pin-project-lite v0.2.19
+  Downloaded tracing-attributes v0.1.32
+  Downloaded ascii v1.1.0
+  Downloaded crossbeam-epoch v0.9.21
+  Downloaded unicode-ident v1.0.27
+  Downloaded log v0.4.35
+  Downloaded tiny_http v0.12.0
+  Downloaded sharded-slab v0.1.7
+  Downloaded proc-macro2 v1.0.107
+  Downloaded tracing-core v0.1.37
+  Downloaded rayon-core v1.13.0
+  Downloaded smallvec v1.16.7
+  Downloaded serde_core v1.0.230
+  Downloaded tracing v0.1.45
+  Downloaded memchr v2.8.4
+  Downloaded serde v1.0.230
+  Downloaded serde_json v1.0.157
+  Downloaded rayon v1.12.0
+  Downloaded aho-corasick v1.1.5
+  Downloaded tracing-subscriber v0.3.24
+  Downloaded minijinja v3.1.0
+  Downloaded sysinfo v0.40.5
+  Downloaded syn v3.0.10
+  Downloaded regex-syntax v0.8.12
+  Downloaded cudarc v0.19.10
+  Downloaded regex-automata v0.4.19
+  Downloaded libc v0.2.192
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.27
+   Compiling serde_core v1.0.230
+   Compiling crossbeam-utils v0.8.23
+   Compiling crossbeam-epoch v0.9.21
+   Compiling crossbeam-deque v0.8.8
+   Compiling libc v0.2.192
+   Compiling zmij v1.0.23
+   Compiling tracing-core v0.1.37
+   Compiling serde v1.0.230
+   Compiling cfg-if v1.0.5
+   Compiling serde_json v1.0.157
+   Compiling regex-syntax v0.8.12
+   Compiling log v0.4.35
+   Compiling rayon-core v1.13.0
+   Compiling memchr v2.8.4
+   Compiling once_cell v1.21.4
+   Compiling itoa v1.0.19
+   Compiling lazy_static v1.5.1
+   Compiling pin-project-lite v0.2.19
+   Compiling cudarc v0.19.10
+   Compiling sharded-slab v0.1.7
+   Compiling thread_local v1.1.10
+   Compiling tracing-log v0.2.0
+   Compiling libloading v0.9.1
+   Compiling nu-ansi-term v0.50.3
+   Compiling chunked_transfer v1.5.0
+   Compiling minijinja v3.1.0
+   Compiling smallvec v1.16.7
+   Compiling either v1.19.0
+   Compiling httpdate v1.0.4
+   Compiling syn v3.0.10
+   Compiling ascii v1.1.0
+   Compiling tiny_http v0.12.0
+   Compiling regex-automata v0.4.19
+   Compiling memmap2 v0.9.12
+   Compiling sysinfo v0.40.5
+   Compiling rayon v1.12.0
+   Compiling tracing-serde v0.2.1
+   Compiling matchers v0.2.0
+   Compiling tracing-attributes v0.1.32
+   Compiling minijinja-contrib v3.1.0
+   Compiling tracing v0.1.45
+   Compiling tracing-subscriber v0.3.24
+   Compiling quern v0.1.0 (/root/quern)
+    Finished `release` profile [optimized] target(s) in 21.56s
+== CLI run: Qwen2.5-0.5B CPU ==
+exit=0
+ The sky is blue because it reflects sunlight, which is a type of electromagnetic radiation.
+{"timestamp":"2026-12-27T07:43:25.774418Z","level":"INFO","fields":{"message":"generation complete","prefill_tokens":11,"prefill_ms":552.8,"prefill_tokens_per_sec":19.9,"decode_tokens":17,"decode_ms":3443.95,"decode_tokens_per_sec":4.94,"context_len":28,"finish_reason":"stop"},"target":"quern::generate"}
+== CLI run: Qwen2.5-0.5B --gpu ==
+exit=0
+ The sky is blue because it reflects sunlight, which is a type of electromagnetic radiation.
+{"timestamp":"2026-12-27T07:43:33.297927Z","level":"INFO","fields":{"message":"generation complete","prefill_tokens":11,"prefill_ms":346.98,"prefill_tokens_per_sec":31.7,"decode_tokens":17,"decode_ms":2895.09,"decode_tokens_per_sec":5.87,"context_len":28,"finish_reason":"stop"},"target":"quern::generate"}
+CONFIRMED (Qwen2.5-0.5B): --gpu run logged 'GPU active for matmul (cuBLAS)'
+== Token-for-token diff (Qwen2.5-0.5B, CPU vs --gpu) ==
+Not necessarily an exact match: cuBLAS and the CPU/rayon path accumulate
+floating-point sums in a different order -- see gpu_forward_pass_check.sh's
+own comment for the full caveat. Recorded as information, not pass/fail.
+MATCH (Qwen2.5-0.5B): --gpu produced byte-identical output to CPU
+== CLI run: Llama-3.2-1B CPU ==
+exit=0
+ (1 point)
+Explain in one sentence why the sky is blue. (1 point)
+Explain in one sentence why the sky is blue. (1 point)
+Explain in one sentence why the sky is blue. (1 point)
+Explain in one sentence why the sky is blue. (1 point)
+
+{"timestamp":"2026-12-27T07:44:07.199777Z","level":"INFO","fields":{"message":"generation complete","prefill_tokens":12,"prefill_ms":1274.54,"prefill_tokens_per_sec":9.42,"decode_tokens":64,"decode_ms":25451.19,"decode_tokens_per_sec":2.51,"context_len":75,"finish_reason":"length"},"target":"quern::generate"}
+== CLI run: Llama-3.2-1B --gpu ==
+exit=0
+ (1 point)
+Explain in one sentence why the sky is blue. (1 point)
+Explain in one sentence why the sky is blue. (1 point)
+Explain in one sentence why the sky is blue. (1 point)
+Explain in one sentence why the sky is blue. (1 point)
+
+{"timestamp":"2026-12-27T07:44:36.262186Z","level":"INFO","fields":{"message":"generation complete","prefill_tokens":12,"prefill_ms":624.05,"prefill_tokens_per_sec":19.23,"decode_tokens":64,"decode_ms":20320.12,"decode_tokens_per_sec":3.15,"context_len":75,"finish_reason":"length"},"target":"quern::generate"}
+CONFIRMED (Llama-3.2-1B): --gpu run logged 'GPU active for matmul (cuBLAS)'
+== Token-for-token diff (Llama-3.2-1B, CPU vs --gpu) ==
+Not necessarily an exact match: cuBLAS and the CPU/rayon path accumulate
+floating-point sums in a different order -- see gpu_forward_pass_check.sh's
+own comment for the full caveat. Recorded as information, not pass/fail.
+MATCH (Llama-3.2-1B): --gpu produced byte-identical output to CPU
+== CLI run: Llama-3.1-8B CPU ==
+exit=0
+ Gods egregiouspressive dominance dominance dominance Speakers Speakers Speakers Speakers Speakers Speakers Speakers.gameserver oi galaxies jm jm jm jm jm jm jm jm jm jm jm jm jm jm jm jm jm jm jm jm jm jm jm jm jm jm jm jm—all jm jm jm cooldown jm jm jm jm jm jm jm jm jm_objects Minh граж Ferrari penchant penchant
+{"timestamp":"2026-12-27T07:46:38.583632Z","level":"INFO","fields":{"message":"generation complete","prefill_tokens":12,"prefill_ms":7136.85,"prefill_tokens_per_sec":1.68,"decode_tokens":64,"decode_ms":78836.93,"decode_tokens_per_sec":0.81,"context_len":75,"finish_reason":"length"},"target":"quern::generate"}
+== CLI run: Llama-3.1-8B --gpu ==
+exit=0
+ Gods egregiouspressive dominance dominance dominance Speakers Speakers Speakers Speakers Speakers Speakers Speakers.gameserver oi galaxies jm jm jm jm jm jm jm jm jm jm jm jm jm jm jm jm jm jm jm jm jm jm jm jm jm jm jm jm—all jm jm jm cooldown jm jm jm jm jm jm jm jm jm_objects Minh граж Ferrari penchant penchant
+{"timestamp":"2026-12-27T07:48:08.628992Z","level":"INFO","fields":{"message":"generation complete","prefill_tokens":12,"prefill_ms":2065.53,"prefill_tokens_per_sec":5.81,"decode_tokens":64,"decode_ms":45655.9,"decode_tokens_per_sec":1.4,"context_len":75,"finish_reason":"length"},"target":"quern::generate"}
+CONFIRMED (Llama-3.1-8B): --gpu run logged 'GPU active for matmul (cuBLAS)'
+== Token-for-token diff (Llama-3.1-8B, CPU vs --gpu) ==
+Not necessarily an exact match: cuBLAS and the CPU/rayon path accumulate
+floating-point sums in a different order -- see gpu_forward_pass_check.sh's
+own comment for the full caveat. Recorded as information, not pass/fail.
+MATCH (Llama-3.1-8B): --gpu produced byte-identical output to CPU
+== CLI run: Qwen2.5-0.5B --gpu (BF16 cache, default) ==
+exit=0
+ The sky is blue because it reflects sunlight, which is a type of electromagnetic radiation.
+{"timestamp":"2026-12-27T07:48:22.132788Z","level":"INFO","fields":{"message":"generation complete","prefill_tokens":11,"prefill_ms":335.63,"prefill_tokens_per_sec":32.77,"decode_tokens":17,"decode_ms":2831.04,"decode_tokens_per_sec":6.0,"context_len":28,"finish_reason":"stop"},"target":"quern::generate"}
+== CLI run: Qwen2.5-0.5B --gpu --quantize ==
+exit=0
+ The sky is blue because it reflects sunlight, which is a type of electromagnetic radiation.
+{"timestamp":"2026-12-27T07:48:40.167672Z","level":"INFO","fields":{"message":"generation complete","prefill_tokens":11,"prefill_ms":1098.68,"prefill_tokens_per_sec":10.01,"decode_tokens":17,"decode_ms":10391.9,"decode_tokens_per_sec":1.64,"context_len":28,"finish_reason":"stop"},"target":"quern::generate"}
+== --quantize vs BF16 decode throughput (Qwen2.5-0.5B, both --gpu) ==
+BF16 (default):
+{"timestamp":"2026-12-27T07:48:22.132788Z","level":"INFO","fields":{"message":"generation complete","prefill_tokens":11,"prefill_ms":335.63,"prefill_tokens_per_sec":32.77,"decode_tokens":17,"decode_ms":2831.04,"decode_tokens_per_sec":6.0,"context_len":28,"finish_reason":"stop"},"target":"quern::generate"}
+--quantize:
+{"timestamp":"2026-12-27T07:48:40.167672Z","level":"INFO","fields":{"message":"generation complete","prefill_tokens":11,"prefill_ms":1098.68,"prefill_tokens_per_sec":10.01,"decode_tokens":17,"decode_ms":10391.9,"decode_tokens_per_sec":1.64,"context_len":28,"finish_reason":"stop"},"target":"quern::generate"}
+== qualify.py: Qwen2.5-0.5B CPU ==
+starting: target/release/quern serve --model-dir models/Qwen2.5-0.5B --port 8099
+running: json_extraction ... stop (17.3s)
+running: pii_substitution ... stop (4.21s)
+running: json_array_extraction ... stop (33.42s)
+running: logic_riddle ... stop (18.5s)
+running: multi_type_pii_listing ... length (41.52s)
+running: tool_call_round_trip ... no tool call detected (16.86s)
+
+saved full report to /root/quern-qualify-qwen2-cpu.json
+exit=0
+== qualify.py: Qwen2.5-0.5B --gpu ==
+starting: target/release/quern serve --model-dir models/Qwen2.5-0.5B --port 8099 --gpu
+running: json_extraction ... stop (12.19s)
+running: pii_substitution ... stop (2.41s)
+running: json_array_extraction ... stop (25.91s)
+running: logic_riddle ... stop (13.32s)
+running: multi_type_pii_listing ... length (32.82s)
+running: tool_call_round_trip ... no tool call detected (11.33s)
+
+saved full report to /root/quern-qualify-qwen2-gpu.json
+exit=0
+== qualify.py: Qwen2.5-0.5B --gpu --quantize ==
+starting: target/release/quern serve --model-dir models/Qwen2.5-0.5B --port 8099 --quantize --gpu
+running: json_extraction ... stop (42.97s)
+running: pii_substitution ... stop (7.93s)
+running: json_array_extraction ... stop (83.87s)
+running: logic_riddle ... length (107.64s)
+running: multi_type_pii_listing ... stop (32.19s)
+running: tool_call_round_trip ... no tool call detected (37.26s)
+
+saved full report to /root/quern-qualify-qwen2-quantize.json
+exit=0
+== qualify.py: Llama-3.2-1B-Instruct CPU ==
+starting: target/release/quern serve --model-dir models/Llama-3.2-1B-Instruct --port 8099
+running: json_extraction ... stop (25.38s)
+running: pii_substitution ... stop (10.3s)
+running: json_array_extraction ... stop (56.53s)
+running: logic_riddle ... stop (8.54s)
+running: multi_type_pii_listing ... stop (33.69s)
+running: tool_call_round_trip ... stop (33.45s)
+
+saved full report to /root/quern-qualify-llama-cpu.json
+exit=0
+== qualify.py: Llama-3.2-1B-Instruct --gpu ==
+starting: target/release/quern serve --model-dir models/Llama-3.2-1B-Instruct --port 8099 --gpu
+running: json_extraction ... stop (15.06s)
+running: pii_substitution ... stop (3.81s)
+running: json_array_extraction ... stop (37.23s)
+running: logic_riddle ... stop (1.23s)
+running: multi_type_pii_listing ... stop (20.05s)
+running: tool_call_round_trip ... stop (12.65s)
+
+saved full report to /root/quern-qualify-llama-gpu.json
+exit=0
+== RESULT_MARKER exit=0 (qwen2_cpu=0 qwen2_gpu=0 qwen2_gpu_activated=0 llama_cpu=0 llama_gpu=0 llama_gpu_activated=0 llama8b_cpu=0 llama8b_gpu=0 llama8b_gpu_activated=0 quant_bf16=0 quant_int8=0) ==
