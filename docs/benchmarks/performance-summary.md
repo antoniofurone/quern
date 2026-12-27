@@ -15,6 +15,18 @@ pod should not be read as a clean multiplier against a number from
 another. Only a CPU-vs-`--gpu` pair measured on the **same pod** (every
 row below) is an apples-to-apples comparison.
 
+**The Hardware column must include vCPU count and system RAM, not
+just the GPU name** — this matters most for any CPU-only number (the
+"CPU" side of every `CPU → --gpu` pair below): RAM decides whether the
+model's weights fit without swapping, and vCPU count bounds how much a
+CPU decode number can be trusted as representative. Every remote
+qualification script under `cloud/runpod/remote/` should print `nproc`
+and `free -h` in its banner so this is always captured; rows added
+before this convention (every row currently in this file) don't have
+it and are **not** being backfilled — per "How to keep this current"
+below, this file reports the latest consolidated number per model, not
+a history, so the fix lands the next time each row is re-measured.
+
 ## How to keep this current
 
 - **New model gets `--gpu` support, or gets measured for the first
