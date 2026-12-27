@@ -53,6 +53,27 @@ pod, and measured after #84's weight cache rather than the first
 (`#77`-era) uncached wiring the other three never went through —
 compare only within a row's own CPU/`--gpu` pair, not across rows.
 
+### `--gpu` + `--quantize` (int8), vs. the default BF16 cache
+
+| Model | Hardware | Prefill tok/s (BF16 → `--quantize`) | Decode tok/s (BF16 → `--quantize`) | Slowdown | Source |
+|---|---|---|---|---|---|
+| Qwen2.5-0.5B | RTX 4090, RunPod | 32.77 → 10.01 | 6.00 → 1.64 | ~3.3x prefill, ~3.7x decode | [`gpu-wired-forward-pass-qwen2-llama.md`](gpu-wired-forward-pass-qwen2-llama.md), 2026-12-27 |
+
+`--quantize` is strictly worse than either `--gpu` alone (BF16) or CPU
+`--quantize` alone here, not a RAM-win/speed-loss tradeoff: today, a
+quantized tensor's only GPU path is the plain `f32` weight cache (the
+`Quantized` variant always returns `None` from `get_bf16_bits`), and
+what gets cached there is the *already host-dequantized*, full-size
+`f32` tensor — exactly as large as caching the unquantized weight
+would be. [Issue #118](https://github.com/antoniofurone/quern/issues/118)
+(upload the raw int8 bytes and widen to `f32` on-device, mirroring
+#111's BF16 path) targets the GPU side of this; [issue
+#121](https://github.com/antoniofurone/quern/issues/121) (SIMD the
+CPU-side decode itself, without caching it — caching would reopen the
+RAM cost `--quantize` exists to avoid, same reasoning #43 already
+established for BF16) targets the CPU-only side. Update this row once
+either lands and gets re-measured.
+
 ## MoE models
 
 | Model | Params (active) | `--gpu`? | Hardware | Decode tok/s | Source |
