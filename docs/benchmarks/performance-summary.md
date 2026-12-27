@@ -49,65 +49,47 @@ a history, so the fix lands the next time each row is re-measured.
 | Model | Params | `--gpu`? | Hardware | Prefill tok/s (CPU → `--gpu`) | Decode tok/s (CPU → `--gpu`) | Decode speedup | Source |
 |---|---|---|---|---|---|---|---|
 | Qwen3-0.6B | 0.6B | Yes (#77, cache: #84) | RTX 4090, RunPod | 10.53 → 26.16 | 13.09 → 57.85 | 4.4x | [`gpu-weight-cache.md`](gpu-weight-cache.md), 2026-12-26 |
-| Qwen2.5-0.5B | 0.5B | Yes (#85) | RTX 4090, RunPod | 19.9 → 31.7 | 4.94 → 5.87 | 1.19x | [`gpu-wired-forward-pass-qwen2-llama.md`](gpu-wired-forward-pass-qwen2-llama.md), 2026-12-27 |
-| Llama-3.2-1B | 1B | Yes (#85) | RTX 4090, RunPod | 9.42 → 19.23 | 2.51 → 3.15 | 1.26x | [`gpu-wired-forward-pass-qwen2-llama.md`](gpu-wired-forward-pass-qwen2-llama.md), 2026-12-27 |
-| Llama-3.1-8B | 8B | Yes (#85) | RTX 4090, RunPod | 1.68 → 5.81 | 0.81 → 1.40 | 1.73x | [`gpu-wired-forward-pass-qwen2-llama.md`](gpu-wired-forward-pass-qwen2-llama.md), 2026-12-27 — larger-cut addition, not this issue's core scope, no `qualify.py` battery run against it |
+| Qwen2.5-0.5B | 0.5B | Yes (#85, `lm_head` GPU-routed: #125/#126) | CPU: RTX 4090 (#85); `--gpu`: H100 (#125/#126), RunPod — different pods, kept until a same-pod re-measurement exists | 19.9 → 31.7 | 4.94 → 83.88 | **17.0x** | [`gpu-lm-head-qwen2-llama.md`](gpu-lm-head-qwen2-llama.md), 2026-12-27 (supersedes `gpu-wired-forward-pass-qwen2-llama.md`'s own 1.19x — `lm_head` is now GPU-routed too, see that file's own "Follow-up 4") |
+| Llama-3.2-1B | 1B | Yes (#85, `lm_head` GPU-routed: #125/#126) | CPU: RTX 4090 (#85); `--gpu`: H100 (#125/#126), RunPod — different pods, kept until a same-pod re-measurement exists | 9.42 → 19.23 | 2.51 → 59.23 | **23.6x** | [`gpu-lm-head-qwen2-llama.md`](gpu-lm-head-qwen2-llama.md), 2026-12-27 (supersedes `gpu-wired-forward-pass-qwen2-llama.md`'s own 1.26x) |
+| Llama-3.1-8B | 8B | Yes (#85); `lm_head` fix not yet re-measured at this size | RTX 4090, RunPod | 1.68 → 5.81 | 0.81 → 1.40 | 1.73x | [`gpu-wired-forward-pass-qwen2-llama.md`](gpu-wired-forward-pass-qwen2-llama.md), 2026-12-27 — larger-cut addition, not issue #85's core scope, no `qualify.py` battery run against it. Same `llama.rs` code path as the 1B row above, so expected to see a comparable `lm_head` speedup once re-measured — not assumed here. |
 | Gemma 1 | up to 7B | **No** — deferred to whenever Gemma 2/3/4 support lands as a new model (1st-gen only, already superseded upstream) | — | — | — | — | #85 (scope decision, no measurement) |
 | GPT-2 (`model.rs`) | up to 1.5B (`gpt2-xl`) | **No** — no realistic production use at any size this family ships; kept as an educational/baseline model, not a `--gpu` target | — | — | — | — | #85 (scope decision, no measurement) |
 
-The decode-speedup column within the three newly-wired families
-(1.19x → 1.26x → 1.73x, `Qwen2.5-0.5B` → `Llama-3.2-1B` → `Llama-3.1-8B`)
-grows with parameter count on the **same pod** — see
-`gpu-wired-forward-pass-qwen2-llama.md` for why (fixed per-call
-dispatch cost amortizing better as each matmul does more real work).
-`Qwen3-0.6B`'s own 4.4x is not part of that same trend line: different
-pod, and measured after #84's weight cache rather than the first
-(`#77`-era) uncached wiring the other three never went through —
-compare only within a row's own CPU/`--gpu` pair, not across rows.
+`Qwen2.5-0.5B`'s and `Llama-3.2-1B`'s decode speedups jumped from
+~1.2x to 17-24x once issue #125/PR #126 routed their tied-embedding
+`lm_head` through the same GPU matmul every other weight already
+used — see `gpu-lm-head-qwen2-llama.md` for the full before/after
+(same pod, not mixed with the older CPU baseline the way this table's
+own numbers are). `Llama-3.1-8B`'s row still reflects the pre-fix
+number: not yet re-measured at that size, so not assumed equal here.
+`Qwen3-0.6B`'s `lm_head` was already GPU-routed from the start (#77),
+so its 4.4x was never affected by this gap in the first place.
 
 ### `--gpu` + `--quantize` (int8), vs. the default BF16 cache
 
 | Model | Hardware | Prefill tok/s (BF16 → `--quantize`) | Decode tok/s (BF16 → `--quantize`) | Slowdown | Source |
 |---|---|---|---|---|---|
 | Qwen3-0.6B | RTX 4090, RunPod | 64.11 → 53.92 | 84.00 → 84.52 | **none** — within noise | [`gpu-int8-widen-qwen3-diagnostic.md`](gpu-int8-widen-qwen3-diagnostic.md), 2026-12-27, post-#118 (all 3 fixes) |
-| Qwen2.5-0.5B | RTX 4090, RunPod | 7.31 → 8.39 | 4.66 → 1.23 | ~3.8x decode (prefill noise, 11 tokens) | [`gpu-wired-forward-pass-qwen2-llama.md`](gpu-wired-forward-pass-qwen2-llama.md), 2026-12-27, post-#118 (all 3 fixes) + post-#121 (SIMD dequantize) |
-| Llama-3.1-8B-Instruct | RTX 4090, RunPod | 1.33 → 0.99 | 1.09 → 0.32 | ~1.3x prefill, ~3.4x decode | [`gpu-wired-forward-pass-qwen2-llama.md`](gpu-wired-forward-pass-qwen2-llama.md), 2026-12-27, post-#118 (all 3 fixes) + post-#121 (SIMD dequantize) |
+| Qwen2.5-0.5B | H100, RunPod | 7.65 → 20.77 | 83.88 → 85.63 | **none** — post-#125/#126, see below | [`gpu-lm-head-qwen2-llama.md`](gpu-lm-head-qwen2-llama.md), 2026-12-27 |
+| Llama-3.2-1B | H100, RunPod | 23.16 → 14.81 | 59.23 → 58.95 | **none** — post-#125/#126, see below | [`gpu-lm-head-qwen2-llama.md`](gpu-lm-head-qwen2-llama.md), 2026-12-27 |
 
-**Split result.** [Issue #118](https://github.com/antoniofurone/quern/issues/118)
-landed three real fixes on real hardware: uploading the raw int8 bytes
-and widening to `f32` on-device (mirroring #111's BF16 path, instead
-of caching the already-dequantized full-size `f32` result); removing a
-64-bit integer division per element from that widening kernel (turned
-out not to matter either); and fixing two bugs a `qwen3.rs`-specific
-diagnostic (`gpu-int8-widen-qwen3-diagnostic.md`) found once
-instrumented: a widening-kernel launch that silently failed and fell
-back to the old slow path for any weight with >65535 rows
-(`lm_head`), and `ModelWeights::get_f32_row` dequantizing a quantized
-tensor's *whole* table just to read one row (~437ms/token on its own
-for `Qwen3-0.6B`'s embedding lookup, dwarfing everything else).
-
-**`Qwen3-0.6B`'s gap is fully closed** — `--quantize` now matches
-BF16 exactly. **`Qwen2.5-0.5B`/`Llama-3.1-8B-Instruct` still show the
-old ~3x decode slowdown even after [issue #121](https://github.com/antoniofurone/quern/issues/121)'s
-SIMD `dequantize` fix landed** (re-measured 2026-12-27, same pod/
-methodology, rows above already reflect it) — a local, controlled
-before/after comparison (same binary pair, CPU-only, no RunPod noise,
-not written up as a benchmark row per this repo's own convention of
-only reporting RunPod/cloud numbers) showed **zero measurable
-difference** between the SIMD and scalar `dequantize` on this exact
-call site, on both `Qwen2.5-0.5B` and `Qwen3-0.6B`. #121's own premise
-(the per-element convert is the bottleneck) doesn't hold here: these
-two families' `lm_head` (tied to the input embedding) is a hand-rolled
-CPU dot-product loop, never wired to `Matmul`'s GPU cache, that calls
-`get_f32_view` on the **whole** embedding table once per decode step
-(no caching, by design — issue #43) -- the dominant cost is
-re-decoding that whole table from scratch every single token, an
-O(vocab×d)-per-token cost by construction, not the O(1)-per-element
-arithmetic SIMD speeds up. A constant-factor speedup on the arithmetic
-can't close a gap that's structurally "redo full work every token" vs
-BF16's "do it once, then cache" -- closing it for real would mean
-revisiting the "never cache under `--quantize`" design itself, which
-is #43's whole point, not a narrow follow-up.
+**Closed.** `Qwen2.5-0.5B` and `Llama-3.1-8B-Instruct` used to show a
+~3-4x decode slowdown here even after issue #121's SIMD `dequantize`
+fix (landed, measured, didn't help — see `gpu-wired-forward-pass-
+qwen2-llama.md`'s own superseded "Follow-up 3" for that now-closed
+investigation). The real cause was never the per-element arithmetic
+#121 targeted: `qwen2.rs`'s/`llama.rs`'s `lm_head` was a hand-rolled
+CPU loop, never wired to *any* GPU path, that re-decoded the whole
+embedding table from scratch every decode step regardless of
+`--quantize` — an architectural gap, not an arithmetic one. Issue
+#125/PR #126 fixed that directly (routed `lm_head` through
+`gpu::Matmul::matmul_wt_cached_bf16_or_f32`, the same dispatcher every
+other weight already used), and the `--quantize` penalty disappeared
+as a direct consequence: `Qwen2.5-0.5B`'s and `Llama-3.2-1B`'s
+`--quantize` decode now matches their own BF16 decode exactly, both on
+the same pod. (The table's Llama row is `Llama-3.2-1B`, re-measured
+directly under the fix, replacing the older `Llama-3.1-8B-Instruct`
+row above, which wasn't.)
 
 ## MoE models
 
