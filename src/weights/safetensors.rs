@@ -599,6 +599,41 @@ impl ModelWeights {
         }
     }
 
+    /// Returns tensor `name`'s raw int8 data and per-row scales (issue
+    /// #118), zero-copy, or `Ok(None)` if `self` isn't `Quantized` or
+    /// `name` is one of `quantize`'s own passthrough tensors (biases,
+    /// LayerNorm/RMSNorm gains -- never quantized to begin with, see
+    /// `quantize`'s own doc comment) -- a caller falls back to the
+    /// ordinary F32 path on `None`, not an error, same contract as
+    /// [`ModelWeights::get_bf16_bits`]. Unlike that method, this never
+    /// delegates through `Cached`: `--quantize` and BF16 host-RAM
+    /// caching are mutually exclusive (`quantize` consumes a
+    /// `Single`/`Sharded` value directly, `cache_bf16_lazily` wraps one
+    /// instead -- a `ModelWeights` is built as at most one of the two),
+    /// so `Cached` never holds a `QuantizedTensor` to return here.
+    /// Never decodes anything: `QuantizedTensor::dequantize` (the
+    /// expensive, no-SIMD, scalar loop this issue's own GPU path exists
+    /// to avoid paying on every call) is never invoked by this method.
+    // `Result<Option<(&[i8], &[f32])>, String>` trips clippy's
+    // complexity lint -- same shape as `get_bf16_bits`'s own
+    // `Result<Option<Cow<'_, [u16]>>, String>` just above, not a sign
+    // this needs its own named type for one method.
+    #[allow(clippy::type_complexity)]
+    pub fn get_int8_quantized(&self, name: &str) -> Result<Option<(&[i8], &[f32])>, String> {
+        match self {
+            ModelWeights::Quantized { quantized, passthrough } => {
+                if let Some(qt) = quantized.get(name) {
+                    Ok(Some((&qt.data, &qt.scales)))
+                } else if passthrough.contains_key(name) {
+                    Ok(None)
+                } else {
+                    Err(format!("tensore mancante: {name}"))
+                }
+            }
+            ModelWeights::Single(_) | ModelWeights::Sharded { .. } | ModelWeights::Cached { .. } => Ok(None),
+        }
+    }
+
     /// Cumulative `(hits, misses, miss_bytes)` on the host-RAM BF16->F32
     /// decode cache since `self` was built, or `None` when `self` isn't
     /// a `Cached` variant at all (no BF16 tensors to cache -- see
@@ -828,6 +863,81 @@ mod tests {
         // somehow pre-cache a wrongly-shaped entry under this key.
         assert_eq!(w.get_f32_view("w").unwrap().into_owned(), vec![1.0, 2.0, -3.5, 0.0]);
         assert_eq!(w.ram_cache_stats(), Some((0, 1, 16)));
+        fs::remove_dir_all(&path).ok();
+    }
+
+    /// Writes a minimal two-tensor safetensors file: "w" (F32, rank 2 --
+    /// `quantize` turns this into a `QuantizedTensor`) and "b" (F32,
+    /// rank 1 -- `quantize`'s own passthrough case, see that function's
+    /// doc comment), so a test can exercise
+    /// [`ModelWeights::get_int8_quantized`]'s two different `Some`/`None`
+    /// outcomes against a single real `Quantized` model.
+    fn write_tiny_multi_rank_safetensors(path: &std::path::Path) {
+        let w_data: [f32; 4] = [1.0, -2.0, 3.0, -4.0];
+        let b_data: [f32; 2] = [5.0, -6.0];
+        let w_bytes: Vec<u8> = w_data.iter().flat_map(|f| f.to_le_bytes()).collect();
+        let b_bytes: Vec<u8> = b_data.iter().flat_map(|f| f.to_le_bytes()).collect();
+        let header = format!(
+            r#"{{"w":{{"dtype":"F32","shape":[2,2],"data_offsets":[0,{}]}},"b":{{"dtype":"F32","shape":[2],"data_offsets":[{},{}]}}}}"#,
+            w_bytes.len(),
+            w_bytes.len(),
+            w_bytes.len() + b_bytes.len()
+        );
+        let header_bytes = header.as_bytes();
+        let mut file = fs::File::create(path).unwrap();
+        file.write_all(&(header_bytes.len() as u64).to_le_bytes()).unwrap();
+        file.write_all(header_bytes).unwrap();
+        file.write_all(&w_bytes).unwrap();
+        file.write_all(&b_bytes).unwrap();
+    }
+
+    #[test]
+    fn get_int8_quantized_returns_raw_data_and_per_row_scales_for_a_quantized_tensor() {
+        let path = std::env::temp_dir().join("quern_test_int8_quantized");
+        fs::create_dir_all(&path).unwrap();
+        write_tiny_multi_rank_safetensors(&path.join("model.safetensors"));
+        let w = ModelWeights::load_dir(path.to_str().unwrap(), u64::MAX, true).unwrap();
+
+        let (data, scales) = w.get_int8_quantized("w").unwrap().expect("w is rank 2, so quantize() replaces it with a QuantizedTensor");
+        assert_eq!(data.len(), 4);
+        assert_eq!(scales.len(), 2, "one scale per row (shape[0] = 2)");
+        // Dequantizing `data`/`scales` by hand (the same formula
+        // `QuantizedTensor::dequantize` uses internally -- see its own
+        // doc comment) must match `get_f32_view`'s own dequantized
+        // result *exactly*, not just approximately: both paths read the
+        // very same underlying `QuantizedTensor`, so this confirms
+        // `get_int8_quantized` hands back the real data/scale buffers
+        // feeding that other, already-tested path, not a placeholder or
+        // mismatched copy.
+        let dequantized_by_hand: Vec<f32> = data.iter().enumerate().map(|(i, &v)| v as f32 * scales[i / 2]).collect();
+        let dequantized_via_f32_view = w.get_f32_view("w").unwrap().into_owned();
+        assert_eq!(dequantized_by_hand, dequantized_via_f32_view);
+        fs::remove_dir_all(&path).ok();
+    }
+
+    #[test]
+    fn get_int8_quantized_returns_none_for_a_passthrough_tensor() {
+        let path = std::env::temp_dir().join("quern_test_int8_quantized_passthrough");
+        fs::create_dir_all(&path).unwrap();
+        write_tiny_multi_rank_safetensors(&path.join("model.safetensors"));
+        let w = ModelWeights::load_dir(path.to_str().unwrap(), u64::MAX, true).unwrap();
+
+        assert_eq!(w.get_int8_quantized("b").unwrap(), None, "b is rank 1, quantize() keeps it as a plain f32 passthrough tensor");
+        // The passthrough value itself is still intact via the ordinary
+        // f32 path -- confirms this isn't silently dropping "b", just
+        // correctly reporting it as not int8-quantized.
+        assert_eq!(w.get_f32_view("b").unwrap().into_owned(), vec![5.0, -6.0]);
+        fs::remove_dir_all(&path).ok();
+    }
+
+    #[test]
+    fn get_int8_quantized_returns_none_for_an_unquantized_model() {
+        let path = std::env::temp_dir().join("quern_test_int8_quantized_unquantized");
+        fs::create_dir_all(&path).unwrap();
+        write_tiny_multi_rank_safetensors(&path.join("model.safetensors"));
+        let w = ModelWeights::load_dir(path.to_str().unwrap(), u64::MAX, false).unwrap();
+
+        assert_eq!(w.get_int8_quantized("w").unwrap(), None, "no --quantize means no QuantizedTensor to return at all");
         fs::remove_dir_all(&path).ok();
     }
 
