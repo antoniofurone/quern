@@ -136,6 +136,14 @@ impl Gpt2Model {
                 fc2_b: format!("{p}mlp.c_proj.bias"),
             });
         }
+        if tensors.ram_cache_stats().is_some() {
+            // GPT-2 has no GQA and a combined `c_attn.weight` instead of
+            // separate q/k/v matrices -- `q_dim = kv_dim = d` still gives
+            // the right total element count (see `attn_layer_f32_bytes`'s
+            // doc comment).
+            let working_set = layers_n as u64 * (hw::attn_layer_f32_bytes(d, d, d) + hw::mlp_layer_f32_bytes(d, ff));
+            hw::warn_if_ram_budget_thrashes(ram_budget, working_set);
+        }
 
         // Resolve every tensor name once here, so a missing/malformed
         // tensor fails loudly at load time -- not deep inside the first

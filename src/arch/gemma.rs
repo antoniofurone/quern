@@ -128,6 +128,10 @@ impl GemmaModel {
 
         let ram_budget = hw::ram_budget_bytes(max_ram_pct);
         let tensors = ModelWeights::load_dir(dir, ram_budget, quantize)?;
+        if tensors.ram_cache_stats().is_some() {
+            let working_set = layers_n as u64 * (hw::attn_layer_f32_bytes(d, heads * head_dim, kv_heads * head_dim) + hw::mlp_layer_f32_bytes(d, ff));
+            hw::warn_if_ram_budget_thrashes(ram_budget, working_set);
+        }
 
         let mut layers = Vec::with_capacity(layers_n);
         for l in 0..layers_n {
