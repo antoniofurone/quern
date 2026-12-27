@@ -278,6 +278,22 @@ are each one question's full story.
   step) and its own weight cache shows zero misses, meaning it's
   CPU-bound compute (RoPE/QK-norm/attention), not something this
   issue's own fix touches.
+- [`gpu-int8-widen-qwen3-diagnostic.md`](gpu-int8-widen-qwen3-diagnostic.md) — issue #118's fix (upload the
+  raw int8 bytes under `--quantize`, widen to `f32` on-device,
+  mirroring #111's BF16 path) plus the two real-hardware bugs found
+  chasing why the first two attempts at it measured **no improvement
+  at all**: a widening-kernel launch that silently failed and fell
+  back to the old slow path for any weight with >65535 rows
+  (`lm_head`), and `ModelWeights::get_f32_row` dequantizing a
+  quantized tensor's *whole* table just to read one row — the real
+  dominant cost (~437ms/token on its own, dwarfing everything else).
+  **Confirmed on real hardware**: `Qwen3-0.6B`'s `--quantize` decode
+  now matches BF16 exactly (84.00 vs 84.52 tok/s, no measurable
+  slowdown), up from the ~3.3-3.7x this file's own earlier numbers
+  showed. `Qwen2.5-0.5B`/`Llama-3.1-8B-Instruct` still show the old
+  slowdown after the same fixes — traced to a *different*, pre-existing
+  cause (their `lm_head`'s hand-rolled CPU loop, never wired to the GPU
+  cache at all) now squarely issue #121's scope, not this one's.
 - [`raw/`](raw/) — the unedited log output `run_gpu_qualification.sh` downloads
   from each run, one file per run, timestamped and tagged by provider in
   the name (`-runpod-`, or `-gcp-`/untagged for the two kept for future

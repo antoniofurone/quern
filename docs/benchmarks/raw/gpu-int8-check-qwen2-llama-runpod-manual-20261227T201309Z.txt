@@ -1,0 +1,348 @@
+== 2026-12-27T20:12:15Z ==
+== nvidia-smi ==
+Sun Dec 27 20:12:15 2026       
++-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 595.112.13             Driver Version: 595.112.13     CUDA Version: 13.2     |
++-----------------------------------------+------------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|                                         |                        |               MIG M. |
+|=========================================+========================+======================|
+|   0  NVIDIA GeForce RTX 4090        On  |   00000000:81:00.0 Off |                  Off |
+| 30%   39C    P8             11W /  450W |       1MiB /  24564MiB |      0%      Default |
+|                                         |                        |                  N/A |
++-----------------------------------------+------------------------+----------------------+
+
++-----------------------------------------------------------------------------------------+
+| Processes:                                                                              |
+|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |
+|        ID   ID                                                               Usage      |
+|=========================================================================================|
+|  No running processes found                                                             |
++-----------------------------------------------------------------------------------------+
+== Checking for cuBLAS runtime (matches quern's pinned cuda-12000 feature) ==
+libcublas.so already present -- skipping install
+== Installing Rust (rustup, stable) ==
+rustc 1.101.0 (4fe83d837 2026-12-22)
+== Cloning quern @ issue-118-gpu-int8-widen ==
+1e5affff4cc55fce3b324151848b920d762f5665
+== cargo build --release --features gpu ==
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded chunked_transfer v1.5.0
+  Downloaded cfg-if v1.0.5
+  Downloaded aho-corasick v1.1.5
+  Downloaded crossbeam-epoch v0.9.21
+  Downloaded lazy_static v1.5.1
+  Downloaded crossbeam-deque v0.8.8
+  Downloaded ascii v1.1.0
+  Downloaded pin-project-lite v0.2.19
+  Downloaded itoa v1.0.19
+  Downloaded thread_local v1.1.10
+  Downloaded tracing-serde v0.2.1
+  Downloaded httpdate v1.0.4
+  Downloaded matchers v0.2.0
+  Downloaded nu-ansi-term v0.50.3
+  Downloaded once_cell v1.21.4
+  Downloaded zmij v1.0.23
+  Downloaded quote v1.0.47
+  Downloaded tracing-attributes v0.1.32
+  Downloaded tracing-log v0.2.0
+  Downloaded crossbeam-utils v0.8.23
+  Downloaded unicode-ident v1.0.27
+  Downloaded libloading v0.9.1
+  Downloaded minijinja-contrib v3.1.0
+  Downloaded memmap2 v0.9.12
+  Downloaded sharded-slab v0.1.7
+  Downloaded tiny_http v0.12.0
+  Downloaded either v1.19.0
+  Downloaded log v0.4.35
+  Downloaded proc-macro2 v1.0.107
+  Downloaded serde_core v1.0.230
+  Downloaded smallvec v1.16.7
+  Downloaded tracing-core v0.1.37
+  Downloaded tracing v0.1.45
+  Downloaded serde v1.0.230
+  Downloaded rayon-core v1.13.0
+  Downloaded memchr v2.8.4
+  Downloaded serde_json v1.0.157
+  Downloaded rayon v1.12.0
+  Downloaded tracing-subscriber v0.3.24
+  Downloaded minijinja v3.1.0
+  Downloaded sysinfo v0.40.5
+  Downloaded syn v3.0.10
+  Downloaded regex-syntax v0.8.12
+  Downloaded cudarc v0.19.10
+  Downloaded regex-automata v0.4.19
+  Downloaded libc v0.2.192
+   Compiling proc-macro2 v1.0.107
+   Compiling crossbeam-utils v0.8.23
+   Compiling quote v1.0.47
+   Compiling serde_core v1.0.230
+   Compiling unicode-ident v1.0.27
+   Compiling crossbeam-epoch v0.9.21
+   Compiling cfg-if v1.0.5
+   Compiling crossbeam-deque v0.8.8
+   Compiling libc v0.2.192
+   Compiling zmij v1.0.23
+   Compiling tracing-core v0.1.37
+   Compiling serde v1.0.230
+   Compiling memchr v2.8.4
+   Compiling serde_json v1.0.157
+   Compiling regex-syntax v0.8.12
+   Compiling rayon-core v1.13.0
+   Compiling log v0.4.35
+   Compiling cudarc v0.19.10
+   Compiling once_cell v1.21.4
+   Compiling itoa v1.0.19
+   Compiling lazy_static v1.5.1
+   Compiling pin-project-lite v0.2.19
+   Compiling sharded-slab v0.1.7
+   Compiling thread_local v1.1.10
+   Compiling libloading v0.9.1
+   Compiling tracing-log v0.2.0
+   Compiling nu-ansi-term v0.50.3
+   Compiling chunked_transfer v1.5.0
+   Compiling smallvec v1.16.7
+   Compiling minijinja v3.1.0
+   Compiling either v1.19.0
+   Compiling httpdate v1.0.4
+   Compiling ascii v1.1.0
+   Compiling syn v3.0.10
+   Compiling tiny_http v0.12.0
+   Compiling memmap2 v0.9.12
+   Compiling sysinfo v0.40.5
+   Compiling regex-automata v0.4.19
+   Compiling rayon v1.12.0
+   Compiling tracing-serde v0.2.1
+   Compiling matchers v0.2.0
+   Compiling tracing-attributes v0.1.32
+   Compiling minijinja-contrib v3.1.0
+   Compiling tracing v0.1.45
+   Compiling tracing-subscriber v0.3.24
+   Compiling quern v0.1.0 (/root/quern)
+    Finished `release` profile [optimized] target(s) in 11.50s
+== cargo test --release --features gpu (first real-device run of every gpu.rs int8 test) ==
+   Compiling quern v0.1.0 (/root/quern)
+    Finished `release` profile [optimized] target(s) in 4.26s
+     Running unittests src/main.rs (target/release/build/quern/383352ee0a85d3a2/out/quern-383352ee0a85d3a2)
+
+running 172 tests
+test arch::gemma::tests::incremental_forward_matches_single_pass_forward ... ignored, loads a full real model -- run via `cargo test -- --ignored --test-threads=1`, see README's Testing section
+test arch::llama::tests::incremental_forward_matches_single_pass_forward ... ignored, loads a full real model -- run via `cargo test -- --ignored --test-threads=1`, see README's Testing section
+test arch::model::tests::incremental_forward_matches_single_pass_forward ... ignored, loads a full real model -- run via `cargo test -- --ignored --test-threads=1`, see README's Testing section
+test arch::qwen2::tests::incremental_forward_matches_single_pass_forward ... ignored, loads a full real model -- run via `cargo test -- --ignored --test-threads=1`, see README's Testing section
+test arch::qwen3::tests::batched_forward_matches_sequential_forward_per_item ... ignored, loads a full real model -- run via `cargo test -- --ignored --test-threads=1`, see README's Testing section
+test arch::qwen3::tests::incremental_forward_matches_single_pass_forward ... ignored, loads a full real model -- run via `cargo test -- --ignored --test-threads=1`, see README's Testing section
+test arch::qwen3::tests::moe_single_token_batched_gpu_matches_cpu ... ignored, loads a full real model -- run via `cargo test -- --ignored --test-threads=1`, see README's Testing section
+test arch::qwen3::tests::moe_single_token_matches_grouped_dispatch_at_batch_size_one ... ignored, loads a full real model -- run via `cargo test -- --ignored --test-threads=1`, see README's Testing section
+test arch::qwen3::tests::moe_dispatch_grouped_by_expert_matches_naive_per_token_dispatch ... ok
+test generate::tests::frequency_penalty_can_flip_the_greedy_choice ... ok
+test cli::models::tests::human_size_picks_the_right_unit ... ok
+test generate::tests::no_penalty_configured_does_not_touch_logits ... ok
+test generate::tests::presence_penalty_is_flat_regardless_of_count ... ok
+test cli::models::tests::architecture_summary_is_none_without_config ... ok
+test cli::models::tests::architecture_summary_reads_the_hf_field_names_gemma_qwen2_and_llama_share ... ok
+test generate::tests::top_k_and_top_p_combine_to_the_stricter_cutoff ... ok
+test generate::tests::top_k_keeps_only_the_k_highest ... ok
+test generate::tests::top_k_top_p_always_keeps_at_least_one_token ... ok
+test cli::models::tests::architecture_summary_reads_known_fields ... ok
+test generate::tests::top_k_top_p_disabled_is_a_no_op ... ok
+test generate::tests::top_p_keeps_smallest_prefix_reaching_the_cumulative_threshold ... ok
+test gpu::tests::available_is_false_without_the_gpu_feature ... ok
+test gpu::tests::combined_budget_bytes_clamps_pct_over_100 ... ok
+test cli::models::tests::dir_size_bytes_sums_nested_files ... ok
+test generate::tests::qwen3_moe_model_type_dispatches_to_the_qwen3_loader_not_gpt2 ... ok
+test gpu::tests::combined_budget_bytes_does_not_ratchet_as_the_caches_grow ... ok
+test gpu::tests::combined_budget_bytes_shrinks_when_something_else_uses_vram ... ok
+test gpu::tests::combined_budget_bytes_on_an_empty_cache_is_pct_of_free ... ok
+test generate::tests::top_k_top_p_matches_a_naive_full_sort_reference_on_large_random_inputs ... ok
+test gpu::tests::matmul_wt_matches_cpu_on_random_input ... ok
+test hw::tests::cgroup_v1_assumes_nothing_used_when_usage_is_unreadable ... ok
+test gpu::tests::matmul_dispatches_correctly_regardless_of_use_gpu ... ok
+test hw::tests::cgroup_v1_computes_headroom_from_limit_and_usage ... ok
+test hw::tests::cgroup_v1_sentinel_means_unlimited ... ok
+test hw::tests::cgroup_v2_assumes_nothing_used_when_current_is_unreadable ... ok
+test gpu::tests::matmul_wt_bf16_cached_matches_cpu_reference_computed_from_the_same_truncated_weights ... ok
+test hw::tests::cgroup_v2_computes_headroom_from_limit_and_current_usage ... ok
+test hw::tests::cgroup_v2_max_means_unlimited ... ok
+test gpu::tests::f32_and_bf16_weight_caches_share_one_live_vram_budget ... FAILED
+test hw::tests::cgroup_v2_rejects_malformed_limit ... ok
+test hw::tests::cgroup_v2_usage_over_limit_saturates_to_zero_not_underflow ... ok
+test json::tests::as_usize_truncates_floats ... ok
+test gpu::tests::matmul_wt_cached_skips_the_closure_entirely_on_a_cache_hit ... ok
+test json::tests::parses_empty_object_and_array ... ok
+test json::tests::parses_nested_object_and_array ... ok
+test json::tests::parses_scalars ... ok
+test json::tests::parses_string_escapes_including_unicode_surrogate_pair ... ok
+test json::tests::rejects_malformed_input ... ok
+test json::tests::to_string_round_trips_through_parse_for_multi_key_objects ... ok
+test json::tests::to_string_serializes_arrays_and_single_key_objects ... ok
+test json::tests::to_string_serializes_scalars ... ok
+test ops::tests::add_bias_adds_to_every_row ... ok
+test ops::tests::apply_rope_at_position_zero_is_a_no_op ... ok
+test ops::tests::apply_rope_rotates_pairs_i_and_i_plus_half_by_position_dependent_angle ... ok
+test ops::tests::axpy_matches_naive_scaled_add_across_lane_boundaries ... ok
+test ops::tests::causal_gqa_attention_matches_hand_computed_softmax_weighted_sum ... ok
+test ops::tests::dot_matches_naive_sum_across_lane_boundaries ... ok
+test ops::tests::gelu_known_values ... ok
+test ops::tests::layernorm_applies_gain_and_bias_after_normalizing ... ok
+test ops::tests::layernorm_normalizes_each_row_to_zero_mean_unit_variance ... ok
+test ops::tests::matmul_wt_matches_hand_computed_product_with_transposed_weight ... ok
+test ops::tests::matmul_matches_hand_computed_product ... ok
+test ops::tests::moe_topk_matches_real_qwen3_moe_shape_128_experts_top_8 ... ok
+test ops::tests::moe_topk_picks_the_k_largest_logits_in_weight_descending_order ... ok
+test ops::tests::moe_topk_with_norm_topk_prob_renormalizes_selected_weights_to_one ... ok
+test ops::tests::moe_topk_without_norm_topk_prob_keeps_raw_softmax_weights ... ok
+test ops::tests::rmsnorm_normalizes_by_root_mean_square_not_mean_and_variance ... ok
+test ops::tests::rmsnorm_unit_offset_flag_changes_the_applied_scale ... ok
+test ops::tests::rope_scaling_adjust_matches_llama3_reference_values ... ok
+test ops::tests::silu_matches_hand_computed_values ... ok
+test ops::tests::softmax_is_stable_on_large_inputs ... ok
+test ops::tests::softmax_sums_to_one_and_is_monotonic ... ok
+test rng::tests::different_seeds_yield_different_sequences ... ok
+test rng::tests::even_seed_still_produces_values ... ok
+test rng::tests::same_seed_yields_same_sequence ... ok
+test rng::tests::uniform_stays_in_zero_one_range ... ok
+test serve::chat::tests::detect_tool_call_parses_chatml_style_with_tool_call_tags ... ok
+test serve::chat::tests::detect_tool_call_parses_llama_style_bare_json_with_parameters_key ... ok
+test serve::chat::tests::detect_tool_call_returns_none_for_json_without_a_name_field ... ok
+test serve::chat::tests::detect_tool_call_returns_none_for_plain_prose ... ok
+test serve::chat::tests::detect_tool_call_strips_llamas_python_tag_prefix ... ok
+test serve::chat::tests::a_text_only_assistant_turn_does_not_trigger_the_tool_calls_in_message_branch ... ok
+test serve::chat::tests::eos_token_reads_back_what_was_loaded ... ok
+test serve::chat::tests::disable_thinking_only_triggers_the_seeded_empty_think_block_when_true ... ok
+test serve::chat::tests::load_returns_none_for_a_base_non_instruct_repo ... ok
+test serve::chat::tests::load_returns_none_without_tokenizer_config ... ok
+test serve::chat::tests::renders_an_assistant_turn_and_a_tool_turn_in_order ... ok
+test serve::chat::tests::renders_system_and_user_turns_with_generation_prompt ... ok
+test serve::chat::tests::renders_an_assistant_tool_call_turn_with_no_text_content ... ok
+test serve::chat::tests::renders_without_a_system_turn ... ok
+test serve::chat::tests::supports_python_string_methods_and_raise_exception ... ok
+test serve::chat::tests::tools_activates_the_templates_own_tool_branch_with_real_fields ... ok
+test serve::server::tests::accepts_a_full_multi_turn_conversation_in_order ... ok
+test serve::server::tests::accepts_a_tools_array_and_rejects_a_non_array_tools_field ... ok
+test serve::server::tests::completion_response_has_the_openai_chat_completion_shape ... ok
+test serve::server::tests::completion_response_with_a_tool_call_has_null_content_and_a_tool_calls_array ... ok
+test serve::server::tests::enable_thinking_true_does_not_disable_thinking ... ok
+test serve::server::tests::leaves_an_already_flat_tool_def_unchanged ... ok
+test serve::server::tests::parses_an_assistant_tool_calls_turn_with_json_encoded_string_arguments ... ok
+test serve::server::tests::parses_system_and_user_with_defaults ... ok
+test serve::server::tests::parses_user_only_without_a_system_message ... ok
+test serve::server::tests::reads_overridden_sampling_and_control_fields ... ok
+test serve::server::tests::rejects_a_second_system_message ... ok
+test serve::server::tests::rejects_a_system_message_that_is_not_first ... ok
+test serve::server::tests::rejects_an_assistant_turn_with_neither_content_nor_tool_calls ... ok
+test serve::server::tests::rejects_an_unknown_role ... ok
+test serve::server::tests::rejects_empty_messages ... ok
+test serve::server::tests::rejects_missing_messages ... ok
+test serve::server::tests::unwraps_openais_type_function_wrapper_down_to_the_flat_hf_shape ... ok
+test text::bpe::tests::byte_to_unicode_is_a_bijection ... ok
+test text::bpe::tests::decode_token_streaming_accumulates_to_the_full_string_on_real_model ... FAILED
+test text::bpe::tests::decode_token_streaming_emits_ascii_immediately ... ok
+test text::bpe::tests::decode_token_streaming_holds_back_a_split_multibyte_char ... ok
+test text::bpe::tests::encode_handles_unicode_and_whitespace_edge_cases ... FAILED
+test text::bpe::tests::encode_matches_known_llama3_ids_via_independent_library ... ok
+test text::bpe::tests::encode_matches_known_gpt2_ids ... FAILED
+test text::bpe::tests::encode_matches_known_qwen2_ids_via_independent_library ... FAILED
+test text::bpe::tests::encode_splits_literal_chatml_special_tokens ... FAILED
+test text::bpe::tests::pretokenize_consumes_a_trailing_whitespace_run_whole_at_end_of_text ... ok
+test text::bpe::tests::pretokenize_qwen2_fuses_leading_punctuation_into_the_next_word ... ok
+test text::bpe::tests::pretokenize_qwen2_handles_contractions_case_insensitively ... ok
+test text::bpe::tests::pretokenize_qwen2_keeps_newlines_with_preceding_whitespace ... ok
+test text::bpe::tests::pretokenize_qwen2_splits_digits_one_at_a_time ... ok
+test text::bpe::tests::pretokenize_splits_contractions_words_and_punctuation ... ok
+test text::sp_bpe::tests::encode_falls_back_to_bytes_for_unseen_characters ... ok
+test text::sp_bpe::tests::encode_matches_known_gemma_ids_and_round_trips ... ok
+test weights::cache::tests::an_entry_larger_than_the_whole_budget_is_still_inserted_alone ... ok
+test weights::cache::tests::an_oversized_entry_is_evicted_by_the_next_insert ... ok
+test weights::cache::tests::get_accepts_a_borrowed_str_against_a_string_keyed_cache ... ok
+test weights::cache::tests::get_bumps_recency_so_a_just_read_entry_survives_eviction ... ok
+test weights::cache::tests::get_on_a_miss_returns_none_and_does_not_panic ... ok
+test weights::cache::tests::insert_if_idle_overshoots_the_budget_when_every_entry_is_busy ... ok
+test weights::cache::tests::insert_if_idle_skips_a_busy_entry_and_evicts_the_next_lru_one_instead ... ok
+test weights::cache::tests::insert_then_get_returns_a_clone_of_the_value ... ok
+test weights::cache::tests::inserting_past_the_budget_evicts_the_least_recently_used_entry ... ok
+test weights::cache::tests::inserting_the_same_key_again_replaces_the_value_and_updates_used_bytes ... ok
+test weights::cache::tests::many_small_entries_evict_in_strict_insertion_order_when_never_read ... ok
+test weights::cache::tests::set_budget_bytes_only_takes_effect_on_the_next_insert ... ok
+test weights::cache::tests::used_bytes_tracks_insertions_and_evictions ... ok
+test weights::safetensors::tests::decodes_bf16_tensors ... ok
+test weights::safetensors::tests::get_bf16_bits_returns_none_for_an_f32_tensor ... ok
+test weights::safetensors::tests::get_bf16_bits_returns_the_raw_bit_pattern_undecoded ... ok
+test gpu::tests::matmul_wt_batched_cached_bf16_or_f32_matches_cpu_on_a_mixed_batch ... ok
+test weights::safetensors::tests::get_f32_row_on_a_quantized_models_passthrough_tensor_still_works ... ok
+test weights::safetensors::tests::get_f32_row_on_a_quantized_tensor_matches_the_corresponding_slice_of_get_f32_view ... ok
+test weights::safetensors::tests::get_f32_row_rejects_an_out_of_range_row ... ok
+test weights::safetensors::tests::get_f32_row_matches_the_corresponding_slice_of_get_f32_view_for_f32_and_bf16 ... ok
+test weights::safetensors::tests::get_int8_quantized_returns_none_for_a_passthrough_tensor ... ok
+test weights::safetensors::tests::decodes_correctly_whether_or_not_the_data_segment_is_aligned ... ok
+test weights::safetensors::tests::get_int8_quantized_returns_none_for_an_unquantized_model ... ok
+test weights::safetensors::tests::get_int8_quantized_returns_raw_data_and_per_row_scales_for_a_quantized_tensor ... ok
+test weights::safetensors::tests::model_weights_cache_hit_reuses_the_same_decoded_allocation ... ok
+test weights::safetensors::tests::model_weights_bf16_cache_evicts_the_least_recently_used_tensor_under_a_tight_budget ... ok
+test weights::safetensors::tests::model_weights_get_f32_row_bypasses_the_ram_cache_entirely ... ok
+test weights::safetensors::tests::model_weights_leaves_pure_f32_models_unwrapped ... ok
+test weights::safetensors::tests::model_weights_loads_a_single_file_model_dir ... ok
+test weights::safetensors::tests::model_weights_quantize_dequantizes_rank2_tensors_near_losslessly_and_passes_through_rank1 ... ok
+test weights::safetensors::tests::model_weights_loads_a_sharded_model_dir ... ok
+test weights::safetensors::tests::model_weights_stays_correct_under_a_budget_too_tight_to_cache_anything ... ok
+test weights::safetensors::tests::model_weights_get_bf16_bits_bypasses_the_ram_cache_entirely ... ok
+test weights::safetensors::tests::model_weights_wraps_bf16_tensors_in_a_cache_regardless_of_budget_size ... ok
+test weights::safetensors::tests::reads_tensor_via_mmap_when_over_ram_budget ... ok
+test weights::safetensors::tests::reads_tensor_when_read_whole_within_ram_budget ... ok
+test weights::safetensors::tests::rejects_unknown_dtype ... ok
+test weights::safetensors::tests::rejects_missing_tensor_and_missing_file ... ok
+test gpu::tests::matmul_wt_bf16_cached_skips_the_closure_entirely_on_a_cache_hit ... ok
+test gpu::tests::matmul_wt_int8_cached_reuses_the_upload_on_a_hit ... ok
+test gpu::tests::int8_to_f32_kernel_is_available_and_widens_values_correctly ... ok
+test gpu::tests::matmul_wt_int8_cached_matches_cpu_reference_computed_from_the_same_quantized_weights ... ok
+test gpu::tests::f32_bf16_and_int8_weight_caches_share_one_live_vram_budget ... FAILED
+test gpu::tests::matmul_wt_cached_matches_cpu_and_reuses_the_upload_on_a_hit ... ok
+test gpu::tests::bf16_to_f32_kernel_is_available_and_widens_bit_patterns_correctly ... ok
+
+failures:
+
+failures:
+    gpu::tests::f32_and_bf16_weight_caches_share_one_live_vram_budget
+    gpu::tests::f32_bf16_and_int8_weight_caches_share_one_live_vram_budget
+    text::bpe::tests::decode_token_streaming_accumulates_to_the_full_string_on_real_model
+    text::bpe::tests::encode_handles_unicode_and_whitespace_edge_cases
+    text::bpe::tests::encode_matches_known_gpt2_ids
+    text::bpe::tests::encode_matches_known_qwen2_ids_via_independent_library
+    text::bpe::tests::encode_splits_literal_chatml_special_tokens
+
+test result: FAILED. 157 passed; 7 failed; 8 ignored; 0 measured; 0 filtered out; finished in 1.00s
+
+error: test failed, to rerun pass `--bin quern`
+test_exit=101
+== Downloading Qwen2.5-0.5B (ungated, no token needed) ==
+scarico https://huggingface.co/Qwen/Qwen2.5-0.5B/resolve/main/config.json -> models/Qwen2.5-0.5B/config.json
+scarico https://huggingface.co/Qwen/Qwen2.5-0.5B/resolve/main/vocab.json -> models/Qwen2.5-0.5B/vocab.json
+scarico https://huggingface.co/Qwen/Qwen2.5-0.5B/resolve/main/merges.txt -> models/Qwen2.5-0.5B/merges.txt
+scarico https://huggingface.co/Qwen/Qwen2.5-0.5B/resolve/main/tokenizer.json -> models/Qwen2.5-0.5B/tokenizer.json
+scarico https://huggingface.co/Qwen/Qwen2.5-0.5B/resolve/main/tokenizer_config.json -> models/Qwen2.5-0.5B/tokenizer_config.json
+scarico https://huggingface.co/Qwen/Qwen2.5-0.5B/resolve/main/model.safetensors -> models/Qwen2.5-0.5B/model.safetensors
+fatto: modello pronto in models/Qwen2.5-0.5B
+== Downloading Llama-3.1-8B-Instruct (gated -- using ~/.hf_token, scp'd in by the orchestrator, not logged) ==
+https://huggingface.co/meta-llama/Llama-3.1-8B-Instruct/resolve/main/config.json: accesso negato (HTTP 401). Se e' un repo con licenza da accettare (es. google/gemma-2b), accettala su huggingface.co, genera un token di lettura su huggingface.co/settings/tokens, e passalo con --token-file o la variabile HF_TOKEN.
+== Llama-3.1-8B-Instruct download failed (exit=1) -- skipping its throughput comparison below, not aborting the run. ==
+== CLI run: Qwen2.5-0.5B --gpu (BF16 cache, default) ==
+exit=0
+ The sky is blue because it reflects sunlight, which is a type of electromagnetic radiation.
+{"timestamp":"2026-12-27T20:12:57.822661Z","level":"INFO","fields":{"message":"generation complete","prefill_tokens":11,"prefill_ms":230.9,"prefill_tokens_per_sec":47.64,"decode_tokens":17,"decode_ms":1995.33,"decode_tokens_per_sec":8.52,"context_len":28,"finish_reason":"stop"},"target":"quern::generate"}
+CONFIRMED (Qwen2.5-0.5B BF16): --gpu run logged 'GPU active for matmul (cuBLAS)'
+== CLI run: Qwen2.5-0.5B --gpu --quantize ==
+exit=0
+ The sky is blue because it reflects sunlight, which is a type of electromagnetic radiation.
+{"timestamp":"2026-12-27T20:13:10.599370Z","level":"INFO","fields":{"message":"generation complete","prefill_tokens":11,"prefill_ms":595.42,"prefill_tokens_per_sec":18.47,"decode_tokens":17,"decode_ms":7173.96,"decode_tokens_per_sec":2.37,"context_len":28,"finish_reason":"stop"},"target":"quern::generate"}
+CONFIRMED (Qwen2.5-0.5B --quantize): --gpu run logged 'GPU active for matmul (cuBLAS)'
+== Token-for-token diff (Qwen2.5-0.5B BF16 vs --quantize) ==
+MATCH (Qwen2.5-0.5B BF16 vs --quantize): byte-identical
+== Qwen2.5-0.5B: BF16 vs --quantize decode throughput (both --gpu) ==
+BF16 (default):
+{"timestamp":"2026-12-27T20:12:57.822661Z","level":"INFO","fields":{"message":"generation complete","prefill_tokens":11,"prefill_ms":230.9,"prefill_tokens_per_sec":47.64,"decode_tokens":17,"decode_ms":1995.33,"decode_tokens_per_sec":8.52,"context_len":28,"finish_reason":"stop"},"target":"quern::generate"}
+--quantize (issue #118):
+{"timestamp":"2026-12-27T20:13:10.599370Z","level":"INFO","fields":{"message":"generation complete","prefill_tokens":11,"prefill_ms":595.42,"prefill_tokens_per_sec":18.47,"decode_tokens":17,"decode_ms":7173.96,"decode_tokens_per_sec":2.37,"context_len":28,"finish_reason":"stop"},"target":"quern::generate"}
+== Skipping Llama-3.1-8B-Instruct BF16/--quantize comparison: download unavailable this run ==
+== RESULT_MARKER exit=1 (test=101 qwen2_bf16=0/0 qwen2_quant=0/0 llama8b_available=0 llama8b_bf16=0/0 llama8b_quant=0/0) ==

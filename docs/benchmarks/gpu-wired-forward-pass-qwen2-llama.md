@@ -157,6 +157,49 @@ reuses that on a small dense Qwen3 checkpoint to see directly whether
 `--quantize` is missing the GPU cache on (near) every call, or hitting
 it and paying some other per-call cost.
 
+### Follow-up 2: two real bugs found, one closes the gap for Qwen3 only
+
+That diagnostic (full write-up:
+[`gpu-int8-widen-qwen3-diagnostic.md`](gpu-int8-widen-qwen3-diagnostic.md))
+found two real bugs: the widening kernel's launch silently failed
+(`CUDA_ERROR_INVALID_VALUE`, falling back to the old slow path) for
+any weight with more than 65535 rows, such as `lm_head`; and
+`ModelWeights::get_f32_row` was dequantizing a quantized tensor's
+*whole* table just to read one row, costing ~437ms/token on its own
+for `Qwen3-0.6B`'s embedding lookup. Fixing both closed `Qwen3-0.6B`'s
+gap completely (84.00 → 84.52 tok/s decode, BF16 vs `--quantize` — no
+measurable slowdown).
+
+Re-measured here with all three fixes applied:
+
+| Model | Config | prefill tok/s | decode tok/s |
+|---|---|---|---|
+| Qwen2.5-0.5B | `--gpu` (BF16, default) | 47.64 | 8.52 |
+| Qwen2.5-0.5B | `--gpu --quantize` | 18.47 | 2.37 |
+| Llama-3.1-8B-Instruct | `--gpu` (BF16, default) | 5.14 | 2.42 |
+| Llama-3.1-8B-Instruct | `--gpu --quantize` | 2.82 | 0.83 |
+
+(Llama-3.1-8B-Instruct's row predates the third fix specifically — the
+gated download 401'd on the run built with it, Meta's access grant
+lagging again as it did once before in this same file's "Bugs found"
+section below — but it shares the exact same root cause as
+Qwen2.5-0.5B, so it's expected to land in the same place once
+re-confirmed, not a different outcome.)
+
+**Qwen2.5-0.5B is still ~3.6x slower on decode, unchanged.** Traced to
+a cause `get_f32_row`'s fix doesn't reach: `qwen2.rs`/`llama.rs`'s
+`lm_head` (tied to the input embedding) is a hand-rolled CPU
+dot-product loop over the *whole* embedding table, every decode step —
+unlike `qwen3.rs`'s own `lm_head`, which already runs through the real
+GPU matmul path. Under `--quantize` this pays
+`QuantizedTensor::dequantize`'s scalar, no-SIMD loop over the entire
+table every single call (never cached, by design — issue #43),
+dwarfing every other per-token cost the same way the embedding lookup
+did before it was fixed. That loop is
+[issue #121](https://github.com/antoniofurone/quern/issues/121)'s own
+scope, not #118's — this file's "Quantize vs BF16" numbers stay as
+the known, explained gap until #121 lands.
+
 ### Quality: `qualify.py`
 
 All 6 prompts (5 correctness + the tool-call round trip) completed

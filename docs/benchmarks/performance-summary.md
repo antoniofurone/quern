@@ -57,33 +57,35 @@ compare only within a row's own CPU/`--gpu` pair, not across rows.
 
 | Model | Hardware | Prefill tok/s (BF16 → `--quantize`) | Decode tok/s (BF16 → `--quantize`) | Slowdown | Source |
 |---|---|---|---|---|---|
-| Qwen2.5-0.5B | RTX 4090, RunPod | 38.28 → 16.67 | 6.71 → 1.88 | ~2.3x prefill, ~3.6x decode | [`gpu-wired-forward-pass-qwen2-llama.md`](gpu-wired-forward-pass-qwen2-llama.md), 2026-12-27, post-#118 |
-| Llama-3.1-8B-Instruct | RTX 4090, RunPod | 6.70 → 1.66 | 1.58 → 0.48 | ~4.0x prefill, ~3.3x decode | [`gpu-wired-forward-pass-qwen2-llama.md`](gpu-wired-forward-pass-qwen2-llama.md), 2026-12-27, post-#118 |
+| Qwen3-0.6B | RTX 4090, RunPod | 64.11 → 53.92 | 84.00 → 84.52 | **none** — within noise | [`gpu-int8-widen-qwen3-diagnostic.md`](gpu-int8-widen-qwen3-diagnostic.md), 2026-12-27, post-#118 (all 3 fixes) |
+| Qwen2.5-0.5B | RTX 4090, RunPod | 47.64 → 18.47 | 8.52 → 2.37 | ~2.6x prefill, ~3.6x decode | [`gpu-wired-forward-pass-qwen2-llama.md`](gpu-wired-forward-pass-qwen2-llama.md), 2026-12-27, post-#118 (all 3 fixes) |
+| Llama-3.1-8B-Instruct | RTX 4090, RunPod | 5.14 → 2.82 | 2.42 → 0.83 | ~1.8x prefill, ~2.9x decode | [`gpu-wired-forward-pass-qwen2-llama.md`](gpu-wired-forward-pass-qwen2-llama.md), 2026-12-27, post-#118 (fixes 1-2 only; the gated download failed on the run that had fix 3 built, so this row predates it — expected to land near Qwen2.5-0.5B's own ~3.6x given the identical root cause below, not yet re-confirmed) |
 
-`--quantize` is still strictly worse than either `--gpu` alone (BF16)
-or CPU `--quantize` alone here, essentially unchanged from the
-pre-#118 numbers (3.3-3.7x decode slowdown on Qwen2.5-0.5B) despite
-[issue #118](https://github.com/antoniofurone/quern/issues/118)
-landing two real fixes on real hardware: uploading the raw int8 bytes
+**Split result.** [Issue #118](https://github.com/antoniofurone/quern/issues/118)
+landed three real fixes on real hardware: uploading the raw int8 bytes
 and widening to `f32` on-device (mirroring #111's BF16 path, instead
-of caching the already-dequantized full-size `f32` result), and then
-removing a 64-bit integer division per element from that widening
-kernel. Neither closed the gap — the division fix in particular moved
-Qwen2.5-0.5B's decode slowdown from ~3.3x to ~3.6x, i.e. no measurable
-improvement, which rules out that division as the dominant cost too.
-Next step, before attempting a third fix blind: `qwen3.rs` is the only
-architecture that already logs `Matmul::gpu_cache_stats()`/
-`gpu_timing_stats()` per call (its own "forward_batch breakdown" debug
-line) — `gpu_int8_profile_qwen3_dense.sh` reuses that on a small dense
-Qwen3 checkpoint to see directly whether `--quantize` is missing the
-GPU cache on (near) every call, or hitting it and paying some other
-per-call cost, before adding the same instrumentation to
-`qwen2.rs`/`llama.rs`. [Issue #121](https://github.com/antoniofurone/quern/issues/121)
-(SIMD the CPU-side decode itself, without caching it — caching would
-reopen the RAM cost `--quantize` exists to avoid, same reasoning #43
-already established for BF16) remains the separate CPU-only side.
-Update this row once the GPU side's real bottleneck is found and
-fixed.
+of caching the already-dequantized full-size `f32` result); removing a
+64-bit integer division per element from that widening kernel (turned
+out not to matter either); and fixing two bugs a `qwen3.rs`-specific
+diagnostic (`gpu-int8-widen-qwen3-diagnostic.md`) found once
+instrumented: a widening-kernel launch that silently failed and fell
+back to the old slow path for any weight with >65535 rows
+(`lm_head`), and `ModelWeights::get_f32_row` dequantizing a quantized
+tensor's *whole* table just to read one row (~437ms/token on its own
+for `Qwen3-0.6B`'s embedding lookup, dwarfing everything else).
+
+**`Qwen3-0.6B`'s gap is fully closed** — `--quantize` now matches
+BF16 exactly. **`Qwen2.5-0.5B`/`Llama-3.1-8B-Instruct` still show the
+old ~3x slowdown**, traced to a different, pre-existing cause: unlike
+`qwen3.rs`, these two families' `lm_head` (output projection, tied to
+the input embedding) is a hand-rolled CPU dot-product loop that was
+never wired to `Matmul`'s GPU cache at all — under `--quantize` it
+calls `get_f32_view` on the whole embedding table once per decode
+step, paying `QuantizedTensor::dequantize`'s scalar, no-SIMD loop over
+the entire table every time (no caching, by design — issue #43). That
+loop is squarely [issue #121](https://github.com/antoniofurone/quern/issues/121)'s
+scope (SIMD-vectorize `QuantizedTensor::dequantize`), not #118's —
+update these two rows once #121 lands and gets re-measured.
 
 ## MoE models
 
