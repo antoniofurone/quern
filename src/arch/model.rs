@@ -26,11 +26,11 @@
 //! shared, lock-free, across concurrent requests once there's a server
 //! (#6) — each request only needs its own `KvCache`.
 
-use crate::bpe::Bpe;
+use crate::text::bpe::Bpe;
 use crate::hw;
 use crate::json;
 use crate::ops::{add_bias, add_in_place, gelu, layernorm, matmul, softmax};
-use crate::safetensors::{ModelWeights, TensorView};
+use crate::weights::safetensors::{ModelWeights, TensorView};
 use std::fs;
 
 pub struct Gpt2Config {

@@ -9,24 +9,17 @@
 //! See the README for how to download a model and the full pipeline
 //! (BPE tokenization -> forward -> sampling).
 
-mod bpe;
-mod cache;
-mod chat;
-mod gemma;
+mod arch;
+mod cli;
 mod generate;
 mod gpu;
 mod hw;
 mod json;
-mod llama;
-mod model;
-mod models;
 mod ops;
-mod qwen2;
-mod qwen3;
 mod rng;
-mod safetensors;
-mod server;
-mod sp_bpe;
+mod serve;
+mod text;
+mod weights;
 
 use std::env;
 
@@ -53,10 +46,10 @@ fn main() {
     let mut args = env::args().skip(1).peekable();
     if args.peek().map(|a| a.as_str()) == Some("models") {
         args.next();
-        models::run(args);
+        cli::models::run(args);
     } else if args.peek().map(|a| a.as_str()) == Some("serve") {
         args.next();
-        server::run(args);
+        serve::server::run(args);
     } else {
         generate::run(args);
     }

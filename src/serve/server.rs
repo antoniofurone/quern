@@ -44,7 +44,7 @@
 //! `content` is whatever the caller already obtained by running it,
 //! fed back as-is.
 
-use crate::chat::{ChatMessage, ChatTemplate, ToolCall};
+use crate::serve::chat::{ChatMessage, ChatTemplate, ToolCall};
 use crate::generate::{self, Batcher, CompletionRequest, LoadedModel, SamplingParams};
 use crate::gpu;
 use crate::hw;
@@ -91,9 +91,10 @@ fn usage() -> ! {
          --port N: porta di ascolto, su tutte le interfacce. Default 8080.\n\
          --max-ram-pct/--quantize/--gpu/--max-vram-pct/--threads: stesso\n\
          significato della CLI (vedi 'quern --help' / README), fissati una\n\
-         volta per l'intero processo. --gpu e' solo Qwen3 per ora (issue\n\
-         #77) e ricade sulla CPU con un avviso nei log se il binario non ha\n\
-         la feature 'gpu' o non c'e' un device CUDA reale. --max-vram-pct\n\
+         volta per l'intero processo. --gpu e' supportato solo per Qwen2,\n\
+         Llama 3.2 e Qwen3 per ora (issue #77/#85) -- non per GPT-2 o\n\
+         Gemma 1 -- e ricade sulla CPU con un avviso nei log se il binario\n\
+         non ha la feature 'gpu' o non c'e' un device CUDA reale. --max-vram-pct\n\
          (issue #96) limita la cache dei pesi caricati sulla GPU; nessun\n\
          effetto senza --gpu. --threads limita i thread rayon\n\
          usati per il matmul di *una* forward pass; --max-concurrent limita\n\
@@ -537,7 +538,7 @@ fn respond_error(request: tiny_http::Request, status: u16, message: &str) -> u16
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::ToolCall;
+    use crate::serve::chat::ToolCall;
 
     fn obj(pairs: Vec<(&str, json::Value)>) -> json::Value {
         json::Value::Obj(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())

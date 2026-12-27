@@ -61,7 +61,7 @@
 //! `CUDA_ERROR_OUT_OF_MEMORY` -- handled gracefully by the existing
 //! per-call fallback to the CPU, but at a real throughput cost from then
 //! on. [`GpuMatmul::weight_cache`] (issue #96) is the fix: a
-//! [`crate::cache::BoundedCache`] sized to a fraction of the device's
+//! [`crate::weights::cache::BoundedCache`] sized to a fraction of the device's
 //! *free* VRAM at construction time (via `cudarc`'s `mem_get_info`, see
 //! [`GpuMatmul::new`]), evicting the least-recently-used tensor first
 //! once a new upload would exceed that budget -- dropping the evicted
@@ -182,7 +182,7 @@ use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr
 use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "gpu")]
-use crate::cache::BoundedCache;
+use crate::weights::cache::BoundedCache;
 
 /// Default for `--max-vram-pct` when the flag isn't passed: higher than
 /// `--max-ram-pct`'s own default of 50, because a GPU's VRAM -- unlike
@@ -845,7 +845,7 @@ impl GpuMatmul {
     /// 1`, i.e. only this cache itself references it) over one some other
     /// thread is still mid-call on under `--continuous-batching`/
     /// `--max-concurrent` -- see `cache.rs`'s own doc comment and
-    /// [`crate::cache::BoundedCache::insert_if_idle`] for why this
+    /// [`crate::weights::cache::BoundedCache::insert_if_idle`] for why this
     /// narrows, rather than eliminates, the gap between this cache's own
     /// `used_bytes` bookkeeping and the real VRAM genuinely resident at
     /// any instant.

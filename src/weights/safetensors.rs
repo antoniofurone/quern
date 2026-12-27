@@ -27,7 +27,7 @@
 //! an opt-in RAM reduction, not a speed one -- see that function's doc
 //! comment for the scheme and its trade-offs.
 
-use crate::cache::BoundedCache;
+use crate::weights::cache::BoundedCache;
 use crate::json::{self, Value};
 use memmap2::Mmap;
 use std::borrow::Cow;

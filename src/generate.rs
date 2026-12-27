@@ -4,19 +4,19 @@
 //! `LoadedModel`) by `config.json`'s `model_type` field, which every
 //! family's config has.
 
-use crate::bpe::Bpe;
-use crate::chat::{self, ChatTemplate};
-use crate::gemma::GemmaModel;
+use crate::text::bpe::Bpe;
+use crate::serve::chat::{self, ChatTemplate};
+use crate::arch::gemma::GemmaModel;
 use crate::gpu;
 use crate::hw;
 use crate::json;
-use crate::llama::LlamaModel;
-use crate::model::Gpt2Model;
+use crate::arch::llama::LlamaModel;
+use crate::arch::model::Gpt2Model;
 use crate::ops::softmax;
-use crate::qwen2::Qwen2Model;
-use crate::qwen3::Qwen3Model;
+use crate::arch::qwen2::Qwen2Model;
+use crate::arch::qwen3::Qwen3Model;
 use crate::rng::Rng;
-use crate::sp_bpe::SentencePieceBpe;
+use crate::text::sp_bpe::SentencePieceBpe;
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
@@ -42,11 +42,11 @@ pub(crate) enum LoadedModel {
 /// it. `LoadedModel::forward` matches the two together; mismatching them
 /// is a logic error in this file, not something a caller could trigger.
 pub(crate) enum Cache {
-    Gpt2(crate::model::KvCache),
-    Gemma(crate::gemma::KvCache),
-    Qwen2(crate::qwen2::KvCache),
-    Llama(crate::llama::KvCache),
-    Qwen3(crate::qwen3::KvCache),
+    Gpt2(crate::arch::model::KvCache),
+    Gemma(crate::arch::gemma::KvCache),
+    Qwen2(crate::arch::qwen2::KvCache),
+    Llama(crate::arch::llama::KvCache),
+    Qwen3(crate::arch::qwen3::KvCache),
 }
 
 impl LoadedModel {
@@ -55,13 +55,16 @@ impl LoadedModel {
     /// project's behavior before any other family existed (and GPT-2's
     /// own HF checkpoints do always set it, so this only matters for a
     /// hand-written `config.json` missing the field entirely).
-    /// `use_gpu`/`max_vram_pct` are threaded through only to
-    /// `Qwen3Model::load` today -- GPU offload (issue #77) is wired into
-    /// `qwen3.rs` first and the other families still ignore both, matching
-    /// #77's own scope. `use_gpu` is a request, not a guarantee:
-    /// `gpu::Matmul::new` itself falls back to the CPU (logging why) when
-    /// the `gpu` feature isn't built in, no CUDA device is available, or
-    /// GPU init fails -- in which case `max_vram_pct` is simply unused.
+    /// `use_gpu`/`max_vram_pct` are threaded through to `Qwen2Model::load`,
+    /// `LlamaModel::load` and `Qwen3Model::load` (issues #77/#85) --
+    /// GPT-2 and Gemma 1 still ignore both: GPT-2 has no realistic
+    /// production use at any size it ships, and Gemma 1 GPU support is
+    /// deferred to whenever a newer Gemma generation (2/3/4) lands as its
+    /// own model (see the README's GPU section). `use_gpu` is a request,
+    /// not a guarantee: `gpu::Matmul::new` itself falls back to the CPU
+    /// (logging why) when the `gpu` feature isn't built in, no CUDA device
+    /// is available, or GPU init fails -- in which case `max_vram_pct` is
+    /// simply unused.
     pub(crate) fn load(dir: &str, max_ram_pct: u8, quantize: bool, use_gpu: bool, max_vram_pct: u8) -> Result<LoadedModel, String> {
         let config_path = format!("{}/config.json", dir.trim_end_matches('/'));
         let config_src = fs::read_to_string(&config_path).map_err(|e| format!("{config_path}: {e}"))?;
@@ -85,8 +88,8 @@ impl LoadedModel {
             "gemma2" | "gemma3" | "gemma3_text" | "gemma3n" | "gemma4" | "gemma4_unified" => {
                 Err(format!("model_type '{model_type}' non ancora supportato (solo Gemma 1, model_type 'gemma'; vedi issue #2)"))
             }
-            "qwen2" => Qwen2Model::load(dir, max_ram_pct, quantize).map(|(m, t)| LoadedModel::Qwen2(m, t)),
-            "llama" => LlamaModel::load(dir, max_ram_pct, quantize).map(|(m, t)| LoadedModel::Llama(m, t)),
+            "qwen2" => Qwen2Model::load(dir, max_ram_pct, quantize, use_gpu, max_vram_pct).map(|(m, t)| LoadedModel::Qwen2(m, t)),
+            "llama" => LlamaModel::load(dir, max_ram_pct, quantize, use_gpu, max_vram_pct).map(|(m, t)| LoadedModel::Llama(m, t)),
             // Dense (`model_type: "qwen3"`) and MoE (`model_type:
             // "qwen3_moe"`) both load here -- confirmed by fetching
             // `Qwen3-30B-A3B`'s and `Qwen3-235B-A22B`'s real `config.json`
@@ -213,11 +216,11 @@ impl LoadedModel {
     fn forward_batch(&self, items: &mut [ForwardItem]) -> Vec<Vec<f32>> {
         match self {
             LoadedModel::Qwen3(m, _) => {
-                let mut qitems: Vec<crate::qwen3::BatchItem> = items
+                let mut qitems: Vec<crate::arch::qwen3::BatchItem> = items
                     .iter_mut()
                     .map(|it| {
                         let Cache::Qwen3(c) = it.cache else { unreachable!("cache/model family mismatch") };
-                        crate::qwen3::BatchItem { new_toks: it.new_toks, start_pos: it.start_pos, cache: c }
+                        crate::arch::qwen3::BatchItem { new_toks: it.new_toks, start_pos: it.start_pos, cache: c }
                     })
                     .collect();
                 m.forward_batch(&mut qitems)
@@ -556,7 +559,8 @@ fn usage() -> ! {
          matmul (dequantizza a f32 ad ogni accesso); vedi README per l'impatto\n\
          sull'accuratezza. Default disattivato.\n\n\
          --gpu: prova a eseguire i matmul su GPU (cuBLAS) invece che su CPU --\n\
-         solo Qwen3 per ora (issue #77). Richiede il binario compilato con\n\
+         supportato solo per Qwen2, Llama 3.2 e Qwen3 per ora (issue\n\
+         #77/#85), non per GPT-2 o Gemma 1. Richiede il binario compilato con\n\
          'cargo build --features gpu' e un device CUDA reale; altrimenti\n\
          ricade sulla CPU con un avviso nei log, non un errore. Default\n\
          disattivato.\n\n\
