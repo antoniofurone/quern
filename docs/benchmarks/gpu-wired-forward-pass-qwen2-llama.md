@@ -114,6 +114,49 @@ rather than either canceling the other out. `--quantize` remains a RAM
 optimization only; pairing it with `--gpu` for speed is actively
 counterproductive.
 
+### Follow-up: issue #118's two fixes, re-measured (still no improvement)
+
+[Issue #118](https://github.com/antoniofurone/quern/issues/118)
+landed two real changes meant to close this gap: uploading the raw
+int8 bytes and widening them to `f32` on-device, sharing one VRAM
+budget with the existing `f32`/BF16 caches (instead of caching the
+already host-dequantized, full-size `f32` result); and, after a first
+re-measurement showed no improvement, removing a 64-bit integer
+division per element from that widening kernel (it found each
+element's row via `i / row_width`; a 2D launch grid now gets the row
+straight from `blockIdx.y`). Re-measured on the same pod type, both
+fixes applied, also adding `Llama-3.1-8B-Instruct` as a second data
+point (the base `Llama-3.1-8B` repo used earlier gives degenerate
+repeated-token output that makes a before/after diff hard to read):
+
+| Model | Config | prefill tok/s | decode tok/s |
+|---|---|---|---|
+| Qwen2.5-0.5B | `--gpu` (BF16, default) | 38.28 | 6.71 |
+| Qwen2.5-0.5B | `--gpu --quantize` | 16.67 | 1.88 |
+| Llama-3.1-8B-Instruct | `--gpu` (BF16, default) | 6.70 | 1.58 |
+| Llama-3.1-8B-Instruct | `--gpu --quantize` | 1.66 | 0.48 |
+
+**Still ~3.3-3.6x slower on decode** — essentially unchanged from the
+pre-#118 ~3.7x. The per-element division fix alone moved Qwen2.5-0.5B
+from ~3.3x to ~3.6x slower, i.e. no measurable improvement, which
+rules out that division as the dominant cost too. Output stayed
+byte-identical to BF16 on Qwen2.5-0.5B (correctness holds); on
+Llama-3.1-8B-Instruct the raw CLI prompt isn't run through its chat
+template, so both configs degrade into repeated tokens as expected,
+diverging from each other after a few tokens but neither being a
+regression. Raw logs:
+`raw/gpu-int8-check-qwen2-llama-runpod-20261227T192432Z.txt` (first
+fix only) and
+`raw/gpu-int8-check-qwen2-llama-runpod-20261227T194215Z.txt` (both
+fixes).
+
+Next step, before attempting a third fix blind: `qwen3.rs` is the
+only architecture that already logs `Matmul::gpu_cache_stats()`/
+`gpu_timing_stats()` per call — `gpu_int8_profile_qwen3_dense.sh`
+reuses that on a small dense Qwen3 checkpoint to see directly whether
+`--quantize` is missing the GPU cache on (near) every call, or hitting
+it and paying some other per-call cost.
+
 ### Quality: `qualify.py`
 
 All 6 prompts (5 correctness + the tool-call round trip) completed

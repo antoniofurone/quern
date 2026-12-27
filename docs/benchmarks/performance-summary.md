@@ -57,22 +57,33 @@ compare only within a row's own CPU/`--gpu` pair, not across rows.
 
 | Model | Hardware | Prefill tok/s (BF16 → `--quantize`) | Decode tok/s (BF16 → `--quantize`) | Slowdown | Source |
 |---|---|---|---|---|---|
-| Qwen2.5-0.5B | RTX 4090, RunPod | 32.77 → 10.01 | 6.00 → 1.64 | ~3.3x prefill, ~3.7x decode | [`gpu-wired-forward-pass-qwen2-llama.md`](gpu-wired-forward-pass-qwen2-llama.md), 2026-12-27 |
+| Qwen2.5-0.5B | RTX 4090, RunPod | 38.28 → 16.67 | 6.71 → 1.88 | ~2.3x prefill, ~3.6x decode | [`gpu-wired-forward-pass-qwen2-llama.md`](gpu-wired-forward-pass-qwen2-llama.md), 2026-12-27, post-#118 |
+| Llama-3.1-8B-Instruct | RTX 4090, RunPod | 6.70 → 1.66 | 1.58 → 0.48 | ~4.0x prefill, ~3.3x decode | [`gpu-wired-forward-pass-qwen2-llama.md`](gpu-wired-forward-pass-qwen2-llama.md), 2026-12-27, post-#118 |
 
-`--quantize` is strictly worse than either `--gpu` alone (BF16) or CPU
-`--quantize` alone here, not a RAM-win/speed-loss tradeoff: today, a
-quantized tensor's only GPU path is the plain `f32` weight cache (the
-`Quantized` variant always returns `None` from `get_bf16_bits`), and
-what gets cached there is the *already host-dequantized*, full-size
-`f32` tensor — exactly as large as caching the unquantized weight
-would be. [Issue #118](https://github.com/antoniofurone/quern/issues/118)
-(upload the raw int8 bytes and widen to `f32` on-device, mirroring
-#111's BF16 path) targets the GPU side of this; [issue
-#121](https://github.com/antoniofurone/quern/issues/121) (SIMD the
-CPU-side decode itself, without caching it — caching would reopen the
-RAM cost `--quantize` exists to avoid, same reasoning #43 already
-established for BF16) targets the CPU-only side. Update this row once
-either lands and gets re-measured.
+`--quantize` is still strictly worse than either `--gpu` alone (BF16)
+or CPU `--quantize` alone here, essentially unchanged from the
+pre-#118 numbers (3.3-3.7x decode slowdown on Qwen2.5-0.5B) despite
+[issue #118](https://github.com/antoniofurone/quern/issues/118)
+landing two real fixes on real hardware: uploading the raw int8 bytes
+and widening to `f32` on-device (mirroring #111's BF16 path, instead
+of caching the already-dequantized full-size `f32` result), and then
+removing a 64-bit integer division per element from that widening
+kernel. Neither closed the gap — the division fix in particular moved
+Qwen2.5-0.5B's decode slowdown from ~3.3x to ~3.6x, i.e. no measurable
+improvement, which rules out that division as the dominant cost too.
+Next step, before attempting a third fix blind: `qwen3.rs` is the only
+architecture that already logs `Matmul::gpu_cache_stats()`/
+`gpu_timing_stats()` per call (its own "forward_batch breakdown" debug
+line) — `gpu_int8_profile_qwen3_dense.sh` reuses that on a small dense
+Qwen3 checkpoint to see directly whether `--quantize` is missing the
+GPU cache on (near) every call, or hitting it and paying some other
+per-call cost, before adding the same instrumentation to
+`qwen2.rs`/`llama.rs`. [Issue #121](https://github.com/antoniofurone/quern/issues/121)
+(SIMD the CPU-side decode itself, without caching it — caching would
+reopen the RAM cost `--quantize` exists to avoid, same reasoning #43
+already established for BF16) remains the separate CPU-only side.
+Update this row once the GPU side's real bottleneck is found and
+fixed.
 
 ## MoE models
 
