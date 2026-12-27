@@ -217,6 +217,24 @@ impl LlamaModel {
         self.tensors.get_f32_view(name).unwrap_or_else(|e| panic!("tensore '{name}' risolto a load() ma non a forward(): {e}"))
     }
 
+    /// Resolves just one `row_len`-wide row of a weight tensor (issue
+    /// #112, mirroring `Qwen3Model::tensor_row`) -- same panic contract
+    /// as [`LlamaModel::tensor`]. Used for the embedding lookup below
+    /// instead of [`LlamaModel::tensor`] (`get_f32_view`, the whole
+    /// tensor) because under `--quantize`, dequantizing the *whole*
+    /// embedding table on every call just to read one row out of it
+    /// measured ~437ms/token on real hardware (RunPod, 2026-12-27,
+    /// issue #118's own diagnostic session, on `qwen3.rs`'s equivalent
+    /// call before `ModelWeights::get_f32_row` itself was fixed to stop
+    /// doing that) -- dwarfing every other per-token cost combined.
+    /// `qwen2.rs`/`llama.rs` never had this method at all before this
+    /// issue, always using the whole-tensor path for the embedding
+    /// lookup; fixing `get_f32_row` alone doesn't help them without
+    /// also routing through it here.
+    fn tensor_row(&self, name: &str, row: usize, row_len: usize) -> TensorView<'_> {
+        self.tensors.get_f32_row(name, row, row_len).unwrap_or_else(|e| panic!("riga {row} di '{name}' risolta a load() ma non a forward(): {e}"))
+    }
+
     /// `name`'s raw BF16 bit pattern, or `None` if it's F32 on disk (see
     /// `gpu::Matmul::matmul_wt_cached_bf16_or_f32`'s own doc) -- same
     /// panic contract as [`LlamaModel::tensor`] for the "name genuinely
@@ -256,10 +274,10 @@ impl LlamaModel {
         let kv_dim = kv_heads * hd;
         let scaling = self.cfg.rope_scaling.as_ref();
 
-        let embed = self.tensor("model.embed_tokens.weight");
         let mut x = vec![0f32; tn * d];
         for (i, &tok) in new_toks.iter().enumerate() {
-            x[i * d..(i + 1) * d].copy_from_slice(&embed[tok * d..(tok + 1) * d]);
+            let row = self.tensor_row("model.embed_tokens.weight", tok, d);
+            x[i * d..(i + 1) * d].copy_from_slice(&row);
         }
 
         for (layer, lc) in self.layers.iter().zip(cache.layers.iter_mut()) {
@@ -296,7 +314,11 @@ impl LlamaModel {
         let norm_w = self.tensor("model.norm.weight");
         let x = rmsnorm(&x, tn, d, &norm_w, self.cfg.eps, false);
         let last = &x[(tn - 1) * d..tn * d];
-        // Output head = transposed embedding (weight tying), as in GPT-2/Gemma/Qwen2.
+        // Output head = transposed embedding (weight tying), as in
+        // GPT-2/Gemma/Qwen2 -- unlike the input embedding lookup above,
+        // this genuinely needs every row (logits over the whole
+        // vocabulary), so the whole-tensor path stays here.
+        let embed = self.tensor("model.embed_tokens.weight");
         (0..self.cfg.vocab).map(|tok| (0..d).map(|e| last[e] * embed[tok * d + e]).sum()).collect()
     }
 }
