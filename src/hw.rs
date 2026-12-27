@@ -187,16 +187,40 @@ pub fn simd_tier() -> &'static str {
     }
 }
 
+/// Whether `/dev` holds any `/dev/nvidia<N>` device node -- not just
+/// `/dev/nvidia0` specifically, since a multi-tenant host (seen on RunPod,
+/// issue #104) can hand a container a device numbered higher than 0 while
+/// leaving `/dev/nvidia0` absent, which made `gpu_summary` report "none
+/// detected" for a GPU that was present and in active use the whole time.
+/// Takes the directory to scan so the test below doesn't need a real `/dev`.
+/// Matches only a bare number after `nvidia` (`nvidia0`, `nvidia4`, ...),
+/// not sibling control nodes like `nvidiactl` or `nvidia-uvm`, which exist
+/// alongside the numbered nodes regardless of how many devices are present
+/// and so say nothing about device count.
+fn nvidia_device_node_present_in(dev_dir: &std::path::Path) -> bool {
+    std::fs::read_dir(dev_dir)
+        .map(|entries| {
+            entries.filter_map(|e| e.ok()).any(|e| {
+                e.file_name()
+                    .to_str()
+                    .and_then(|name| name.strip_prefix("nvidia"))
+                    .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+            })
+        })
+        .unwrap_or(false)
+}
+
 /// Best-effort GPU presence check, for the startup log only -- this never
 /// changes behavior, only what gets reported, since no model's forward
 /// pass actually dispatches to `gpu::GpuMatmul` yet even when it's compiled
 /// in and a device is available (see `gpu.rs`'s own doc comment for why:
 /// the host<->device transfer cost per call hasn't been measured against
-/// the CPU path yet). `/dev/nvidia0` presence is checked unconditionally
+/// the CPU path yet). `/dev/nvidia*` presence is checked unconditionally
 /// (cheap, no `gpu` feature needed) so a build without the feature still
 /// tells the user a GPU is there, just not usable without rebuilding.
 pub fn gpu_summary() -> &'static str {
-    if !(cfg!(target_os = "linux") && std::path::Path::new("/dev/nvidia0").exists()) {
+    if !(cfg!(target_os = "linux") && nvidia_device_node_present_in(std::path::Path::new("/dev")))
+    {
         "none detected"
     } else if crate::gpu::available() {
         "nvidia (gpu feature compiled in, device available -- not yet used by any forward pass)"
@@ -210,6 +234,35 @@ pub fn gpu_summary() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nvidia_device_node_present_finds_non_zero_numbered_node() {
+        let dir = std::env::temp_dir()
+            .join(format!("quern-test-nvidia-nonzero-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("nvidia4"), b"").unwrap();
+        assert!(nvidia_device_node_present_in(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn nvidia_device_node_present_ignores_control_nodes_without_a_number() {
+        let dir =
+            std::env::temp_dir().join(format!("quern-test-nvidia-ctl-only-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("nvidiactl"), b"").unwrap();
+        std::fs::write(dir.join("nvidia-uvm"), b"").unwrap();
+        assert!(!nvidia_device_node_present_in(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn nvidia_device_node_present_is_false_on_an_empty_or_missing_dir() {
+        let dir =
+            std::env::temp_dir().join(format!("quern-test-nvidia-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!nvidia_device_node_present_in(&dir));
+    }
 
     #[test]
     fn cgroup_v2_max_means_unlimited() {
