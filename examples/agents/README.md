@@ -9,9 +9,14 @@ frameworks' docs alone.
 
 ## Setup
 
+Scripts are grouped one subdirectory per agent framework (`lc/` for
+LangChain, `adk/` for Google ADK), each with its own `requirements.txt` —
+install only the one for the framework you're trying:
+
 ```sh
 python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
+pip install -r lc/requirements.txt    # langchain_chat.py, langchain_tool_call.py, langchain_tool_loop.py
+pip install -r adk/requirements.txt   # google_adk_chat.py
 ```
 
 In another terminal, start the server each sample points at (adjust
@@ -30,15 +35,15 @@ top-level README's "Generating text" section for how to download one.
 
 ## What works today
 
-- **`langchain_chat.py`**: plain single-turn chat via `ChatOpenAI` with a
+- **`lc/langchain_chat.py`**: plain single-turn chat via `ChatOpenAI` with a
   `base_url` override. No quern-specific integration code at all.
-- **`google_adk_chat.py`**: the same, via ADK's `LiteLlm` model wrapper
+- **`adk/google_adk_chat.py`**: the same, via ADK's `LiteLlm` model wrapper
   (`model="openai/<name>"` + `api_base`).
-- **`langchain_tool_call.py`**: tool calling (issue #56) via
+- **`lc/langchain_tool_call.py`**: tool calling (issue #56) via
   `.bind_tools()` -- one request, one response, `resp.tool_calls` already
   parsed. This is the one-hop case: quern detects the tool call and
   reports it; LangChain does *not* execute it or send a follow-up request.
-- **`langchain_tool_loop.py`**: the full loop (issue #60) -- the model
+- **`lc/langchain_tool_loop.py`**: the full loop (issue #60) -- the model
   calls a tool, the script runs it locally, the result is fed back as a
   new turn, and a *second* request asks the model to continue. Bounded to
   exactly one tool call on purpose, not an open-ended agent loop -- see
@@ -65,7 +70,7 @@ every time.
 
 **What's still a real limit, though, confirmed the same way**: letting
 ADK's own executor keep looping freely (rather than bounding it to one
-round, like `langchain_tool_loop.py` does) can run forever against a
+round, like `lc/langchain_tool_loop.py` does) can run forever against a
 small model (Qwen3-0.6B, Llama-3.2-1B) that never settles on a final
 answer instead of calling the tool again -- the request/response plumbing
 keeps working correctly on every single turn (always 200, always a
