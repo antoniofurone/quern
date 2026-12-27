@@ -96,9 +96,18 @@ python3 scripts/fetch_hf_model.py --repo meta-llama/Llama-3.1-8B --out models/Ll
 LLAMA8B_FETCH_EXIT=${PIPESTATUS[0]}
 set -e
 rm -f "$HOME/.hf_token"
+LLAMA8B_AVAILABLE=1
 if [[ "$LLAMA8B_FETCH_EXIT" -ne 0 ]]; then
-  echo "== RESULT_MARKER exit=$LLAMA8B_FETCH_EXIT (Llama-3.1-8B download failed -- check the token was forwarded and has accepted that license too) ==" | tee -a "$RESULT_FILE"
-  exit "$LLAMA8B_FETCH_EXIT"
+  # Non-fatal on purpose: Meta's gated repos (unlike Qwen's/Llama-3.2's)
+  # can run license acceptance through a manual review queue, not an
+  # instant grant -- a 403 here doesn't mean the setup is broken, just
+  # that the grant hasn't landed yet. This was a "also test a larger
+  # cut if convenient" addition to issue #85, not its core scope, so it
+  # degrades to "skipped" rather than failing the whole qualification
+  # run (and the pod it's billed by) over an access grant outside this
+  # project's control.
+  echo "== Llama-3.1-8B download failed (exit=$LLAMA8B_FETCH_EXIT) -- skipping its qualification below, not aborting the run. See this file's own doc comment: Meta's access grant for this repo may not have propagated yet. ==" | tee -a "$RESULT_FILE"
+  LLAMA8B_AVAILABLE=0
 fi
 
 echo "== cargo build --release --features gpu ==" | tee -a "$RESULT_FILE"
@@ -174,14 +183,19 @@ diff_cpu_gpu "Llama-3.2-1B" /tmp/llama_cpu.out /tmp/llama_gpu.out
 
 # --- Llama-3.1-8B: CPU vs --gpu qualification, a larger production-realistic
 # cut than 1B (issue #85) -- correctness/activation check only, no
-# qualify.py battery here (see this file's own doc comment for why) ---
+# qualify.py battery here (see this file's own doc comment for why).
+# Skipped entirely, not failed, if the download above didn't land. ---
 LLAMA8B_CPU_EXIT=0
-run_cli "Llama-3.1-8B CPU" models/Llama-3.1-8B "" /tmp/llama8b_cpu.out /tmp/llama8b_cpu.log || LLAMA8B_CPU_EXIT=$?
 LLAMA8B_GPU_EXIT=0
-run_cli "Llama-3.1-8B --gpu" models/Llama-3.1-8B "--gpu" /tmp/llama8b_gpu.out /tmp/llama8b_gpu.log || LLAMA8B_GPU_EXIT=$?
 LLAMA8B_GPU_ACTIVATED=0
-check_gpu_activated "Llama-3.1-8B" /tmp/llama8b_gpu.log || LLAMA8B_GPU_ACTIVATED=$?
-diff_cpu_gpu "Llama-3.1-8B" /tmp/llama8b_cpu.out /tmp/llama8b_gpu.out
+if [[ "$LLAMA8B_AVAILABLE" -eq 1 ]]; then
+  run_cli "Llama-3.1-8B CPU" models/Llama-3.1-8B "" /tmp/llama8b_cpu.out /tmp/llama8b_cpu.log || LLAMA8B_CPU_EXIT=$?
+  run_cli "Llama-3.1-8B --gpu" models/Llama-3.1-8B "--gpu" /tmp/llama8b_gpu.out /tmp/llama8b_gpu.log || LLAMA8B_GPU_EXIT=$?
+  check_gpu_activated "Llama-3.1-8B" /tmp/llama8b_gpu.log || LLAMA8B_GPU_ACTIVATED=$?
+  diff_cpu_gpu "Llama-3.1-8B" /tmp/llama8b_cpu.out /tmp/llama8b_gpu.out
+else
+  echo "== Skipping Llama-3.1-8B CPU/--gpu qualification: download unavailable this run ==" | tee -a "$RESULT_FILE"
+fi
 
 # --- Qwen2.5-0.5B: --quantize vs default BF16 weight-cache, both with --gpu (issue #85) ---
 QUANT_BF16_EXIT=0
