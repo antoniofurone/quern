@@ -727,7 +727,7 @@ Example:
 ## HTTP API server
 
 ```bash
-quern serve --model-dir models/Qwen3-0.6B --port 8100
+./target/release/quern serve --model-dir models/Qwen3-0.6B --port 8100
 ```
 
 Starts a minimal OpenAI-compatible HTTP server (issue #6), so agent
