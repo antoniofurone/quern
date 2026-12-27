@@ -9,6 +9,9 @@ largest gains: PR #126 happens to close the pre-existing `--quantize`
 decode penalty documented in `gpu-wired-forward-pass-qwen2-llama.md`
 (the "Quantize vs BF16" section and its three follow-ups) as a side
 effect, not just match BF16's speedup.
+`Llama-3.1-8B` is a separate story — see "Follow-up: Llama-3.1-8B
+(issue #132)" below: it doesn't have a tied embedding at all, so this
+fix doesn't touch it, confirmed by measurement rather than assumed.
 
 ## Question being answered
 
@@ -184,3 +187,52 @@ including the two that failed.
   `GPU_ID="NVIDIA H100 80GB HBM3"` (the cheapest Secure Cloud GPU with
   "Medium"+ stock at the time), a real but transient RunPod-side
   availability issue, not a bug in this repo.
+
+## Follow-up: Llama-3.1-8B (issue #132)
+
+**Status: RUN, on real hardware, 2026-12-27. Closed — no fix applies
+here, confirmed by measurement.** The qualification run above (and PR
+#127's `--quantize` extension of it) only ever covered `Qwen2.5-0.5B`
+and `Llama-3.2-1B`, leaving `performance-summary.md`'s `Llama-3.1-8B`
+row on its pre-fix #85 number (1.73x) with a note that a comparable
+speedup was "expected... not assumed". Measuring it directly (rather
+than leaving that assumption standing) found **no speedup at all** —
+and the reason turns out to be architectural, not a measurement
+fluke: `Llama-3.1-8B` has `tie_word_embeddings: false` (confirmed by
+`arch/llama.rs`'s own doc comment and by the checkpoint having a real,
+separate `lm_head.weight` tensor, unlike `Llama-3.2-1B`'s tied one).
+PR #126 only replaced the hand-rolled loop used for the *tied*-
+embedding case (`qwen2.rs`/`llama.rs`'s fallback when no separate
+`lm_head.weight` exists) — `Llama-3.1-8B` never took that path at all,
+on either branch. Its `lm_head` was already an ordinary weight going
+through `gpu::Matmul::matmul_wt_cached_bf16_or_f32` since issue #85
+wired the rest of the forward pass, so there was nothing here for PR
+#126 to change.
+
+- Pod: **RTX 4090, Secure Cloud, RunPod**, 23028MiB VRAM — a different
+  pod than #85's own original `Llama-3.1-8B` run, so per
+  `performance-summary.md`'s own hardware-variance caveat this is not
+  a clean apples-to-apples rerun of that number, just a base-vs-PR
+  comparison on one pod.
+- Base: `main` @ `332b298`; PR: `issue-132-llama-8b-lm-head-remeasure`
+  @ `a9b6b92`
+- **Token-for-token match at `--temp 0`: PASS, byte-identical.** Output
+  degenerates into repetition on both sides (same known failure mode as
+  every other base-model raw-completion run in this project — no stop
+  signal for a non-chat model, not a bug).
+- **`--gpu` activation confirmed, zero mid-run GPU→CPU fallbacks**, same
+  as every other run in this file.
+- **Decode: base 6.96 tok/s, PR 6.64 tok/s** — statistically
+  indistinguishable (within this single-run setup's own noise, same
+  caveat as any one-shot CLI timing elsewhere in this project), not a
+  regression. Consistent with the untied-embedding theory above: there
+  was no CPU-only loop here for either branch to differ on.
+- **Peak VRAM: 16728 MiB, identical on both branches** — expected, since
+  nothing about which tensors get GPU-cached changed for this model.
+
+**Conclusion for `performance-summary.md`:** the `Llama-3.1-8B` row's
+1.73x number from `gpu-wired-forward-pass-qwen2-llama.md` (issue #85)
+was never stale in the way the other two rows were — it already
+reflects this model's one and only `lm_head` code path. The row's
+"not yet re-measured" note is replaced with this closed finding rather
+than carrying the number forward under a still-open question.
