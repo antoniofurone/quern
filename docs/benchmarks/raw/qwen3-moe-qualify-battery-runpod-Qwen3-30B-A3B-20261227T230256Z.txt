@@ -1,0 +1,195 @@
+== 2026-12-27T23:03:17Z ==
+== nvidia-smi ==
+Sun Dec 27 23:03:17 2026       
++-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 595.112.13             Driver Version: 595.112.13     CUDA Version: 13.2     |
++-----------------------------------------+------------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|                                         |                        |               MIG M. |
+|=========================================+========================+======================|
+|   0  NVIDIA GeForce RTX 4090        On  |   00000000:01:00.0 Off |                  Off |
+|  0%   32C    P8             12W /  450W |       1MiB /  24564MiB |      0%      Default |
+|                                         |                        |                  N/A |
++-----------------------------------------+------------------------+----------------------+
+
++-----------------------------------------------------------------------------------------+
+| Processes:                                                                              |
+|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |
+|        ID   ID                                                               Usage      |
+|=========================================================================================|
+|  No running processes found                                                             |
++-----------------------------------------------------------------------------------------+
+== nproc (vCPU count) ==
+128
+== free -h (system RAM) ==
+               total        used        free      shared  buff/cache   available
+Mem:           503Gi       105Gi       175Gi       143Mi       225Gi       398Gi
+Swap:             0B          0B          0B
+== Checking for cuBLAS runtime (matches quern's pinned cuda-12000 feature) ==
+libcublas.so already present -- skipping install
+== Installing Rust (rustup, stable) ==
+rustc 1.101.0 (4fe83d837 2026-12-22)
+== Cloning quern @ issue-86-qwen3-moe-qualify-battery ==
+6cc7eda9ea0665d5af69a7ee06b7ebb3268a9297
+== cargo build --release --features gpu ==
+   Compiling minijinja v3.1.0
+   Compiling smallvec v1.16.7
+   Compiling either v1.19.0
+   Compiling httpdate v1.0.4
+   Compiling ascii v1.1.0
+   Compiling nu-ansi-term v0.50.3
+   Compiling syn v3.0.10
+   Compiling tiny_http v0.12.0
+   Compiling regex-automata v0.4.19
+   Compiling sysinfo v0.40.5
+   Compiling memmap2 v0.9.12
+   Compiling rayon v1.12.0
+   Compiling tracing-serde v0.2.1
+   Compiling matchers v0.2.0
+   Compiling minijinja-contrib v3.1.0
+   Compiling tracing-attributes v0.1.32
+   Compiling tracing v0.1.45
+   Compiling tracing-subscriber v0.3.24
+   Compiling quern v0.1.0 (/root/quern)
+    Finished `release` profile [optimized] target(s) in 10.73s
+== Downloading Qwen/Qwen3-30B-A3B (sharded, ~61GB) ==
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/config.json -> /root/models/Qwen3-30B-A3B/config.json
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/vocab.json -> /root/models/Qwen3-30B-A3B/vocab.json
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/merges.txt -> /root/models/Qwen3-30B-A3B/merges.txt
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/tokenizer.json -> /root/models/Qwen3-30B-A3B/tokenizer.json
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/tokenizer_config.json -> /root/models/Qwen3-30B-A3B/tokenizer_config.json
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model.safetensors.index.json -> /root/models/Qwen3-30B-A3B/model.safetensors.index.json
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00001-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00001-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00002-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00002-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00003-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00003-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00004-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00004-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00005-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00005-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00006-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00006-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00007-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00007-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00008-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00008-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00009-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00009-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00010-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00010-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00011-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00011-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00012-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00012-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00013-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00013-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00014-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00014-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00015-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00015-of-00016.safetensors
+scarico https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00016-of-00016.safetensors -> /root/models/Qwen3-30B-A3B/model-00016-of-00016.safetensors
+fatto: modello pronto in /root/models/Qwen3-30B-A3B
+download took 187s
+== free -h (after download, before load) ==
+               total        used        free      shared  buff/cache   available
+Mem:           503Gi       104Gi       129Gi       783Mi       273Gi       399Gi
+Swap:             0B          0B          0B
+== qualify.py: --gpu, --no-think, real Qwen3-30B-A3B weights (6 prompts + tool-call round trip) ==
+starting: /root/quern/target/release/quern serve --model-dir /root/models/Qwen3-30B-A3B --port 8099 --threads 128 --max-ram-pct 20 --gpu
+running: json_extraction ... stop (26.83s)
+running: pii_substitution ... stop (10.51s)
+running: json_array_extraction ... stop (48.47s)
+running: logic_riddle ... stop (8.81s)
+running: multi_type_pii_listing ... stop (27.13s)
+running: tool_call_round_trip ... stop (32.18s)
+
+saved full report to /root/quern-moe-qualify-battery-report.json
+qualify.py took 216s, exit=0
+== Full report (/root/quern-moe-qualify-battery-report.json) ==
+{
+  "model_dir": "/root/models/Qwen3-30B-A3B",
+  "model_name": "Qwen3-30B-A3B",
+  "timestamp": "2026-12-27T23:10:17",
+  "no_think": true,
+  "gpu": true,
+  "results": [
+    {
+      "name": "json_extraction",
+      "elapsed_s": 26.83,
+      "http_status": 200,
+      "error": null,
+      "content": "{\n  \"name\": \"Jane Doe\",\n  \"email\": \"jane.doe@example.com\",\n  \"amount\": \"420.50\"\n}",
+      "finish_reason": "stop",
+      "usage": {
+        "total_tokens": 102,
+        "prompt_tokens": 68,
+        "completion_tokens": 34
+      }
+    },
+    {
+      "name": "pii_substitution",
+      "elapsed_s": 10.51,
+      "http_status": 200,
+      "error": null,
+      "content": "Contact Jane Doe at [EMAIL] for details.",
+      "finish_reason": "stop",
+      "usage": {
+        "completion_tokens": 10,
+        "prompt_tokens": 46,
+        "total_tokens": 56
+      }
+    },
+    {
+      "name": "json_array_extraction",
+      "elapsed_s": 48.47,
+      "http_status": 200,
+      "error": null,
+      "content": "```json\n[\n  {\n    \"item\": \"Wireless Mouse\",\n    \"qty\": 2,\n    \"price_usd\": 19.99\n  },\n  {\n    \"item\": \"USB-C Hub\",\n    \"qty\": 1,\n    \"price_usd\": 34.50\n  },\n  {\n    \"item\": \"Notebook\",\n    \"qty\": 3,\n    \"price_usd\": 4.25\n  }\n]\n```",
+      "finish_reason": "stop",
+      "usage": {
+        "completion_tokens": 103,
+        "total_tokens": 190,
+        "prompt_tokens": 87
+      }
+    },
+    {
+      "name": "logic_riddle",
+      "elapsed_s": 8.81,
+      "http_status": 200,
+      "error": null,
+      "content": "Dog",
+      "finish_reason": "stop",
+      "usage": {
+        "prompt_tokens": 74,
+        "total_tokens": 75,
+        "completion_tokens": 1
+      }
+    },
+    {
+      "name": "multi_type_pii_listing",
+      "elapsed_s": 27.13,
+      "http_status": 200,
+      "error": null,
+      "content": "DR. NAME: Dr. Elena Varga  \nEMAIL: elena.varga@medclinic.it  \nPHONE NUMBER: +39 06 1234567  \nPATIENT FILE NUMBER: PT-88213",
+      "finish_reason": "stop",
+      "usage": {
+        "total_tokens": 141,
+        "prompt_tokens": 90,
+        "completion_tokens": 51
+      }
+    },
+    {
+      "name": "tool_call_round_trip",
+      "elapsed_s": 32.18,
+      "first_leg": {
+        "http_status": 200,
+        "error": null,
+        "tool_calls": [
+          {
+            "function": {
+              "name": "get_weather",
+              "arguments": "{\"city\":\"Paris\"}"
+            },
+            "id": "call_5",
+            "type": "function"
+          }
+        ],
+        "finish_reason": "stop"
+      },
+      "second_leg": {
+        "http_status": 200,
+        "error": null,
+        "content": "The weather in Paris is sunny with a temperature of 18\u00b0C.",
+        "finish_reason": "stop"
+      }
+    }
+  ]
+}== RESULT_MARKER exit=0 (qualify.py battery completed) ==
