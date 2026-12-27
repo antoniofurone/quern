@@ -303,12 +303,24 @@ impl Qwen2Model {
         let norm_w = self.tensor("model.norm.weight");
         let x = rmsnorm(&x, tn, d, &norm_w, self.cfg.eps, false);
         let last = &x[(tn - 1) * d..tn * d];
-        // Output head = transposed embedding (weight tying), as in
-        // GPT-2/Gemma -- unlike the input embedding lookup above, this
-        // genuinely needs every row (logits over the whole
-        // vocabulary), so the whole-tensor path stays here.
-        let embed = self.tensor("model.embed_tokens.weight");
-        (0..self.cfg.vocab).map(|tok| (0..d).map(|e| last[e] * embed[tok * d + e]).sum()).collect()
+        // Output head = transposed embedding (weight tying), routed
+        // through the same GPU-capable matmul as every other weight in
+        // this forward pass instead of a CPU-only loop (issue #125) --
+        // same tensor Qwen3's own tied-embedding fallback uses this way
+        // (`qwen3.rs`'s `lm_head_name`). Unlike the input embedding
+        // lookup above (`tensor_row`/`get_f32_row`, which bypasses both
+        // weight caches entirely), this is the first call site that ever
+        // asks either cache to hold the whole embedding table.
+        self.matmul.matmul_wt_cached_bf16_or_f32(
+            last,
+            "model.embed_tokens.weight",
+            &|| self.tensor_int8_quantized("model.embed_tokens.weight"),
+            &|| self.tensor_bf16_bits("model.embed_tokens.weight"),
+            &|| self.tensor("model.embed_tokens.weight"),
+            1,
+            d,
+            self.cfg.vocab,
+        )
     }
 }
 
