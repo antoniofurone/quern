@@ -332,6 +332,12 @@ impl Qwen3Model {
         let ram_budget = hw::ram_budget_bytes(max_ram_pct);
         let tensors = ModelWeights::load_dir(dir, ram_budget, quantize)?;
 
+        // Per-token working-set estimate for `warn_if_ram_budget_thrashes`
+        // below (issue #107): every layer's attention, plus either its
+        // dense MLP or just its *active* experts, since that's the minimum
+        // any single token's forward pass must decode regardless of which
+        // experts the router actually picks.
+        let mut working_set = 0u64;
         let mut layers = Vec::with_capacity(layers_n);
         for l in 0..layers_n {
             let p = format!("model.layers.{l}.");
@@ -341,6 +347,11 @@ impl Qwen3Model {
             // `mlp_only_layers`, `num_experts > 0`, and `(l+1) %
             // decoder_sparse_step == 0`.
             let is_moe_layer = num_experts.is_some_and(|n| n > 0) && !mlp_only_layers.contains(&l) && (l + 1) % decoder_sparse_step == 0;
+            working_set += hw::attn_layer_f32_bytes(d, heads * head_dim, kv_heads * head_dim);
+            working_set += match &moe_cfg {
+                Some(moe) if is_moe_layer => hw::moe_mlp_layer_f32_bytes(d, moe.moe_ff, moe.num_experts_per_tok),
+                _ => hw::mlp_layer_f32_bytes(d, ff),
+            };
             let mlp = if is_moe_layer && moe_cfg.is_some() {
                 let experts = (0..num_experts.unwrap())
                     .map(|e| {
@@ -364,6 +375,9 @@ impl Qwen3Model {
                 ln2_w: format!("{p}post_attention_layernorm.weight"),
                 mlp,
             });
+        }
+        if tensors.ram_cache_stats().is_some() {
+            hw::warn_if_ram_budget_thrashes(ram_budget, working_set);
         }
 
         // A checkpoint with its own `lm_head.weight` uses it; a genuinely

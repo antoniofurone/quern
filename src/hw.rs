@@ -52,6 +52,62 @@ pub fn ram_budget_bytes(pct: u8) -> u64 {
     available * pct.min(100) as u64 / 100
 }
 
+/// Bytes one transformer layer's attention weights (q/k/v/o, GQA-aware) take
+/// up once decoded to `f32` -- part of the per-token working-set estimate
+/// `arch/*.rs`'s `load()` functions compare `ram_budget_bytes` against (see
+/// `warn_if_ram_budget_thrashes`, issue #107). `q_dim`/`kv_dim` are
+/// `heads*head_dim`/`kv_heads*head_dim` for a GQA model; for GPT-2's
+/// combined, non-GQA `c_attn.weight` (no separate q/k/v matrices),
+/// `q_dim = kv_dim = d` gives the same total element count (3*d^2 for the
+/// combined QKV matrix + d^2 for the output projection = 4*d^2, exactly
+/// what `2*d*d + 2*d*d` below works out to).
+pub fn attn_layer_f32_bytes(d: usize, q_dim: usize, kv_dim: usize) -> u64 {
+    (2 * q_dim * d + 2 * kv_dim * d) as u64 * 4
+}
+
+/// Bytes one dense MLP block (gate/up/down, SwiGLU-shaped) takes up once
+/// decoded to `f32` -- see `attn_layer_f32_bytes`'s doc comment.
+pub fn mlp_layer_f32_bytes(d: usize, ff: usize) -> u64 {
+    (3 * ff * d) as u64 * 4
+}
+
+/// Bytes the *active* experts of one MoE layer take up once decoded to
+/// `f32` -- only `num_experts_per_tok` of them, the minimum any single
+/// token's forward pass must decode regardless of which ones the router
+/// actually picks (every expert shares the same shape). See
+/// `attn_layer_f32_bytes`'s doc comment.
+pub fn moe_mlp_layer_f32_bytes(d: usize, moe_ff: usize, num_experts_per_tok: usize) -> u64 {
+    (3 * moe_ff * d * num_experts_per_tok) as u64 * 4
+}
+
+/// Warns, but doesn't refuse to start, when `ram_budget_bytes` is smaller
+/// than `working_set_bytes`: below that floor, the lazy BF16->F32 RAM
+/// decode cache (`weights::safetensors::ModelWeights::cache_bf16_lazily`)
+/// is mathematically guaranteed to evict every tensor before it can ever be
+/// reused -- exactly the 0% hit rate issue #107 measured on real hardware
+/// (`Qwen3-30B-A3B` under `--max-ram-pct 20` on a 62GB pod). Warn-only is
+/// deliberate: `working_set_bytes` is an estimate, and a wrong estimate
+/// should never turn into a hard failure for a model that would otherwise
+/// run fine, just without caching. Returns whether it warned, so callers
+/// and tests can observe the decision without scraping log output; callers
+/// are expected to call this only once the RAM cache is confirmed active
+/// (`weights::safetensors::ModelWeights::ram_cache_stats().is_some()`) --
+/// skipped entirely under `--quantize` or an all-F32 checkpoint, neither of
+/// which ever uses this cache.
+pub fn warn_if_ram_budget_thrashes(ram_budget_bytes: u64, working_set_bytes: u64) -> bool {
+    if ram_budget_bytes >= working_set_bytes {
+        return false;
+    }
+    tracing::warn!(
+        ram_budget_mb = ram_budget_bytes / 1_000_000,
+        working_set_mb = working_set_bytes / 1_000_000,
+        "--max-ram-pct's decode-cache budget is smaller than one full forward pass's own working \
+         set; the RAM cache will likely thrash near a 0% hit rate instead of helping -- raise \
+         --max-ram-pct or use a host/pod with more free RAM"
+    );
+    true
+}
+
 /// Remaining headroom under a cgroup memory limit, or `None` if there
 /// isn't a real one to account for: not Linux, no cgroup memory
 /// controller mounted, or the limit is set to "unlimited" (cgroup v2's
@@ -193,5 +249,40 @@ mod tests {
     #[test]
     fn cgroup_v1_assumes_nothing_used_when_usage_is_unreadable() {
         assert_eq!(parse_cgroup_v1("1000", None), Some(1000));
+    }
+
+    #[test]
+    fn attn_layer_f32_bytes_matches_hand_computed_element_count() {
+        // q_dim=8, kv_dim=4, d=16: 2*8*16 + 2*4*16 = 256+128 = 384 elems.
+        assert_eq!(attn_layer_f32_bytes(16, 8, 4), 384 * 4);
+    }
+
+    #[test]
+    fn mlp_layer_f32_bytes_matches_hand_computed_element_count() {
+        // ff=32, d=16: 3*32*16 = 1536 elems.
+        assert_eq!(mlp_layer_f32_bytes(16, 32), 1536 * 4);
+    }
+
+    #[test]
+    fn moe_mlp_layer_f32_bytes_counts_only_the_active_experts() {
+        // moe_ff=32, d=16, 2 active experts out of however many exist:
+        // 3*32*16*2 = 3072 elems -- same whether there are 8 experts total
+        // or 128, since only the active ones are counted.
+        assert_eq!(moe_mlp_layer_f32_bytes(16, 32, 2), 3072 * 4);
+    }
+
+    #[test]
+    fn warn_if_ram_budget_thrashes_warns_when_budget_is_too_small() {
+        assert!(warn_if_ram_budget_thrashes(100, 101));
+    }
+
+    #[test]
+    fn warn_if_ram_budget_thrashes_does_not_warn_when_budget_exactly_fits() {
+        assert!(!warn_if_ram_budget_thrashes(100, 100));
+    }
+
+    #[test]
+    fn warn_if_ram_budget_thrashes_does_not_warn_when_budget_is_generous() {
+        assert!(!warn_if_ram_budget_thrashes(1_000_000, 100));
     }
 }
