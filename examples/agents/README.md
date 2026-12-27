@@ -25,8 +25,8 @@ In another terminal, start the server each sample points at (adjust
 "Build" section if `quern: command not found`):
 
 ```sh
-quern serve --model-dir models/Llama-3.2-1B-Instruct --port 8100   # langchain_chat.py, google_adk_chat.py
-quern serve --model-dir models/Qwen3-0.6B --port 8100              # langchain_tool_call.py, langchain_tool_loop.py
+./target/release/quern serve --model-dir models/Llama-3.2-1B-Instruct --port 8100   # langchain_chat.py, google_adk_chat.py
+./target/release/quern serve --model-dir models/Qwen3-0.6B --port 8100              # langchain_tool_call.py, langchain_tool_loop.py
 ```
 
 Both model dirs need a real `chat_template` published (an instruct/chat

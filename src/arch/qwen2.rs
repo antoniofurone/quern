@@ -201,6 +201,24 @@ impl Qwen2Model {
         self.tensors.get_f32_view(name).unwrap_or_else(|e| panic!("tensore '{name}' risolto a load() ma non a forward(): {e}"))
     }
 
+    /// Resolves just one `row_len`-wide row of a weight tensor (issue
+    /// #112, mirroring `Qwen3Model::tensor_row`) -- same panic contract
+    /// as [`Qwen2Model::tensor`]. Used for the embedding lookup below
+    /// instead of [`Qwen2Model::tensor`] (`get_f32_view`, the whole
+    /// tensor) because under `--quantize`, dequantizing the *whole*
+    /// embedding table on every call just to read one row out of it
+    /// measured ~437ms/token on real hardware (RunPod, 2026-12-27,
+    /// issue #118's own diagnostic session, on `qwen3.rs`'s equivalent
+    /// call before `ModelWeights::get_f32_row` itself was fixed to stop
+    /// doing that) -- dwarfing every other per-token cost combined.
+    /// `qwen2.rs`/`llama.rs` never had this method at all before this
+    /// issue, always using the whole-tensor path for the embedding
+    /// lookup; fixing `get_f32_row` alone doesn't help them without
+    /// also routing through it here.
+    fn tensor_row(&self, name: &str, row: usize, row_len: usize) -> TensorView<'_> {
+        self.tensors.get_f32_row(name, row, row_len).unwrap_or_else(|e| panic!("riga {row} di '{name}' risolta a load() ma non a forward(): {e}"))
+    }
+
     /// `name`'s raw BF16 bit pattern, or `None` if it's F32 on disk (see
     /// `gpu::Matmul::matmul_wt_cached_bf16_or_f32`'s own doc) -- same
     /// panic contract as [`Qwen2Model::tensor`] for the "name genuinely
@@ -208,6 +226,15 @@ impl Qwen2Model {
     /// a legitimate, expected outcome here, not a bug.
     fn tensor_bf16_bits(&self, name: &str) -> Option<std::borrow::Cow<'_, [u16]>> {
         self.tensors.get_bf16_bits(name).unwrap_or_else(|e| panic!("tensore '{name}' risolto a load() ma non a forward(): {e}"))
+    }
+
+    /// `name`'s raw int8 data and per-row scales, or `None` if this
+    /// model wasn't loaded with `--quantize` (issue #118, see
+    /// `gpu::Matmul::matmul_wt_cached_bf16_or_f32`'s own doc) -- same
+    /// panic contract as [`Qwen2Model::tensor`] for the "name genuinely
+    /// missing" case (ruled out by `load`).
+    fn tensor_int8_quantized(&self, name: &str) -> Option<(&[i8], &[f32])> {
+        self.tensors.get_int8_quantized(name).unwrap_or_else(|e| panic!("tensore '{name}' risolto a load() ma non a forward(): {e}"))
     }
 
     /// Creates an empty KV cache, one entry per layer, for a new sequence.
@@ -229,10 +256,10 @@ impl Qwen2Model {
         let q_dim = heads * hd;
         let kv_dim = kv_heads * hd;
 
-        let embed = self.tensor("model.embed_tokens.weight");
         let mut x = vec![0f32; tn * d];
         for (i, &tok) in new_toks.iter().enumerate() {
-            x[i * d..(i + 1) * d].copy_from_slice(&embed[tok * d..(tok + 1) * d]);
+            let row = self.tensor_row("model.embed_tokens.weight", tok, d);
+            x[i * d..(i + 1) * d].copy_from_slice(&row);
         }
 
         for (layer, lc) in self.layers.iter().zip(cache.layers.iter_mut()) {
@@ -240,11 +267,11 @@ impl Qwen2Model {
             let ln1_w = self.tensor(&layer.ln1_w);
             let h = rmsnorm(&x, tn, d, &ln1_w, self.cfg.eps, false);
 
-            let mut q = self.matmul.matmul_wt_cached_bf16_or_f32(&h, &layer.q_w, &|| self.tensor_bf16_bits(&layer.q_w), &|| self.tensor(&layer.q_w), tn, d, q_dim);
+            let mut q = self.matmul.matmul_wt_cached_bf16_or_f32(&h, &layer.q_w, &|| self.tensor_int8_quantized(&layer.q_w), &|| self.tensor_bf16_bits(&layer.q_w), &|| self.tensor(&layer.q_w), tn, d, q_dim);
             add_bias(&mut q, &self.tensor(&layer.q_b), tn, q_dim);
-            let mut k_new = self.matmul.matmul_wt_cached_bf16_or_f32(&h, &layer.k_w, &|| self.tensor_bf16_bits(&layer.k_w), &|| self.tensor(&layer.k_w), tn, d, kv_dim);
+            let mut k_new = self.matmul.matmul_wt_cached_bf16_or_f32(&h, &layer.k_w, &|| self.tensor_int8_quantized(&layer.k_w), &|| self.tensor_bf16_bits(&layer.k_w), &|| self.tensor(&layer.k_w), tn, d, kv_dim);
             add_bias(&mut k_new, &self.tensor(&layer.k_b), tn, kv_dim);
-            let mut v_new = self.matmul.matmul_wt_cached_bf16_or_f32(&h, &layer.v_w, &|| self.tensor_bf16_bits(&layer.v_w), &|| self.tensor(&layer.v_w), tn, d, kv_dim);
+            let mut v_new = self.matmul.matmul_wt_cached_bf16_or_f32(&h, &layer.v_w, &|| self.tensor_int8_quantized(&layer.v_w), &|| self.tensor_bf16_bits(&layer.v_w), &|| self.tensor(&layer.v_w), tn, d, kv_dim);
             add_bias(&mut v_new, &self.tensor(&layer.v_b), tn, kv_dim);
 
             apply_rope(&mut q, tn, heads, hd, start_pos, self.cfg.rope_theta, None);
@@ -253,26 +280,30 @@ impl Qwen2Model {
             lc.v.extend_from_slice(&v_new);
 
             let att = causal_gqa_attention(&q, &lc.k, &lc.v, tn, heads, kv_heads, hd, start_pos);
-            let proj = self.matmul.matmul_wt_cached_bf16_or_f32(&att, &layer.o_w, &|| self.tensor_bf16_bits(&layer.o_w), &|| self.tensor(&layer.o_w), tn, q_dim, d);
+            let proj = self.matmul.matmul_wt_cached_bf16_or_f32(&att, &layer.o_w, &|| self.tensor_int8_quantized(&layer.o_w), &|| self.tensor_bf16_bits(&layer.o_w), &|| self.tensor(&layer.o_w), tn, q_dim, d);
             add_in_place(&mut x, &proj);
 
             // MLP block (pre-norm + residual): SwiGLU, silu(gate) * up.
             let ln2_w = self.tensor(&layer.ln2_w);
             let h = rmsnorm(&x, tn, d, &ln2_w, self.cfg.eps, false);
-            let mut gate = self.matmul.matmul_wt_cached_bf16_or_f32(&h, &layer.gate_w, &|| self.tensor_bf16_bits(&layer.gate_w), &|| self.tensor(&layer.gate_w), tn, d, ff);
+            let mut gate = self.matmul.matmul_wt_cached_bf16_or_f32(&h, &layer.gate_w, &|| self.tensor_int8_quantized(&layer.gate_w), &|| self.tensor_bf16_bits(&layer.gate_w), &|| self.tensor(&layer.gate_w), tn, d, ff);
             for e in gate.iter_mut() {
                 *e = silu(*e);
             }
-            let up = self.matmul.matmul_wt_cached_bf16_or_f32(&h, &layer.up_w, &|| self.tensor_bf16_bits(&layer.up_w), &|| self.tensor(&layer.up_w), tn, d, ff);
+            let up = self.matmul.matmul_wt_cached_bf16_or_f32(&h, &layer.up_w, &|| self.tensor_int8_quantized(&layer.up_w), &|| self.tensor_bf16_bits(&layer.up_w), &|| self.tensor(&layer.up_w), tn, d, ff);
             let fuse: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| g * u).collect();
-            let down = self.matmul.matmul_wt_cached_bf16_or_f32(&fuse, &layer.down_w, &|| self.tensor_bf16_bits(&layer.down_w), &|| self.tensor(&layer.down_w), tn, ff, d);
+            let down = self.matmul.matmul_wt_cached_bf16_or_f32(&fuse, &layer.down_w, &|| self.tensor_int8_quantized(&layer.down_w), &|| self.tensor_bf16_bits(&layer.down_w), &|| self.tensor(&layer.down_w), tn, ff, d);
             add_in_place(&mut x, &down);
         }
 
         let norm_w = self.tensor("model.norm.weight");
         let x = rmsnorm(&x, tn, d, &norm_w, self.cfg.eps, false);
         let last = &x[(tn - 1) * d..tn * d];
-        // Output head = transposed embedding (weight tying), as in GPT-2/Gemma.
+        // Output head = transposed embedding (weight tying), as in
+        // GPT-2/Gemma -- unlike the input embedding lookup above, this
+        // genuinely needs every row (logits over the whole
+        // vocabulary), so the whole-tensor path stays here.
+        let embed = self.tensor("model.embed_tokens.weight");
         (0..self.cfg.vocab).map(|tok| (0..d).map(|e| last[e] * embed[tok * d + e]).sum()).collect()
     }
 }

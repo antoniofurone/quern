@@ -1,0 +1,162 @@
+== 2026-12-27T20:17:18Z ==
+== nvidia-smi ==
+Sun Dec 27 20:17:18 2026       
++-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 595.112.13             Driver Version: 595.112.13     CUDA Version: 13.2     |
++-----------------------------------------+------------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|                                         |                        |               MIG M. |
+|=========================================+========================+======================|
+|   0  NVIDIA GeForce RTX 4090        On  |   00000000:02:00.0 Off |                  Off |
+|  0%   35C    P8             17W /  450W |       1MiB /  24564MiB |      0%      Default |
+|                                         |                        |                  N/A |
++-----------------------------------------+------------------------+----------------------+
+
++-----------------------------------------------------------------------------------------+
+| Processes:                                                                              |
+|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |
+|        ID   ID                                                               Usage      |
+|=========================================================================================|
+|  No running processes found                                                             |
++-----------------------------------------------------------------------------------------+
+== Checking for cuBLAS runtime (matches quern's pinned cuda-12000 feature) ==
+libcublas.so already present -- skipping install
+== Installing Rust (rustup, stable) ==
+rustc 1.101.0 (4fe83d837 2026-12-22)
+== Cloning quern @ issue-118-gpu-int8-widen ==
+1e5affff4cc55fce3b324151848b920d762f5665
+== cargo build --release --features gpu ==
+   Compiling minijinja v3.1.0
+   Compiling either v1.19.0
+   Compiling smallvec v1.16.7
+   Compiling httpdate v1.0.4
+   Compiling ascii v1.1.0
+   Compiling nu-ansi-term v0.50.3
+   Compiling syn v3.0.10
+   Compiling tiny_http v0.12.0
+   Compiling sysinfo v0.40.5
+   Compiling memmap2 v0.9.12
+   Compiling regex-automata v0.4.19
+   Compiling rayon v1.12.0
+   Compiling tracing-serde v0.2.1
+   Compiling matchers v0.2.0
+   Compiling tracing-attributes v0.1.32
+   Compiling minijinja-contrib v3.1.0
+   Compiling tracing v0.1.45
+   Compiling tracing-subscriber v0.3.24
+   Compiling quern v0.1.0 (/root/quern)
+    Finished `release` profile [optimized] target(s) in 8.47s
+== Downloading Qwen/Qwen3-0.6B ==
+scarico https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/config.json -> /root/models/Qwen3-0.6B/config.json
+scarico https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/vocab.json -> /root/models/Qwen3-0.6B/vocab.json
+scarico https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/merges.txt -> /root/models/Qwen3-0.6B/merges.txt
+scarico https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/tokenizer.json -> /root/models/Qwen3-0.6B/tokenizer.json
+scarico https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/tokenizer_config.json -> /root/models/Qwen3-0.6B/tokenizer_config.json
+scarico https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/model.safetensors -> /root/models/Qwen3-0.6B/model.safetensors
+fatto: modello pronto in /root/models/Qwen3-0.6B
+== Generation: BF16 (default) (20 tokens, RUST_LOG=debug) ==
+== BF16 (default): generated text ==
+{"timestamp":"2026-12-27T20:17:43.364008Z","level":"INFO","fields":{"message":"GPU active for matmul (cuBLAS)"},"target":"quern::gpu"}
+{"timestamp":"2026-12-27T20:17:43.582469Z","level":"INFO","fields":{"message":"model weights loaded","load_ms":2482.08},"target":"quern::generate"}
+{"timestamp":"2026-12-27T20:17:43.582514Z","level":"INFO","fields":{"message":"model loaded","family":"qwen3","layers":28,"d":1024,"heads":16,"kv_heads":8,"vocab":151936,"ctx":40960},"target":"quern::generate"}
+ that{"timestamp":"2026-12-27T20:17:43.976875Z","level":"INFO","fields":{"message":"generation complete","prefill_tokens":10,"prefill_ms":155.97,"prefill_tokens_per_sec":64.11,"decode_tokens":20,"decode_ms":238.1,"decode_tokens_per_sec":84.0,"context_len":29,"finish_reason":"length"},"target":"quern::generate"}
+
+== Generation: --quantize (20 tokens, RUST_LOG=debug) ==
+== --quantize: generated text ==
+{"timestamp":"2026-12-27T20:17:48.370653Z","level":"INFO","fields":{"message":"GPU active for matmul (cuBLAS)"},"target":"quern::gpu"}
+{"timestamp":"2026-12-27T20:17:48.595244Z","level":"INFO","fields":{"message":"model weights loaded","load_ms":4236.06},"target":"quern::generate"}
+{"timestamp":"2026-12-27T20:17:48.595291Z","level":"INFO","fields":{"message":"model loaded","family":"qwen3","layers":28,"d":1024,"heads":16,"kv_heads":8,"vocab":151936,"ctx":40960},"target":"quern::generate"}
+ planet{"timestamp":"2026-12-27T20:17:49.017715Z","level":"INFO","fields":{"message":"generation complete","prefill_tokens":10,"prefill_ms":185.45,"prefill_tokens_per_sec":53.92,"decode_tokens":20,"decode_ms":236.63,"decode_tokens_per_sec":84.52,"context_len":29,"finish_reason":"length"},"target":"quern::generate"}
+
+== Per-decode-step breakdown: BF16 ==
+n=19 decode steps
+
+        step       attn_ms        moe_ms      embed_ms    lm_head_ms   gpu_gemm_ns   gpu_dtoh_ns  ram_decode_ns   ram_lock_ns      gpu_miss      ram_miss
+           1          8.30          3.61         0.003          2.68       2924667       6927837             0         37553             0             0
+           2          5.44          3.66         0.002          2.48        594892       6863838             0         24780             0             0
+           3          5.46          3.61         0.001          2.48        575165       6832230             0         17197             0             0
+           4          5.60          3.61         0.001          2.48        584446       6839387             0         16682             0             0
+           5          5.62          3.61         0.001          2.48        572623       6852431             0         15239             0             0
+           6          5.72          3.56         0.001          2.48        580382       6823830             0         15924             0             0
+           7          5.76          3.62         0.001          2.49        577343       6873248             0         13954             0             0
+           8          5.85          3.57         0.001          2.49        573960       6809677             0         15139             0             0
+           9          5.87          3.61         0.001          2.48        586876       6782398             0         14722             0             0
+          10          5.92          3.57         0.001          2.47        580748       6801497             0         16528             0             0
+          11          7.06          3.59         0.001          2.72        578934       7073562             0         15373             0             0
+          12          6.22          3.60         0.001          2.48        590466       6780372             0         16233             0             0
+          13          6.51          3.62         0.001          2.81        653361       7040946             0         17933             0             0
+          14          6.53          3.58         0.002          2.48        652854       6689950             0         17029             0             0
+          15          6.46          3.58         0.002          2.48        607110       6690473             0         16541             0             0
+          16          6.42          3.62         0.001          2.48        570875       6849056             0         16607             0             0
+          17          6.55          3.60         0.001          2.48        574738       6833789             0         15665             0             0
+          18          6.60          3.61         0.001          2.48        576670       6816005             0         16755             0             0
+          19          6.68          3.60         0.002          2.48        575238       6861030             0         16296             0             0
+
+Steady-state average over the last 16 of 19 decode steps (first 3 skipped as cold-cache warm-up):
+  embed_ms=0.001  attn_ms=6.21  moe_ms=3.60  lm_head_ms=2.51  (sum=12.32)
+  share: embed=0.0%  attn=50.4%  moe=29.2%  lm_head=20.4%
+
+Per-category cache misses, summed over the same 16 steady-state steps:
+  category    gpu_miss      gpu_MB    ram_miss      ram_MB
+     embed           0         0.0           0         0.0
+      attn           0         0.0           0         0.0
+  mlp_norm           0         0.0           0         0.0
+    router           0         0.0           0         0.0
+   experts           0         0.0           0         0.0
+   lm_head           0         0.0           0         0.0
+
+GPU time split over the 16 steady-state steps (upload_ns is cache-miss uploads only; gemm_ns is launch overhead, not kernel time -- see comment above):
+  upload=0.00ms  gemm=9.44ms  dtoh(includes device compute)=109.42ms
+  share: upload=0.0%  gemm=7.9%  dtoh=92.1%
+
+Host-RAM decode-cache time split over the 16 steady-state steps (decode_ns is BF16->F32 conversion on a miss; lock_ns is every Mutex acquisition on this cache, hit or miss, including the O(n) LRU-eviction scan):
+  decode=0.00ms  lock=0.26ms
+
+GPU weight cache over all 19 decode steps (cumulative, not just steady-state): hits=3743 misses=0 hit_rate=100.0% miss_bytes=0 (0.0 MB decoded+uploaded on misses)
+== Per-decode-step breakdown: quantize ==
+n=19 decode steps
+
+        step       attn_ms        moe_ms      embed_ms    lm_head_ms   gpu_gemm_ns   gpu_dtoh_ns  ram_decode_ns   ram_lock_ns      gpu_miss      ram_miss
+           1          8.51          3.76         0.002          2.61       2760729       6916805             0             0             0             0
+           2          5.34          3.68         0.001          2.39        561184       6854027             0             0             0             0
+           3          5.96          3.68         0.001          2.39        561409       6837044             0             0             0             0
+           4          5.46          3.69         0.001          2.39        553688       6849717             0             0             0             0
+           5          5.70          3.71         0.001          2.40        589374       6803763             0             0             0             0
+           6          5.65          3.70         0.001          2.39        565839       6840783             0             0             0             0
+           7          5.90          3.67         0.001          2.40        595034       6765061             0             0             0             0
+           8          5.92          3.65         0.001          2.39        614947       6659304             0             0             0             0
+           9          5.85          3.64         0.001          2.40        582966       6745213             0             0             0             0
+          10          5.75          3.67         0.001          2.40        575000       6860581             0             0             0             0
+          11          7.22          3.67         0.001          2.62        599303       7002112             0             0             0             0
+          12          6.23          3.67         0.001          2.39        600741       6769898             0             0             0             0
+          13          6.10          3.68         0.001          2.39        573343       6833207             0             0             0             0
+          14          6.10          3.66         0.001          2.40        575902       6854512             0             0             0             0
+          15          6.28          3.66         0.001          2.39        590323       6755329             0             0             0             0
+          16          6.21          3.68         0.001          2.39        568968       6839306             0             0             0             0
+          17          6.37          3.68         0.001          2.39        589925       6799596             0             0             0             0
+          18          6.36          3.67         0.001          2.39        575677       6811008             0             0             0             0
+          19          6.58          3.65         0.001          2.39        589299       6742552             0             0             0             0
+
+Steady-state average over the last 16 of 19 decode steps (first 3 skipped as cold-cache warm-up):
+  embed_ms=0.001  attn_ms=6.11  moe_ms=3.67  lm_head_ms=2.41  (sum=12.19)
+  share: embed=0.0%  attn=50.1%  moe=30.1%  lm_head=19.8%
+
+Per-category cache misses, summed over the same 16 steady-state steps:
+  category    gpu_miss      gpu_MB    ram_miss      ram_MB
+     embed           0         0.0           0         0.0
+      attn           0         0.0           0         0.0
+  mlp_norm           0         0.0           0         0.0
+    router           0         0.0           0         0.0
+   experts           0         0.0           0         0.0
+   lm_head           0         0.0           0         0.0
+
+GPU time split over the 16 steady-state steps (upload_ns is cache-miss uploads only; gemm_ns is launch overhead, not kernel time -- see comment above):
+  upload=0.00ms  gemm=9.34ms  dtoh(includes device compute)=108.93ms
+  share: upload=0.0%  gemm=7.9%  dtoh=92.1%
+
+Host-RAM decode-cache time split over the 16 steady-state steps (decode_ns is BF16->F32 conversion on a miss; lock_ns is every Mutex acquisition on this cache, hit or miss, including the O(n) LRU-eviction scan):
+  decode=0.00ms  lock=0.00ms
+
+GPU weight cache over all 19 decode steps (cumulative, not just steady-state): hits=3743 misses=0 hit_rate=100.0% miss_bytes=0 (0.0 MB decoded+uploaded on misses)
+== RESULT_MARKER exit=0 ==

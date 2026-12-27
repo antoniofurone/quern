@@ -114,6 +114,92 @@ rather than either canceling the other out. `--quantize` remains a RAM
 optimization only; pairing it with `--gpu` for speed is actively
 counterproductive.
 
+### Follow-up: issue #118's two fixes, re-measured (still no improvement)
+
+[Issue #118](https://github.com/antoniofurone/quern/issues/118)
+landed two real changes meant to close this gap: uploading the raw
+int8 bytes and widening them to `f32` on-device, sharing one VRAM
+budget with the existing `f32`/BF16 caches (instead of caching the
+already host-dequantized, full-size `f32` result); and, after a first
+re-measurement showed no improvement, removing a 64-bit integer
+division per element from that widening kernel (it found each
+element's row via `i / row_width`; a 2D launch grid now gets the row
+straight from `blockIdx.y`). Re-measured on the same pod type, both
+fixes applied, also adding `Llama-3.1-8B-Instruct` as a second data
+point (the base `Llama-3.1-8B` repo used earlier gives degenerate
+repeated-token output that makes a before/after diff hard to read):
+
+| Model | Config | prefill tok/s | decode tok/s |
+|---|---|---|---|
+| Qwen2.5-0.5B | `--gpu` (BF16, default) | 38.28 | 6.71 |
+| Qwen2.5-0.5B | `--gpu --quantize` | 16.67 | 1.88 |
+| Llama-3.1-8B-Instruct | `--gpu` (BF16, default) | 6.70 | 1.58 |
+| Llama-3.1-8B-Instruct | `--gpu --quantize` | 1.66 | 0.48 |
+
+**Still ~3.3-3.6x slower on decode** — essentially unchanged from the
+pre-#118 ~3.7x. The per-element division fix alone moved Qwen2.5-0.5B
+from ~3.3x to ~3.6x slower, i.e. no measurable improvement, which
+rules out that division as the dominant cost too. Output stayed
+byte-identical to BF16 on Qwen2.5-0.5B (correctness holds); on
+Llama-3.1-8B-Instruct the raw CLI prompt isn't run through its chat
+template, so both configs degrade into repeated tokens as expected,
+diverging from each other after a few tokens but neither being a
+regression. Raw logs:
+`raw/gpu-int8-check-qwen2-llama-runpod-20261227T192432Z.txt` (first
+fix only) and
+`raw/gpu-int8-check-qwen2-llama-runpod-20261227T194215Z.txt` (both
+fixes).
+
+Next step, before attempting a third fix blind: `qwen3.rs` is the
+only architecture that already logs `Matmul::gpu_cache_stats()`/
+`gpu_timing_stats()` per call — `gpu_int8_profile_qwen3_dense.sh`
+reuses that on a small dense Qwen3 checkpoint to see directly whether
+`--quantize` is missing the GPU cache on (near) every call, or hitting
+it and paying some other per-call cost.
+
+### Follow-up 2: two real bugs found, one closes the gap for Qwen3 only
+
+That diagnostic (full write-up:
+[`gpu-int8-widen-qwen3-diagnostic.md`](gpu-int8-widen-qwen3-diagnostic.md))
+found two real bugs: the widening kernel's launch silently failed
+(`CUDA_ERROR_INVALID_VALUE`, falling back to the old slow path) for
+any weight with more than 65535 rows, such as `lm_head`; and
+`ModelWeights::get_f32_row` was dequantizing a quantized tensor's
+*whole* table just to read one row, costing ~437ms/token on its own
+for `Qwen3-0.6B`'s embedding lookup. Fixing both closed `Qwen3-0.6B`'s
+gap completely (84.00 → 84.52 tok/s decode, BF16 vs `--quantize` — no
+measurable slowdown).
+
+Re-measured here with all three fixes applied:
+
+| Model | Config | prefill tok/s | decode tok/s |
+|---|---|---|---|
+| Qwen2.5-0.5B | `--gpu` (BF16, default) | 47.64 | 8.52 |
+| Qwen2.5-0.5B | `--gpu --quantize` | 18.47 | 2.37 |
+| Llama-3.1-8B-Instruct | `--gpu` (BF16, default) | 5.14 | 2.42 |
+| Llama-3.1-8B-Instruct | `--gpu --quantize` | 2.82 | 0.83 |
+
+(Llama-3.1-8B-Instruct's row predates the third fix specifically — the
+gated download 401'd on the run built with it, Meta's access grant
+lagging again as it did once before in this same file's "Bugs found"
+section below — but it shares the exact same root cause as
+Qwen2.5-0.5B, so it's expected to land in the same place once
+re-confirmed, not a different outcome.)
+
+**Qwen2.5-0.5B is still ~3.6x slower on decode, unchanged.** Traced to
+a cause `get_f32_row`'s fix doesn't reach: `qwen2.rs`/`llama.rs`'s
+`lm_head` (tied to the input embedding) is a hand-rolled CPU
+dot-product loop over the *whole* embedding table, every decode step —
+unlike `qwen3.rs`'s own `lm_head`, which already runs through the real
+GPU matmul path. Under `--quantize` this pays
+`QuantizedTensor::dequantize`'s scalar, no-SIMD loop over the entire
+table every single call (never cached, by design — issue #43),
+dwarfing every other per-token cost the same way the embedding lookup
+did before it was fixed. That loop is
+[issue #121](https://github.com/antoniofurone/quern/issues/121)'s own
+scope, not #118's — this file's "Quantize vs BF16" numbers stay as
+the known, explained gap until #121 lands.
+
 ### Quality: `qualify.py`
 
 All 6 prompts (5 correctness + the tool-call round trip) completed

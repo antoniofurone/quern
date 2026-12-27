@@ -1,0 +1,162 @@
+== 2026-12-27T19:53:22Z ==
+== nvidia-smi ==
+Sun Dec 27 19:53:22 2026       
++-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 595.112.13             Driver Version: 595.112.13     CUDA Version: 13.2     |
++-----------------------------------------+------------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|                                         |                        |               MIG M. |
+|=========================================+========================+======================|
+|   0  NVIDIA GeForce RTX 4090        On  |   00000000:C2:00.0 Off |                  Off |
+|  0%   27C    P8             22W /  450W |       1MiB /  24564MiB |      0%      Default |
+|                                         |                        |                  N/A |
++-----------------------------------------+------------------------+----------------------+
+
++-----------------------------------------------------------------------------------------+
+| Processes:                                                                              |
+|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |
+|        ID   ID                                                               Usage      |
+|=========================================================================================|
+|  No running processes found                                                             |
++-----------------------------------------------------------------------------------------+
+== Checking for cuBLAS runtime (matches quern's pinned cuda-12000 feature) ==
+libcublas.so already present -- skipping install
+== Installing Rust (rustup, stable) ==
+rustc 1.101.0 (4fe83d837 2026-12-22)
+== Cloning quern @ issue-118-gpu-int8-widen ==
+7995043c88a4fe10410a33835252b6e28f15f1da
+== cargo build --release --features gpu ==
+   Compiling either v1.19.0
+   Compiling httpdate v1.0.4
+   Compiling smallvec v1.16.7
+   Compiling ascii v1.1.0
+   Compiling minijinja v3.1.0
+   Compiling nu-ansi-term v0.50.3
+   Compiling chunked_transfer v1.5.0
+   Compiling sysinfo v0.40.5
+   Compiling memmap2 v0.9.12
+   Compiling regex-automata v0.4.19
+   Compiling rayon v1.12.0
+   Compiling tiny_http v0.12.0
+   Compiling tracing-serde v0.2.1
+   Compiling matchers v0.2.0
+   Compiling tracing-attributes v0.1.32
+   Compiling minijinja-contrib v3.1.0
+   Compiling tracing v0.1.45
+   Compiling tracing-subscriber v0.3.24
+   Compiling quern v0.1.0 (/root/quern)
+    Finished `release` profile [optimized] target(s) in 14.95s
+== Downloading Qwen/Qwen3-0.6B ==
+scarico https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/config.json -> /root/models/Qwen3-0.6B/config.json
+scarico https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/vocab.json -> /root/models/Qwen3-0.6B/vocab.json
+scarico https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/merges.txt -> /root/models/Qwen3-0.6B/merges.txt
+scarico https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/tokenizer.json -> /root/models/Qwen3-0.6B/tokenizer.json
+scarico https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/tokenizer_config.json -> /root/models/Qwen3-0.6B/tokenizer_config.json
+scarico https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/model.safetensors -> /root/models/Qwen3-0.6B/model.safetensors
+fatto: modello pronto in /root/models/Qwen3-0.6B
+== Generation: BF16 (default) (20 tokens, RUST_LOG=debug) ==
+== BF16 (default): generated text ==
+{"timestamp":"2026-12-27T19:54:12.933104Z","level":"INFO","fields":{"message":"GPU active for matmul (cuBLAS)"},"target":"quern::gpu"}
+{"timestamp":"2026-12-27T19:54:13.337274Z","level":"INFO","fields":{"message":"model weights loaded","load_ms":4073.29},"target":"quern::generate"}
+{"timestamp":"2026-12-27T19:54:13.337353Z","level":"INFO","fields":{"message":"model loaded","family":"qwen3","layers":28,"d":1024,"heads":16,"kv_heads":8,"vocab":151936,"ctx":40960},"target":"quern::generate"}
+ that{"timestamp":"2026-12-27T19:54:13.842701Z","level":"INFO","fields":{"message":"generation complete","prefill_tokens":10,"prefill_ms":184.4,"prefill_tokens_per_sec":54.23,"decode_tokens":20,"decode_ms":320.79,"decode_tokens_per_sec":62.35,"context_len":29,"finish_reason":"length"},"target":"quern::generate"}
+
+== Generation: --quantize (20 tokens, RUST_LOG=debug) ==
+== --quantize: generated text ==
+ of{"timestamp":"2026-12-27T19:54:35.247657Z","level":"WARN","fields":{"message":"GPU int8 matmul failed for this call; falling back to the GPU f32 path","error":"INT8->F32 conversion kernel launch failed: DriverError(CUDA_ERROR_INVALID_VALUE, \"invalid argument\")"},"target":"quern::gpu"}
+ the{"timestamp":"2026-12-27T19:54:35.699424Z","level":"WARN","fields":{"message":"GPU int8 matmul failed for this call; falling back to the GPU f32 path","error":"INT8->F32 conversion kernel launch failed: DriverError(CUDA_ERROR_INVALID_VALUE, \"invalid argument\")"},"target":"quern::gpu"}
+ red{"timestamp":"2026-12-27T19:54:36.167288Z","level":"WARN","fields":{"message":"GPU int8 matmul failed for this call; falling back to the GPU f32 path","error":"INT8->F32 conversion kernel launch failed: DriverError(CUDA_ERROR_INVALID_VALUE, \"invalid argument\")"},"target":"quern::gpu"}
+ planet{"timestamp":"2026-12-27T19:54:36.168942Z","level":"INFO","fields":{"message":"generation complete","prefill_tokens":10,"prefill_ms":5097.13,"prefill_tokens_per_sec":1.96,"decode_tokens":20,"decode_ms":8621.29,"decode_tokens_per_sec":2.32,"context_len":29,"finish_reason":"length"},"target":"quern::generate"}
+
+== Per-decode-step breakdown: BF16 ==
+n=19 decode steps
+
+        step       attn_ms        moe_ms      embed_ms    lm_head_ms   gpu_gemm_ns   gpu_dtoh_ns  ram_decode_ns   ram_lock_ns      gpu_miss      ram_miss
+           1         13.60          4.10         0.007          2.83       5273739       5276108             0         50910             0             0
+           2          8.48          4.10         0.003          2.49       1389998       4901984             0         27510             0             0
+           3          8.52          4.12         0.002          2.49       1384375       4880048             0         25670             0             0
+           4          8.67          4.07         0.002          2.49       1365125       4884919             0         25700             0             0
+           5          8.90          4.12         0.002          2.48       1378932       4870627             0         27520             0             0
+           6          9.14          4.12         0.002          2.50       1411813       4869463             0         30060             0             0
+           7          9.14          4.12         0.002          2.49       1370822       4880246             0         27090             0             0
+           8          9.34          4.10         0.002          2.50       1372335       4907666             0         25430             0             0
+           9          9.48          4.13         0.002          2.49       1396762       4860669             0         27160             0             0
+          10          9.46          4.06         0.002          2.48       1386672       4819577             0         27700             0             0
+          11         11.45          4.08         0.002          2.82       1398865       5148940             0         28060             0             0
+          12          9.98          4.04         0.002          2.48       1416482       4822788             0         28870             0             0
+          13         10.10          4.10         0.002          2.48       1383291       4832686             0         26151             0             0
+          14         10.26          4.08         0.002          2.50       1387704       4887536             0         27400             0             0
+          15         10.27          4.07         0.002          2.48       1383196       4836286             0         30360             0             0
+          16         10.49          4.09         0.002          2.48       1372302       4820322             0         25110             0             0
+          17         10.55          4.05         0.002          2.48       1380661       4802466             0         27460             0             0
+          18         10.80          4.07         0.002          2.49       1387641       4817533             0         27900             0             0
+          19         10.96          4.06         0.002          2.48       1387153       4844856             0         27980             0             0
+
+Steady-state average over the last 16 of 19 decode steps (first 3 skipped as cold-cache warm-up):
+  embed_ms=0.002  attn_ms=9.94  moe_ms=4.09  lm_head_ms=2.51  (sum=16.53)
+  share: embed=0.0%  attn=60.1%  moe=24.7%  lm_head=15.2%
+
+Per-category cache misses, summed over the same 16 steady-state steps:
+  category    gpu_miss      gpu_MB    ram_miss      ram_MB
+     embed           0         0.0           0         0.0
+      attn           0         0.0           0         0.0
+  mlp_norm           0         0.0           0         0.0
+    router           0         0.0           0         0.0
+   experts           0         0.0           0         0.0
+   lm_head           0         0.0           0         0.0
+
+GPU time split over the 16 steady-state steps (upload_ns is cache-miss uploads only; gemm_ns is launch overhead, not kernel time -- see comment above):
+  upload=0.00ms  gemm=22.18ms  dtoh(includes device compute)=77.91ms
+  share: upload=0.0%  gemm=22.2%  dtoh=77.8%
+
+Host-RAM decode-cache time split over the 16 steady-state steps (decode_ns is BF16->F32 conversion on a miss; lock_ns is every Mutex acquisition on this cache, hit or miss, including the O(n) LRU-eviction scan):
+  decode=0.00ms  lock=0.44ms
+
+GPU weight cache over all 19 decode steps (cumulative, not just steady-state): hits=3743 misses=0 hit_rate=100.0% miss_bytes=0 (0.0 MB decoded+uploaded on misses)
+== Per-decode-step breakdown: quantize ==
+n=19 decode steps
+
+        step       attn_ms        moe_ms      embed_ms    lm_head_ms   gpu_gemm_ns   gpu_dtoh_ns  ram_decode_ns   ram_lock_ns      gpu_miss      ram_miss
+           1         14.79          4.22       432.299          3.62       5635759       4237019             0             0             0             0
+           2         10.20          4.20       432.654          1.42       1460734       4011970             0             0             0             0
+           3         10.17          4.14       432.768          1.43       1436984       3861400             0             0             0             0
+           4         10.35          4.22       429.435          1.42       1460247       3930681             0             0             0             0
+           5         10.61          4.20       432.469          1.42       1455855       3858883             0             0             0             0
+           6         10.62          4.19       434.261          1.43       1470066       3954096             0             0             0             0
+           7         10.55          4.17       432.251          1.42       1459577       3755901             0             0             0             0
+           8         10.90          4.18       433.509          1.42       1454203       3838770             0             0             0             0
+           9         10.79          4.19       433.928          1.43       1489712       3771486             0             0             0             0
+          10         10.94          4.25       432.992          1.43       1457674       4045603             0             0             0             0
+          11         11.90          4.20       436.516          1.81       1509504       4156192             0             0             0             0
+          12         10.27          4.27       444.733          1.42       1428314       3929182             0             0             0             0
+          13         11.12          4.24       450.490          1.42       1420754       3866711             0             0             0             0
+          14         11.40          4.22       431.570          1.42       1421422       4005092             0             0             0             0
+          15         11.64          4.14       432.657          1.43       1434583       3749633             0             0             0             0
+          16         11.46          4.28       435.212          1.43       1478055       3848876             0             0             0             0
+          17         11.51          4.17       450.879          1.42       1459934       3792413             0             0             0             0
+          18         12.28          4.29       433.495          1.42       1523396       3950560             0             0             0             0
+          19         12.31          4.19       449.676          1.42       1457144       3786712             0             0             0             0
+
+Steady-state average over the last 16 of 19 decode steps (first 3 skipped as cold-cache warm-up):
+  embed_ms=437.130  attn_ms=11.17  moe_ms=4.21  lm_head_ms=1.45  (sum=453.96)
+  share: embed=96.3%  attn=2.5%  moe=0.9%  lm_head=0.3%
+
+Per-category cache misses, summed over the same 16 steady-state steps:
+  category    gpu_miss      gpu_MB    ram_miss      ram_MB
+     embed           0         0.0           0         0.0
+      attn           0         0.0           0         0.0
+  mlp_norm           0         0.0           0         0.0
+    router           0         0.0           0         0.0
+   experts           0         0.0           0         0.0
+   lm_head           0         0.0           0         0.0
+
+GPU time split over the 16 steady-state steps (upload_ns is cache-miss uploads only; gemm_ns is launch overhead, not kernel time -- see comment above):
+  upload=0.00ms  gemm=23.38ms  dtoh(includes device compute)=62.24ms
+  share: upload=0.0%  gemm=27.3%  dtoh=72.7%
+
+Host-RAM decode-cache time split over the 16 steady-state steps (decode_ns is BF16->F32 conversion on a miss; lock_ns is every Mutex acquisition on this cache, hit or miss, including the O(n) LRU-eviction scan):
+  decode=0.00ms  lock=0.00ms
+
+GPU weight cache over all 19 decode steps (cumulative, not just steady-state): hits=3762 misses=0 hit_rate=100.0% miss_bytes=0 (0.0 MB decoded+uploaded on misses)
+== RESULT_MARKER exit=0 ==

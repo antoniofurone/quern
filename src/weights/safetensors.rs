@@ -550,11 +550,29 @@ impl ModelWeights {
     /// doesn't make sense (a later whole-tensor read would see a
     /// short, wrong-sized "cached" value), and the whole point of this
     /// method is to never decode or hold the rest of the tensor in the
-    /// first place. `Quantized` has no narrower path to take (it always
-    /// dequantizes the whole tensor on access, already the cost
-    /// `cache_bf16_lazily`'s sibling `quantize` accepts -- see that
-    /// function's own doc comment) so it just indexes the row out of
-    /// the existing whole-tensor view, same cost as before this issue.
+    /// first place.
+    ///
+    /// `Quantized` used to dequantize the *whole* tensor on every call
+    /// just to slice one row out of it (accepted at the time as
+    /// `quantize`'s own already-known cost -- see that function's doc
+    /// comment) -- found on real hardware (RunPod, 2026-12-27, issue
+    /// #118's own GPU diagnostic session) to be the dominant cost of
+    /// `--quantize` entirely on its own, nothing to do with the GPU: on
+    /// a dense `Qwen3-0.6B` checkpoint, the embedding lookup alone (one
+    /// call to this method per decode step, against the ~155M-element
+    /// embedding table) cost ~437ms/token, versus ~0.002ms/token for
+    /// the BF16/`f32` paths, dwarfing every other per-token cost
+    /// combined. Fixed the same way [`ModelWeights::get_int8_quantized`]
+    /// (issue #118) already avoids a whole-tensor decode elsewhere:
+    /// index straight into the raw int8 bytes and this row's own scale,
+    /// dequantizing only `row_len` elements -- same per-row-scale
+    /// layout `gpu.rs`'s own int8 widening kernel assumes, just
+    /// computed on the CPU instead of the GPU. Falls back
+    /// to the whole-tensor path only for a passthrough tensor (`Ok(None)`
+    /// from `get_int8_quantized`) -- `quantize` never quantizes those
+    /// (biases, LayerNorm/RMSNorm gains) in the first place, so there's
+    /// no int8 data to index into; such a tensor is also always rank 1
+    /// in practice, so "the whole tensor" and "one row" already coincide.
     pub fn get_f32_row(&self, name: &str, row: usize, row_len: usize) -> Result<TensorView<'_>, String> {
         match self {
             ModelWeights::Single(st) => st.get_f32_row(name, row, row_len),
@@ -564,6 +582,15 @@ impl ModelWeights {
             }
             ModelWeights::Cached { inner, .. } => inner.get_f32_row(name, row, row_len),
             ModelWeights::Quantized { .. } => {
+                if let Some((data, scales)) = self.get_int8_quantized(name)? {
+                    let start = row * row_len;
+                    let end = start + row_len;
+                    if end > data.len() {
+                        return Err(format!("riga {row} fuori range per il tensore '{name}'"));
+                    }
+                    let &scale = scales.get(row).ok_or_else(|| format!("riga {row} fuori range per gli scale di '{name}'"))?;
+                    return Ok(TensorView::Owned(data[start..end].iter().map(|&v| v as f32 * scale).collect()));
+                }
                 let view = self.get_f32_view(name)?;
                 let start = row * row_len;
                 let end = start + row_len;
@@ -596,6 +623,41 @@ impl ModelWeights {
             }
             ModelWeights::Cached { inner, .. } => inner.get_bf16_bits(name),
             ModelWeights::Quantized { .. } => Ok(None),
+        }
+    }
+
+    /// Returns tensor `name`'s raw int8 data and per-row scales (issue
+    /// #118), zero-copy, or `Ok(None)` if `self` isn't `Quantized` or
+    /// `name` is one of `quantize`'s own passthrough tensors (biases,
+    /// LayerNorm/RMSNorm gains -- never quantized to begin with, see
+    /// `quantize`'s own doc comment) -- a caller falls back to the
+    /// ordinary F32 path on `None`, not an error, same contract as
+    /// [`ModelWeights::get_bf16_bits`]. Unlike that method, this never
+    /// delegates through `Cached`: `--quantize` and BF16 host-RAM
+    /// caching are mutually exclusive (`quantize` consumes a
+    /// `Single`/`Sharded` value directly, `cache_bf16_lazily` wraps one
+    /// instead -- a `ModelWeights` is built as at most one of the two),
+    /// so `Cached` never holds a `QuantizedTensor` to return here.
+    /// Never decodes anything: `QuantizedTensor::dequantize` (the
+    /// expensive, no-SIMD, scalar loop this issue's own GPU path exists
+    /// to avoid paying on every call) is never invoked by this method.
+    // `Result<Option<(&[i8], &[f32])>, String>` trips clippy's
+    // complexity lint -- same shape as `get_bf16_bits`'s own
+    // `Result<Option<Cow<'_, [u16]>>, String>` just above, not a sign
+    // this needs its own named type for one method.
+    #[allow(clippy::type_complexity)]
+    pub fn get_int8_quantized(&self, name: &str) -> Result<Option<(&[i8], &[f32])>, String> {
+        match self {
+            ModelWeights::Quantized { quantized, passthrough } => {
+                if let Some(qt) = quantized.get(name) {
+                    Ok(Some((&qt.data, &qt.scales)))
+                } else if passthrough.contains_key(name) {
+                    Ok(None)
+                } else {
+                    Err(format!("tensore mancante: {name}"))
+                }
+            }
+            ModelWeights::Single(_) | ModelWeights::Sharded { .. } | ModelWeights::Cached { .. } => Ok(None),
         }
     }
 
@@ -828,6 +890,117 @@ mod tests {
         // somehow pre-cache a wrongly-shaped entry under this key.
         assert_eq!(w.get_f32_view("w").unwrap().into_owned(), vec![1.0, 2.0, -3.5, 0.0]);
         assert_eq!(w.ram_cache_stats(), Some((0, 1, 16)));
+        fs::remove_dir_all(&path).ok();
+    }
+
+    /// Writes a minimal two-tensor safetensors file: "w" (F32, rank 2 --
+    /// `quantize` turns this into a `QuantizedTensor`) and "b" (F32,
+    /// rank 1 -- `quantize`'s own passthrough case, see that function's
+    /// doc comment), so a test can exercise
+    /// [`ModelWeights::get_int8_quantized`]'s two different `Some`/`None`
+    /// outcomes against a single real `Quantized` model.
+    fn write_tiny_multi_rank_safetensors(path: &std::path::Path) {
+        let w_data: [f32; 4] = [1.0, -2.0, 3.0, -4.0];
+        let b_data: [f32; 2] = [5.0, -6.0];
+        let w_bytes: Vec<u8> = w_data.iter().flat_map(|f| f.to_le_bytes()).collect();
+        let b_bytes: Vec<u8> = b_data.iter().flat_map(|f| f.to_le_bytes()).collect();
+        let header = format!(
+            r#"{{"w":{{"dtype":"F32","shape":[2,2],"data_offsets":[0,{}]}},"b":{{"dtype":"F32","shape":[2],"data_offsets":[{},{}]}}}}"#,
+            w_bytes.len(),
+            w_bytes.len(),
+            w_bytes.len() + b_bytes.len()
+        );
+        let header_bytes = header.as_bytes();
+        let mut file = fs::File::create(path).unwrap();
+        file.write_all(&(header_bytes.len() as u64).to_le_bytes()).unwrap();
+        file.write_all(header_bytes).unwrap();
+        file.write_all(&w_bytes).unwrap();
+        file.write_all(&b_bytes).unwrap();
+    }
+
+    #[test]
+    fn get_int8_quantized_returns_raw_data_and_per_row_scales_for_a_quantized_tensor() {
+        let path = std::env::temp_dir().join("quern_test_int8_quantized");
+        fs::create_dir_all(&path).unwrap();
+        write_tiny_multi_rank_safetensors(&path.join("model.safetensors"));
+        let w = ModelWeights::load_dir(path.to_str().unwrap(), u64::MAX, true).unwrap();
+
+        let (data, scales) = w.get_int8_quantized("w").unwrap().expect("w is rank 2, so quantize() replaces it with a QuantizedTensor");
+        assert_eq!(data.len(), 4);
+        assert_eq!(scales.len(), 2, "one scale per row (shape[0] = 2)");
+        // Dequantizing `data`/`scales` by hand (the same formula
+        // `QuantizedTensor::dequantize` uses internally -- see its own
+        // doc comment) must match `get_f32_view`'s own dequantized
+        // result *exactly*, not just approximately: both paths read the
+        // very same underlying `QuantizedTensor`, so this confirms
+        // `get_int8_quantized` hands back the real data/scale buffers
+        // feeding that other, already-tested path, not a placeholder or
+        // mismatched copy.
+        let dequantized_by_hand: Vec<f32> = data.iter().enumerate().map(|(i, &v)| v as f32 * scales[i / 2]).collect();
+        let dequantized_via_f32_view = w.get_f32_view("w").unwrap().into_owned();
+        assert_eq!(dequantized_by_hand, dequantized_via_f32_view);
+        fs::remove_dir_all(&path).ok();
+    }
+
+    #[test]
+    fn get_int8_quantized_returns_none_for_a_passthrough_tensor() {
+        let path = std::env::temp_dir().join("quern_test_int8_quantized_passthrough");
+        fs::create_dir_all(&path).unwrap();
+        write_tiny_multi_rank_safetensors(&path.join("model.safetensors"));
+        let w = ModelWeights::load_dir(path.to_str().unwrap(), u64::MAX, true).unwrap();
+
+        assert_eq!(w.get_int8_quantized("b").unwrap(), None, "b is rank 1, quantize() keeps it as a plain f32 passthrough tensor");
+        // The passthrough value itself is still intact via the ordinary
+        // f32 path -- confirms this isn't silently dropping "b", just
+        // correctly reporting it as not int8-quantized.
+        assert_eq!(w.get_f32_view("b").unwrap().into_owned(), vec![5.0, -6.0]);
+        fs::remove_dir_all(&path).ok();
+    }
+
+    #[test]
+    fn get_int8_quantized_returns_none_for_an_unquantized_model() {
+        let path = std::env::temp_dir().join("quern_test_int8_quantized_unquantized");
+        fs::create_dir_all(&path).unwrap();
+        write_tiny_multi_rank_safetensors(&path.join("model.safetensors"));
+        let w = ModelWeights::load_dir(path.to_str().unwrap(), u64::MAX, false).unwrap();
+
+        assert_eq!(w.get_int8_quantized("w").unwrap(), None, "no --quantize means no QuantizedTensor to return at all");
+        fs::remove_dir_all(&path).ok();
+    }
+
+    #[test]
+    fn get_f32_row_on_a_quantized_tensor_matches_the_corresponding_slice_of_get_f32_view() {
+        // Regression test for the real-hardware finding this issue's
+        // own doc comment on `get_f32_row` describes: before the fix,
+        // this call dequantized the *whole* tensor just to slice one
+        // row out of it. Can't directly assert "didn't decode the
+        // whole tensor" from here (that's a cost, not an observable
+        // return value) -- `gpu-wired-forward-pass-qwen2-llama.md`'s
+        // own measured ~437ms/token on a real embedding table is the
+        // evidence for that; this confirms the fixed, narrower path
+        // still returns exactly the right values.
+        let path = std::env::temp_dir().join("quern_test_get_f32_row_quantized");
+        fs::create_dir_all(&path).unwrap();
+        write_tiny_multi_rank_safetensors(&path.join("model.safetensors"));
+        let w = ModelWeights::load_dir(path.to_str().unwrap(), u64::MAX, true).unwrap();
+
+        let full = w.get_f32_view("w").unwrap().into_owned();
+        for row in 0..2 {
+            let via_row = w.get_f32_row("w", row, 2).unwrap().into_owned();
+            assert_eq!(via_row, full[row * 2..row * 2 + 2], "row {row} must match the same slice of the whole-tensor dequantized view");
+        }
+        fs::remove_dir_all(&path).ok();
+    }
+
+    #[test]
+    fn get_f32_row_on_a_quantized_models_passthrough_tensor_still_works() {
+        let path = std::env::temp_dir().join("quern_test_get_f32_row_quantized_passthrough");
+        fs::create_dir_all(&path).unwrap();
+        write_tiny_multi_rank_safetensors(&path.join("model.safetensors"));
+        let w = ModelWeights::load_dir(path.to_str().unwrap(), u64::MAX, true).unwrap();
+
+        assert_eq!(w.get_f32_row("b", 0, 1).unwrap().into_owned(), vec![5.0]);
+        assert_eq!(w.get_f32_row("b", 1, 1).unwrap().into_owned(), vec![-6.0]);
         fs::remove_dir_all(&path).ok();
     }
 

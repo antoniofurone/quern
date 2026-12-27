@@ -53,6 +53,40 @@ pod, and measured after #84's weight cache rather than the first
 (`#77`-era) uncached wiring the other three never went through —
 compare only within a row's own CPU/`--gpu` pair, not across rows.
 
+### `--gpu` + `--quantize` (int8), vs. the default BF16 cache
+
+| Model | Hardware | Prefill tok/s (BF16 → `--quantize`) | Decode tok/s (BF16 → `--quantize`) | Slowdown | Source |
+|---|---|---|---|---|---|
+| Qwen3-0.6B | RTX 4090, RunPod | 64.11 → 53.92 | 84.00 → 84.52 | **none** — within noise | [`gpu-int8-widen-qwen3-diagnostic.md`](gpu-int8-widen-qwen3-diagnostic.md), 2026-12-27, post-#118 (all 3 fixes) |
+| Qwen2.5-0.5B | RTX 4090, RunPod | 47.64 → 18.47 | 8.52 → 2.37 | ~2.6x prefill, ~3.6x decode | [`gpu-wired-forward-pass-qwen2-llama.md`](gpu-wired-forward-pass-qwen2-llama.md), 2026-12-27, post-#118 (all 3 fixes) |
+| Llama-3.1-8B-Instruct | RTX 4090, RunPod | 5.14 → 2.82 | 2.42 → 0.83 | ~1.8x prefill, ~2.9x decode | [`gpu-wired-forward-pass-qwen2-llama.md`](gpu-wired-forward-pass-qwen2-llama.md), 2026-12-27, post-#118 (fixes 1-2 only; the gated download failed on the run that had fix 3 built, so this row predates it — expected to land near Qwen2.5-0.5B's own ~3.6x given the identical root cause below, not yet re-confirmed) |
+
+**Split result.** [Issue #118](https://github.com/antoniofurone/quern/issues/118)
+landed three real fixes on real hardware: uploading the raw int8 bytes
+and widening to `f32` on-device (mirroring #111's BF16 path, instead
+of caching the already-dequantized full-size `f32` result); removing a
+64-bit integer division per element from that widening kernel (turned
+out not to matter either); and fixing two bugs a `qwen3.rs`-specific
+diagnostic (`gpu-int8-widen-qwen3-diagnostic.md`) found once
+instrumented: a widening-kernel launch that silently failed and fell
+back to the old slow path for any weight with >65535 rows
+(`lm_head`), and `ModelWeights::get_f32_row` dequantizing a quantized
+tensor's *whole* table just to read one row (~437ms/token on its own
+for `Qwen3-0.6B`'s embedding lookup, dwarfing everything else).
+
+**`Qwen3-0.6B`'s gap is fully closed** — `--quantize` now matches
+BF16 exactly. **`Qwen2.5-0.5B`/`Llama-3.1-8B-Instruct` still show the
+old ~3x slowdown**, traced to a different, pre-existing cause: unlike
+`qwen3.rs`, these two families' `lm_head` (output projection, tied to
+the input embedding) is a hand-rolled CPU dot-product loop that was
+never wired to `Matmul`'s GPU cache at all — under `--quantize` it
+calls `get_f32_view` on the whole embedding table once per decode
+step, paying `QuantizedTensor::dequantize`'s scalar, no-SIMD loop over
+the entire table every time (no caching, by design — issue #43). That
+loop is squarely [issue #121](https://github.com/antoniofurone/quern/issues/121)'s
+scope (SIMD-vectorize `QuantizedTensor::dequantize`), not #118's —
+update these two rows once #121 lands and gets re-measured.
+
 ## MoE models
 
 | Model | Params (active) | `--gpu`? | Hardware | Decode tok/s | Source |
