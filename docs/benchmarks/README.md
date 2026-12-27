@@ -55,10 +55,13 @@ are each one question's full story.
   model). A controlled same-pod CPU-vs-`--gpu` comparison found `--gpu`
   wins on load, prefill, *and* decode here — unlike the dense
   `Qwen3-0.6B` case, where it lost on decode. The quality battery
-  (`qualify.py`) against this checkpoint is still open. Two of six
-  total runs got OOM-killed on a too-tight per-pod cgroup memory
-  limit, which also surfaced and fixed two real bugs in this
-  qualification's own scripts — see that file for all six runs.
+  (`qualify.py`, issue #86) has since passed against this checkpoint
+  too, all 6 steps, once #99/#101/#111/#116's GPU MoE throughput work
+  made it practical in one sitting — see that file's own
+  "`qualify.py` quality battery" section. Two of six earlier runs got
+  OOM-killed on a too-tight per-pod cgroup memory limit, which also
+  surfaced and fixed two real bugs in this qualification's own
+  scripts — see that file for all six runs.
 - [`gpu-wired-forward-pass.md`](gpu-wired-forward-pass.md) — issue #77's end-to-end GPU wiring
   (`src/qwen3.rs` only, via `gpu::Matmul`): does `--gpu` produce the
   same tokens as the CPU path, and is the per-call host↔device transfer

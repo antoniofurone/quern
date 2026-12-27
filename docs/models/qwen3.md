@@ -212,10 +212,12 @@ same-pod CPU-vs-`--gpu` comparison where `--gpu` won on load time,
 prefill *and* decode. See `docs/benchmarks/qwen3-moe-qualification.md`
 for the full run-by-run results, including the real (slow — ~0.1-0.3
 decode tok/s) throughput numbers and the two real bugs this process
-found and fixed. `Qwen3-235B-A22B` has only had the tensor-name check
-above, not a real end-to-end run — the quality battery (`qualify.py`)
-against the already-qualified `Qwen3-30B-A3B` is also still open, given
-how slow each prompt would be at that throughput.
+found and fixed. The `qualify.py` quality battery against this same
+checkpoint has since passed too (issue #86, all 6 steps, over `--gpu`
+once later MoE GPU-GEMM work made it fast enough to run in one
+sitting) — see that file's own "`qualify.py` quality battery" section.
+`Qwen3-235B-A22B` has only had the tensor-name check above, not a real
+end-to-end run.
 
 ## Weights format: BF16 `model.safetensors`
 

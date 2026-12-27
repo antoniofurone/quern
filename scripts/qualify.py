@@ -184,6 +184,7 @@ def main() -> None:
     parser.add_argument("--model-dir", required=True, help="model directory to qualify, passed straight to `quern serve`")
     parser.add_argument("--port", type=int, default=8099, help="port for the `quern serve` instance this script starts (default: %(default)s)")
     parser.add_argument("--threads", type=int, default=None, help="passed through to `quern serve --threads`, default: let quern pick")
+    parser.add_argument("--max-ram-pct", type=int, default=None, help="passed through to `quern serve --max-ram-pct`, default: let quern pick (its own default, 50)")
     parser.add_argument("--quantize", action="store_true", help="passed through to `quern serve --quantize`")
     parser.add_argument("--gpu", action="store_true", help="passed through to `quern serve --gpu` (issue #77; Qwen3 only, requires a binary built with --features gpu and a real CUDA device, otherwise quern itself falls back to the CPU and logs why)")
     parser.add_argument("--no-think", action="store_true", help="passed as enable_thinking=false on every request (Qwen3-style reasoning models only)")
@@ -203,6 +204,8 @@ def main() -> None:
     cmd = [args.binary, "serve", "--model-dir", args.model_dir, "--port", str(args.port)]
     if args.threads:
         cmd += ["--threads", str(args.threads)]
+    if args.max_ram_pct:
+        cmd += ["--max-ram-pct", str(args.max_ram_pct)]
     if args.quantize:
         cmd.append("--quantize")
     if args.gpu:

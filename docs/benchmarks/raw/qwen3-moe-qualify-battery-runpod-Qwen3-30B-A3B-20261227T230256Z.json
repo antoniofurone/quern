@@ -1,0 +1,99 @@
+{
+  "model_dir": "/root/models/Qwen3-30B-A3B",
+  "model_name": "Qwen3-30B-A3B",
+  "timestamp": "2026-12-27T23:10:17",
+  "no_think": true,
+  "gpu": true,
+  "results": [
+    {
+      "name": "json_extraction",
+      "elapsed_s": 26.83,
+      "http_status": 200,
+      "error": null,
+      "content": "{\n  \"name\": \"Jane Doe\",\n  \"email\": \"jane.doe@example.com\",\n  \"amount\": \"420.50\"\n}",
+      "finish_reason": "stop",
+      "usage": {
+        "total_tokens": 102,
+        "prompt_tokens": 68,
+        "completion_tokens": 34
+      }
+    },
+    {
+      "name": "pii_substitution",
+      "elapsed_s": 10.51,
+      "http_status": 200,
+      "error": null,
+      "content": "Contact Jane Doe at [EMAIL] for details.",
+      "finish_reason": "stop",
+      "usage": {
+        "completion_tokens": 10,
+        "prompt_tokens": 46,
+        "total_tokens": 56
+      }
+    },
+    {
+      "name": "json_array_extraction",
+      "elapsed_s": 48.47,
+      "http_status": 200,
+      "error": null,
+      "content": "```json\n[\n  {\n    \"item\": \"Wireless Mouse\",\n    \"qty\": 2,\n    \"price_usd\": 19.99\n  },\n  {\n    \"item\": \"USB-C Hub\",\n    \"qty\": 1,\n    \"price_usd\": 34.50\n  },\n  {\n    \"item\": \"Notebook\",\n    \"qty\": 3,\n    \"price_usd\": 4.25\n  }\n]\n```",
+      "finish_reason": "stop",
+      "usage": {
+        "completion_tokens": 103,
+        "total_tokens": 190,
+        "prompt_tokens": 87
+      }
+    },
+    {
+      "name": "logic_riddle",
+      "elapsed_s": 8.81,
+      "http_status": 200,
+      "error": null,
+      "content": "Dog",
+      "finish_reason": "stop",
+      "usage": {
+        "prompt_tokens": 74,
+        "total_tokens": 75,
+        "completion_tokens": 1
+      }
+    },
+    {
+      "name": "multi_type_pii_listing",
+      "elapsed_s": 27.13,
+      "http_status": 200,
+      "error": null,
+      "content": "DR. NAME: Dr. Elena Varga  \nEMAIL: elena.varga@medclinic.it  \nPHONE NUMBER: +39 06 1234567  \nPATIENT FILE NUMBER: PT-88213",
+      "finish_reason": "stop",
+      "usage": {
+        "total_tokens": 141,
+        "prompt_tokens": 90,
+        "completion_tokens": 51
+      }
+    },
+    {
+      "name": "tool_call_round_trip",
+      "elapsed_s": 32.18,
+      "first_leg": {
+        "http_status": 200,
+        "error": null,
+        "tool_calls": [
+          {
+            "function": {
+              "name": "get_weather",
+              "arguments": "{\"city\":\"Paris\"}"
+            },
+            "id": "call_5",
+            "type": "function"
+          }
+        ],
+        "finish_reason": "stop"
+      },
+      "second_leg": {
+        "http_status": 200,
+        "error": null,
+        "content": "The weather in Paris is sunny with a temperature of 18\u00b0C.",
+        "finish_reason": "stop"
+      }
+    }
+  ]
+}
