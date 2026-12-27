@@ -547,10 +547,20 @@ quern --model-dir DIR [--seed N] [--temp X] [--max N] [--max-ram-pct N] [--quant
   every access, every forward pass (unlike the BF16 caching described
   below, deliberately *not* applied here — `--quantize` is an explicit
   request to minimize RAM, which caching every tensor back to full `f32`
-  size would quietly undo), not multiplied in int8 directly, which would
-  need SIMD intrinsics
-  (deliberately out of scope here, tracked separately in
-  [issue #11](https://github.com/antoniofurone/quern/issues/11)). Accuracy
+  size would quietly undo), not multiplied in int8 directly.
+  [Issue #121](https://github.com/antoniofurone/quern/issues/121)
+  SIMD-vectorized the dequantize-to-`f32` conversion itself (AVX2/NEON,
+  exact output match with the scalar fallback), but a real-hardware,
+  controlled before/after measurement found **no measurable decode
+  speedup** from it: the dominant cost on this path isn't the
+  per-element arithmetic, it's re-decoding the *whole* tensor from
+  scratch every single token (unavoidable given the no-caching design
+  above) — a constant-factor speedup on arithmetic can't close a gap
+  that's structurally "redo full work every token." True int8×int8
+  GEMM (skip the `f32` conversion and its cost entirely) remains
+  unimplemented, a much larger undertaking tracked separately in
+  [issue #11](https://github.com/antoniofurone/quern/issues/11).
+  Accuracy
   impact in practice (checked against the same prompt without `--quantize`):
   negligible with sampling (`--temp` > `0`) or on a model with more layers to
   average errors out over (`Qwen2.5-0.5B`'s greedy output is byte-for-byte

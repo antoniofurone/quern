@@ -36,6 +36,10 @@ PROMPT="Explain in one sentence why the sky is blue."
   echo "== $(date -u +%FT%TZ) =="
   echo "== nvidia-smi =="
   nvidia-smi || echo "(nvidia-smi failed -- no driver, or no GPU attached)"
+  echo "== nproc (vCPU count) =="
+  nproc
+  echo "== free -h (system RAM) =="
+  free -h
 } | tee "$RESULT_FILE"
 
 echo "== Checking for cuBLAS runtime (matches quern's pinned cuda-12000 feature) ==" | tee -a "$RESULT_FILE"

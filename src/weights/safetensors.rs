@@ -338,6 +338,104 @@ pub(crate) struct QuantizedTensor {
     row_width: usize,
 }
 
+/// `out[i] = data[i] as f32 * scale` for one row (`scale` constant across
+/// the whole call, same shape as `ops.rs`'s `axpy` taking its own scalar
+/// `a`) -- `QuantizedTensor::dequantize`'s innermost loop, pulled out so
+/// SIMD and scalar versions can share one call site instead of
+/// duplicating the per-row dispatch (issue #121: this loop, unvectorized,
+/// measured as the dominant cost of CPU `--quantize`, and -- for
+/// `qwen2.rs`/`llama.rs`'s untied-to-the-GPU `lm_head` specifically --
+/// of `--gpu --quantize` too, since that call never reaches the GPU at
+/// all; see #118's own `gpu-int8-widen-qwen3-diagnostic.md`). Mirrors
+/// `axpy`/`dot`'s own dispatch shape exactly (AVX2 -> NEON -> scalar
+/// fallback), not a new pattern.
+fn dequantize_row(out: &mut [f32], data: &[i8], scale: f32) {
+    debug_assert_eq!(out.len(), data.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            // Safety: the feature check just above is exactly what
+            // `#[target_feature(enable = ...)]` requires before calling a
+            // function built with that instruction set.
+            return unsafe { dequantize_row_avx2(out, data, scale) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // Safety: NEON is part of the aarch64 baseline ISA, always
+        // present -- same reasoning as `ops.rs`'s own NEON calls.
+        return unsafe { dequantize_row_neon(out, data, scale) };
+    }
+    #[allow(unreachable_code)]
+    dequantize_row_scalar(out, data, scale);
+}
+
+fn dequantize_row_scalar(out: &mut [f32], data: &[i8], scale: f32) {
+    for (o, &v) in out.iter_mut().zip(data) {
+        *o = v as f32 * scale;
+    }
+}
+
+/// AVX2: widens 8 `i8` lanes to `i32` (`_mm256_cvtepi8_epi32`, sign-
+/// extending), converts to `f32`, then multiplies by the row's constant
+/// scale -- no FMA needed (a plain multiply, not a multiply-add), unlike
+/// `axpy`/`dot`'s own AVX2 paths. Whatever doesn't fill a full 8-lane step
+/// falls back to the scalar loop, same tail-handling shape as `ops.rs`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dequantize_row_avx2(out: &mut [f32], data: &[i8], scale: f32) {
+    use std::arch::x86_64::*;
+    let n = out.len();
+    let vscale = _mm256_set1_ps(scale);
+    let mut i = 0;
+    while i + 8 <= n {
+        // Safety: `i + 8 <= n == out.len() == data.len()`, so the 8-byte
+        // unaligned read and the 8-`f32` unaligned write starting at `i`
+        // both stay in bounds. `_mm_loadl_epi64` reads exactly 8 bytes
+        // (the lower 64 bits of the loaded 128-bit value, the rest
+        // unused), matching `_mm256_cvtepi8_epi32`'s own input width (it
+        // only ever reads the low 8 bytes of its `__m128i` argument).
+        unsafe {
+            let bytes = _mm_loadl_epi64(data.as_ptr().add(i) as *const __m128i);
+            let widened = _mm256_cvtepi8_epi32(bytes);
+            let as_f32 = _mm256_cvtepi32_ps(widened);
+            let scaled = _mm256_mul_ps(as_f32, vscale);
+            _mm256_storeu_ps(out.as_mut_ptr().add(i), scaled);
+        }
+        i += 8;
+    }
+    dequantize_row_scalar(&mut out[i..], &data[i..], scale);
+}
+
+/// NEON: same 8-lanes-per-iteration shape as the AVX2 path above, but
+/// NEON has no single instruction for `i8` -> `i32` widening, so it's two
+/// steps (`i8` -> `i16` via `vmovl_s8`, then each half of that -> `i32`
+/// via `vmovl_s16`) before the usual convert-to-`f32`-and-multiply.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dequantize_row_neon(out: &mut [f32], data: &[i8], scale: f32) {
+    use std::arch::aarch64::*;
+    let n = out.len();
+    let vscale = vdupq_n_f32(scale);
+    let mut i = 0;
+    while i + 8 <= n {
+        // Safety: same bounds reasoning as `dequantize_row_avx2`'s loop,
+        // just a different widening sequence to reach `i32`/`f32`.
+        unsafe {
+            let bytes = vld1_s8(data.as_ptr().add(i));
+            let widened16 = vmovl_s8(bytes);
+            let lo32 = vmovl_s16(vget_low_s16(widened16));
+            let hi32 = vmovl_s16(vget_high_s16(widened16));
+            let lo_f32 = vmulq_f32(vcvtq_f32_s32(lo32), vscale);
+            let hi_f32 = vmulq_f32(vcvtq_f32_s32(hi32), vscale);
+            vst1q_f32(out.as_mut_ptr().add(i), lo_f32);
+            vst1q_f32(out.as_mut_ptr().add(i + 4), hi_f32);
+        }
+        i += 8;
+    }
+    dequantize_row_scalar(&mut out[i..], &data[i..], scale);
+}
+
 impl QuantizedTensor {
     fn quantize(values: &[f32], rows: usize) -> QuantizedTensor {
         let row_width = values.len() / rows;
@@ -363,9 +461,7 @@ impl QuantizedTensor {
         let mut out = vec![0f32; self.data.len()];
         for (r, &scale) in self.scales.iter().enumerate() {
             let base = r * self.row_width;
-            for i in 0..self.row_width {
-                out[base + i] = self.data[base + i] as f32 * scale;
-            }
+            dequantize_row(&mut out[base..base + self.row_width], &self.data[base..base + self.row_width], scale);
         }
         out
     }
@@ -1002,6 +1098,27 @@ mod tests {
         assert_eq!(w.get_f32_row("b", 0, 1).unwrap().into_owned(), vec![5.0]);
         assert_eq!(w.get_f32_row("b", 1, 1).unwrap().into_owned(), vec![-6.0]);
         fs::remove_dir_all(&path).ok();
+    }
+
+    #[test]
+    fn dequantize_row_simd_matches_the_scalar_fallback_exactly_across_lane_boundaries() {
+        // Issue #121's own stated bar: byte-identical, not just
+        // approximately equal -- a per-row scale multiply is exact in
+        // `f32` either way (int8 -> f32 widening is lossless, and a
+        // single multiply has one correctly-rounded result regardless of
+        // which instructions compute it), so there's no tolerance to
+        // justify. Lengths span one full AVX2/NEON step (8) on both
+        // sides, plus 0/1 (no SIMD lanes at all) and a length (100) with
+        // a partial tail after several full steps.
+        for n in [0usize, 1, 7, 8, 9, 15, 16, 17, 100] {
+            let data: Vec<i8> = (0..n as i64).map(|i| ((i * 37) % 127 - 63) as i8).collect();
+            let scale = 1.5f32;
+            let mut via_dispatch = vec![0f32; n];
+            dequantize_row(&mut via_dispatch, &data, scale);
+            let mut via_scalar = vec![0f32; n];
+            dequantize_row_scalar(&mut via_scalar, &data, scale);
+            assert_eq!(via_dispatch, via_scalar, "n={n}: SIMD dispatch must match the scalar fallback exactly");
+        }
     }
 
     #[test]

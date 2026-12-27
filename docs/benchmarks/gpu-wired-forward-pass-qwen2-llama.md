@@ -200,6 +200,42 @@ did before it was fixed. That loop is
 scope, not #118's — this file's "Quantize vs BF16" numbers stay as
 the known, explained gap until #121 lands.
 
+### Follow-up 3: #121 landed, re-measured, gap unchanged
+
+Re-measured here with #121's SIMD `dequantize` fix applied on top of
+all three #118 fixes (same branch, RTX 4090, RunPod, 2026-12-27):
+
+| Model | Config | prefill tok/s | decode tok/s |
+|---|---|---|---|
+| Qwen2.5-0.5B | `--gpu` (BF16, default) | 7.31 | 4.66 |
+| Qwen2.5-0.5B | `--gpu --quantize` | 8.39 | 1.23 |
+| Llama-3.1-8B-Instruct | `--gpu` (BF16, default) | 1.33 | 1.09 |
+| Llama-3.1-8B-Instruct | `--gpu --quantize` | 0.99 | 0.32 |
+
+(This pod ran noticeably slower overall than the one above — note the
+BF16 numbers themselves dropping too, e.g. Qwen2.5-0.5B's own BF16
+decode at 4.66 vs 8.52 earlier — a reminder that RunPod doesn't
+guarantee a fixed CPU/GPU pairing for a given GPU name, so absolute
+numbers aren't comparable across these two tables, only the
+within-pod BF16-vs-`--quantize` ratio is: ~3.8x and ~3.4x decode
+slowdown respectively, same ballpark as the ~3.6x/~2.9x measured
+before #121.)
+
+**The gap did not close.** A separate, controlled local test (same
+binary pair, CPU-only, no RunPod noise — not written up as a
+benchmark row here, per this repo's own convention of only reporting
+RunPod/cloud numbers) isolated why: SIMD vs scalar `dequantize` showed
+**zero measurable difference** in end-to-end decode throughput, on
+both `Qwen2.5-0.5B` and `Qwen3-0.6B`. The per-element arithmetic was
+never the bottleneck here — the actual cost is re-decoding the
+*entire* embedding/vocabulary table from scratch every single decode
+step (an O(vocab×d)-per-token cost, by the no-caching design in
+issue #43), and a constant-factor speedup on arithmetic can't shrink a
+gap that's structurally "redo full work every token" vs BF16's "do it
+once, then cache." See `performance-summary.md`'s own updated note on
+this and [issue #121](https://github.com/antoniofurone/quern/issues/121)
+for the full writeup.
+
 ### Quality: `qualify.py`
 
 All 6 prompts (5 correctness + the tool-call round trip) completed

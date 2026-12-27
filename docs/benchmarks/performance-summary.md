@@ -15,6 +15,18 @@ pod should not be read as a clean multiplier against a number from
 another. Only a CPU-vs-`--gpu` pair measured on the **same pod** (every
 row below) is an apples-to-apples comparison.
 
+**The Hardware column must include vCPU count and system RAM, not
+just the GPU name** — this matters most for any CPU-only number (the
+"CPU" side of every `CPU → --gpu` pair below): RAM decides whether the
+model's weights fit without swapping, and vCPU count bounds how much a
+CPU decode number can be trusted as representative. Every remote
+qualification script under `cloud/runpod/remote/` should print `nproc`
+and `free -h` in its banner so this is always captured; rows added
+before this convention (every row currently in this file) don't have
+it and are **not** being backfilled — per "How to keep this current"
+below, this file reports the latest consolidated number per model, not
+a history, so the fix lands the next time each row is re-measured.
+
 ## How to keep this current
 
 - **New model gets `--gpu` support, or gets measured for the first
@@ -58,8 +70,8 @@ compare only within a row's own CPU/`--gpu` pair, not across rows.
 | Model | Hardware | Prefill tok/s (BF16 → `--quantize`) | Decode tok/s (BF16 → `--quantize`) | Slowdown | Source |
 |---|---|---|---|---|---|
 | Qwen3-0.6B | RTX 4090, RunPod | 64.11 → 53.92 | 84.00 → 84.52 | **none** — within noise | [`gpu-int8-widen-qwen3-diagnostic.md`](gpu-int8-widen-qwen3-diagnostic.md), 2026-12-27, post-#118 (all 3 fixes) |
-| Qwen2.5-0.5B | RTX 4090, RunPod | 47.64 → 18.47 | 8.52 → 2.37 | ~2.6x prefill, ~3.6x decode | [`gpu-wired-forward-pass-qwen2-llama.md`](gpu-wired-forward-pass-qwen2-llama.md), 2026-12-27, post-#118 (all 3 fixes) |
-| Llama-3.1-8B-Instruct | RTX 4090, RunPod | 5.14 → 2.82 | 2.42 → 0.83 | ~1.8x prefill, ~2.9x decode | [`gpu-wired-forward-pass-qwen2-llama.md`](gpu-wired-forward-pass-qwen2-llama.md), 2026-12-27, post-#118 (fixes 1-2 only; the gated download failed on the run that had fix 3 built, so this row predates it — expected to land near Qwen2.5-0.5B's own ~3.6x given the identical root cause below, not yet re-confirmed) |
+| Qwen2.5-0.5B | RTX 4090, RunPod | 7.31 → 8.39 | 4.66 → 1.23 | ~3.8x decode (prefill noise, 11 tokens) | [`gpu-wired-forward-pass-qwen2-llama.md`](gpu-wired-forward-pass-qwen2-llama.md), 2026-12-27, post-#118 (all 3 fixes) + post-#121 (SIMD dequantize) |
+| Llama-3.1-8B-Instruct | RTX 4090, RunPod | 1.33 → 0.99 | 1.09 → 0.32 | ~1.3x prefill, ~3.4x decode | [`gpu-wired-forward-pass-qwen2-llama.md`](gpu-wired-forward-pass-qwen2-llama.md), 2026-12-27, post-#118 (all 3 fixes) + post-#121 (SIMD dequantize) |
 
 **Split result.** [Issue #118](https://github.com/antoniofurone/quern/issues/118)
 landed three real fixes on real hardware: uploading the raw int8 bytes
@@ -76,16 +88,26 @@ for `Qwen3-0.6B`'s embedding lookup, dwarfing everything else).
 
 **`Qwen3-0.6B`'s gap is fully closed** — `--quantize` now matches
 BF16 exactly. **`Qwen2.5-0.5B`/`Llama-3.1-8B-Instruct` still show the
-old ~3x slowdown**, traced to a different, pre-existing cause: unlike
-`qwen3.rs`, these two families' `lm_head` (output projection, tied to
-the input embedding) is a hand-rolled CPU dot-product loop that was
-never wired to `Matmul`'s GPU cache at all — under `--quantize` it
-calls `get_f32_view` on the whole embedding table once per decode
-step, paying `QuantizedTensor::dequantize`'s scalar, no-SIMD loop over
-the entire table every time (no caching, by design — issue #43). That
-loop is squarely [issue #121](https://github.com/antoniofurone/quern/issues/121)'s
-scope (SIMD-vectorize `QuantizedTensor::dequantize`), not #118's —
-update these two rows once #121 lands and gets re-measured.
+old ~3x decode slowdown even after [issue #121](https://github.com/antoniofurone/quern/issues/121)'s
+SIMD `dequantize` fix landed** (re-measured 2026-12-27, same pod/
+methodology, rows above already reflect it) — a local, controlled
+before/after comparison (same binary pair, CPU-only, no RunPod noise,
+not written up as a benchmark row per this repo's own convention of
+only reporting RunPod/cloud numbers) showed **zero measurable
+difference** between the SIMD and scalar `dequantize` on this exact
+call site, on both `Qwen2.5-0.5B` and `Qwen3-0.6B`. #121's own premise
+(the per-element convert is the bottleneck) doesn't hold here: these
+two families' `lm_head` (tied to the input embedding) is a hand-rolled
+CPU dot-product loop, never wired to `Matmul`'s GPU cache, that calls
+`get_f32_view` on the **whole** embedding table once per decode step
+(no caching, by design — issue #43) -- the dominant cost is
+re-decoding that whole table from scratch every single token, an
+O(vocab×d)-per-token cost by construction, not the O(1)-per-element
+arithmetic SIMD speeds up. A constant-factor speedup on the arithmetic
+can't close a gap that's structurally "redo full work every token" vs
+BF16's "do it once, then cache" -- closing it for real would mean
+revisiting the "never cache under `--quantize`" design itself, which
+is #43's whole point, not a narrow follow-up.
 
 ## MoE models
 
@@ -102,3 +124,24 @@ old CPU baseline with a new `--gpu` number across several superseding
 issues would misstate the current gap rather than report it. See that
 file and `gpu-weight-cache.md` for the full chain if the CPU-side
 number is needed.
+
+### `--gpu` + `--quantize` (int8) under a constrained VRAM budget: does it reduce expert cache misses?
+
+| Model | Hardware | `--max-vram-pct` | GPU cache hit rate (BF16 → `--quantize`) | Decode tok/s (BF16 → `--quantize`) | Source |
+|---|---|---|---|---|---|
+| Qwen3-30B-A3B | A100 80GB, RunPod | 50 | 94.6% → 94.8% (no real change) | 10.07 → 8.40 | [`moe-int8-vram-residency-qwen3-30b.md`](moe-int8-vram-residency-qwen3-30b.md), 2026-12-27 |
+
+**No.** #118's own original motivation (half-size int8 weights should
+let more MoE experts stay resident under VRAM pressure, cutting
+eviction misses relative to BF16) does not hold on real hardware: the
+miss *count* is essentially identical between BF16 and `--quantize`
+(only the miss *bytes* dropped, in proportion to each tensor's smaller
+size — an artifact of representation, not of better residency), and
+`--quantize` ends up ~1.2x **slower**, not faster, paying the int8
+widening kernel's cost on every miss without getting fewer misses in
+return. See that file's own "Why" section: eviction here is driven by
+genuinely first-touch expert routing each decode step (8-of-128
+experts/layer, 48 layers), not by distinct experts failing to fit —
+so a smaller per-entry footprint doesn't help. Don't reach for
+`--quantize` as a VRAM-pressure mitigation for MoE models expecting
+fewer cache misses.
