@@ -238,27 +238,38 @@ extern "C" __global__ void bf16_bits_to_f32(float *out, const unsigned short *in
 /// int8 widening is `f32 = i8_value * row_scale` (symmetric per-row
 /// quantization, see `safetensors.rs`'s own `QuantizedTensor` doc
 /// comment) -- `row_width` elements per row. Launched on a **2D** grid
-/// (see [`int8_widen_launch_config`]) with `blockIdx.y` carrying the row
-/// index directly and `blockIdx.x`/`threadIdx.x` the column within it,
+/// (see [`int8_widen_launch_config`]) with `blockIdx.x` carrying the row
+/// index directly and `blockIdx.y`/`threadIdx.x` the column within it,
 /// so every thread gets its row for free from the launch geometry
 /// instead of computing `i / row_width` itself -- found on real hardware
 /// (RunPod, 2026-12-27, after this issue's first cache-sharing fix
-/// landed) to be the actual reason `--quantize` stayed as slow on GPU as
+/// landed) to be a real reason `--quantize` stayed as slow on GPU as
 /// before that fix: a 64-bit integer division per element, once per
 /// matmul call (every cache hit still re-widens), versus BF16's own
-/// widening kernel paying only a bit-shift. `inp` is passed as `unsigned
-/// char` rather than `signed char` only because `cudarc`'s own
-/// `DeviceRepr` support is exercised elsewhere in this module for `u16`
-/// (see `bf16_bits_to_f32` above), not `i8` -- the Rust side uploads
-/// each `i8` byte's own bit pattern as a `u8` (`v as u8`, a lossless
-/// reinterpretation, not a value conversion), and this kernel casts it
-/// straight back to `signed char` before the multiply, so the round
-/// trip is exact.
+/// widening kernel paying only a bit-shift.
+///
+/// Row on `blockIdx.x`, not `.y` or `.z`: CUDA caps `gridDim.y`/`.z` at
+/// 65535 on every compute capability this project targets, but
+/// `gridDim.x` goes up to 2^31-1 -- found on real hardware (same
+/// RunPod run) the first version of this kernel (row on `blockIdx.y`)
+/// launch-failed with `CUDA_ERROR_INVALID_VALUE` on any weight with
+/// more than 65535 rows (e.g. `lm_head`, one row per vocabulary entry,
+/// easily >100,000), silently falling back to the plain `f32` path --
+/// the *other* reason `--quantize` stayed slow even after this fix: the
+/// int8 GPU path was never actually running for that tensor.
+///
+/// `inp` is passed as `unsigned char` rather than `signed char` only
+/// because `cudarc`'s own `DeviceRepr` support is exercised elsewhere
+/// in this module for `u16` (see `bf16_bits_to_f32` above), not `i8` --
+/// the Rust side uploads each `i8` byte's own bit pattern as a `u8`
+/// (`v as u8`, a lossless reinterpretation, not a value conversion),
+/// and this kernel casts it straight back to `signed char` before the
+/// multiply, so the round trip is exact.
 #[cfg(feature = "gpu")]
 const INT8_BITS_TO_F32_KERNEL_SRC: &str = r#"
 extern "C" __global__ void int8_bits_to_f32(float *out, const unsigned char *inp, const float *scales, size_t row_width, size_t numel) {
-    size_t row = blockIdx.y;
-    size_t col = blockIdx.x * blockDim.x + threadIdx.x;
+    size_t row = blockIdx.x;
+    size_t col = blockIdx.y * blockDim.x + threadIdx.x;
     if (col < row_width) {
         size_t i = row * row_width + col;
         if (i < numel) {
@@ -278,15 +289,16 @@ extern "C" __global__ void int8_bits_to_f32(float *out, const unsigned char *inp
 const INT8_WIDEN_BLOCK_DIM_X: u32 = 1024;
 
 /// Builds the 2D [`LaunchConfig`] [`INT8_BITS_TO_F32_KERNEL_SRC`] needs:
-/// `grid_dim.y == rows` puts each row in its own block row, so the
-/// kernel reads it straight from `blockIdx.y` -- never a per-element
+/// `grid_dim.x == rows` puts each row in its own block column (see the
+/// kernel's own doc comment for why rows go on `.x`, not `.y`/`.z`), so
+/// the kernel reads it straight from `blockIdx.x` -- never a per-element
 /// division. Shared by every call site (the single-call path, the
 /// batched path, and the unit test below) so this geometry is computed
 /// in exactly one place.
 #[cfg(feature = "gpu")]
 fn int8_widen_launch_config(row_width: usize, rows: usize) -> LaunchConfig {
     LaunchConfig {
-        grid_dim: ((row_width as u32).div_ceil(INT8_WIDEN_BLOCK_DIM_X), rows as u32, 1),
+        grid_dim: (rows as u32, (row_width as u32).div_ceil(INT8_WIDEN_BLOCK_DIM_X), 1),
         block_dim: (INT8_WIDEN_BLOCK_DIM_X, 1, 1),
         shared_mem_bytes: 0,
     }
