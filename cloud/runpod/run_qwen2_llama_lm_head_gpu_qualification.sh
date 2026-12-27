@@ -61,7 +61,7 @@ echo "== Uploading the local HF token for Llama-3.2-1B's gated download (removed
 scp -i "$KEY_FILE" -o StrictHostKeyChecking=accept-new -P "$SSH_PORT" -q \
   "$HF_TOKEN_FILE" "root@$PUBLIC_IP:~/.hf_token"
 
-echo "== Running it on the pod (two model downloads + two release builds + 4 CLI runs with VRAM sampling -- expect several minutes) ==" >&2
+echo "== Running it on the pod (two model downloads + two release builds + 8 CLI runs -- plain and --quantize -- with VRAM sampling -- expect several minutes) ==" >&2
 $SSH "root@$PUBLIC_IP" "chmod +x ~/gpu_lm_head_check_qwen2_llama.sh && ~/gpu_lm_head_check_qwen2_llama.sh '$BASE_BRANCH' '$PR_BRANCH'"
 REMOTE_EXIT=$?
 
@@ -70,7 +70,9 @@ scp -i "$KEY_FILE" -o StrictHostKeyChecking=accept-new -P "$SSH_PORT" -q \
   "root@$PUBLIC_IP:~/quern-gpu-lm-head-qwen2-llama-result.txt" "$LOCAL_RESULT" || \
   echo "(could not download the result log -- check with: ssh -i $KEY_FILE -p $SSH_PORT root@$PUBLIC_IP, before teardown runs)" >&2
 for f in quern-gpu-lm-head-memlog-base-qwen2.csv quern-gpu-lm-head-memlog-pr-qwen2.csv \
-         quern-gpu-lm-head-memlog-base-llama.csv quern-gpu-lm-head-memlog-pr-llama.csv; do
+         quern-gpu-lm-head-memlog-base-llama.csv quern-gpu-lm-head-memlog-pr-llama.csv \
+         quern-gpu-lm-head-memlog-base-qwen2-quant.csv quern-gpu-lm-head-memlog-pr-qwen2-quant.csv \
+         quern-gpu-lm-head-memlog-base-llama-quant.csv quern-gpu-lm-head-memlog-pr-llama-quant.csv; do
   scp -i "$KEY_FILE" -o StrictHostKeyChecking=accept-new -P "$SSH_PORT" -q \
     "root@$PUBLIC_IP:~/$f" "$RESULTS_DIR/${f%.csv}-$STAMP.csv" || \
     echo "(could not download $f)" >&2
