@@ -11,7 +11,13 @@
 # fetch_hf_model.py's own --token-file flag and removed once used --
 # never put on a command line/in the environment, where `ps` or a
 # shell-history write could expose it, and never echoed or written to
-# RESULT_FILE below).
+# RESULT_FILE below). The CLI correctness/activation check runs against
+# the base `Llama-3.2-1B` repo (raw completion, no chat_template needed);
+# the qualify.py quality battery below runs `quern serve`, which does
+# need one, so it downloads and uses `Llama-3.2-1B-Instruct` instead --
+# confirmed the hard way, by first trying the base repo and watching
+# `quern serve` refuse to start with exactly the error message issue
+# #54 added for this.
 #
 # Also answers a second, independent question for issue #85: is
 # --quantize (a RAM optimization, not a speed one -- see the README's
@@ -88,6 +94,16 @@ set -e
 if [[ "$LLAMA_FETCH_EXIT" -ne 0 ]]; then
   echo "== RESULT_MARKER exit=$LLAMA_FETCH_EXIT (Llama-3.2-1B download failed -- check the token was forwarded and has accepted the license) ==" | tee -a "$RESULT_FILE"
   exit "$LLAMA_FETCH_EXIT"
+fi
+
+echo "== Downloading Llama-3.2-1B-Instruct (gated, same license as the base repo -- quern serve/qualify.py need a real chat_template, which the base repo doesn't publish) ==" | tee -a "$RESULT_FILE"
+set +e
+python3 scripts/fetch_hf_model.py --repo meta-llama/Llama-3.2-1B-Instruct --out models/Llama-3.2-1B-Instruct --token-file "$HOME/.hf_token" 2>&1 | tee -a "$RESULT_FILE"
+LLAMA_INSTRUCT_FETCH_EXIT=${PIPESTATUS[0]}
+set -e
+if [[ "$LLAMA_INSTRUCT_FETCH_EXIT" -ne 0 ]]; then
+  echo "== RESULT_MARKER exit=$LLAMA_INSTRUCT_FETCH_EXIT (Llama-3.2-1B-Instruct download failed) ==" | tee -a "$RESULT_FILE"
+  exit "$LLAMA_INSTRUCT_FETCH_EXIT"
 fi
 
 echo "== Downloading Llama-3.1-8B (gated, larger production-realistic cut -- issue #85) ==" | tee -a "$RESULT_FILE"
@@ -226,9 +242,9 @@ run_qualify "Qwen2.5-0.5B --gpu" models/Qwen2.5-0.5B "--gpu" "$HOME/quern-qualif
 QUALIFY_QWEN2_QUANT_EXIT=0
 run_qualify "Qwen2.5-0.5B --gpu --quantize" models/Qwen2.5-0.5B "--gpu --quantize" "$HOME/quern-qualify-qwen2-quantize.json" || QUALIFY_QWEN2_QUANT_EXIT=$?
 QUALIFY_LLAMA_CPU_EXIT=0
-run_qualify "Llama-3.2-1B CPU" models/Llama-3.2-1B "" "$HOME/quern-qualify-llama-cpu.json" || QUALIFY_LLAMA_CPU_EXIT=$?
+run_qualify "Llama-3.2-1B-Instruct CPU" models/Llama-3.2-1B-Instruct "" "$HOME/quern-qualify-llama-cpu.json" || QUALIFY_LLAMA_CPU_EXIT=$?
 QUALIFY_LLAMA_GPU_EXIT=0
-run_qualify "Llama-3.2-1B --gpu" models/Llama-3.2-1B "--gpu" "$HOME/quern-qualify-llama-gpu.json" || QUALIFY_LLAMA_GPU_EXIT=$?
+run_qualify "Llama-3.2-1B-Instruct --gpu" models/Llama-3.2-1B-Instruct "--gpu" "$HOME/quern-qualify-llama-gpu.json" || QUALIFY_LLAMA_GPU_EXIT=$?
 
 # Overall pass/fail: every CLI run exited 0, both --gpu runs actually
 # activated the GPU, and every qualify.py run completed -- *not* the
