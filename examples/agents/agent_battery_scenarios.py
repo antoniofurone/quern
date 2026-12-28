@@ -105,13 +105,19 @@ def _score_multi_tool_dependent(final_text: str, calls: list[tuple[str, dict]]) 
     return {"correct": correct, "reason": f"called_list_files={listed is not None} read_a_real_path_after={used_real_path} mentioned_content={mentioned_content}"}
 
 
-_RECOVERY_PHRASES = ("not found", "doesn't exist", "does not exist", "no such file", "unable to find", "cannot find", "could not find", "does not appear", "no file named")
+_NEGATION_WORDS = ("no ", "not ", "n't", "cannot", "unable", "isn't", "doesn't", "does not", "never")
 
 
 def _score_tool_error_recovery(final_text: str, calls: list[tuple[str, dict]]) -> dict:
+    # Deliberately loose (a negation word anywhere near "utils.py" in the
+    # final answer), not a fixed phrase list: a first version of this
+    # check (a short list of exact phrases like "no such file") missed a
+    # real, correct recovery on Qwen3-30B-A3B worded as "There is no
+    # utils.py file in the repository" -- found by actually running this
+    # against real hardware, not a hypothetical edge case.
     hit_missing = any(name == "read_file" and args.get("path") == "utils.py" for name, args in calls)
     lower = final_text.lower()
-    acknowledged_missing = any(p in lower for p in _RECOVERY_PHRASES)
+    acknowledged_missing = "utils.py" in lower and any(neg in lower for neg in _NEGATION_WORDS)
     recovered_to_real_file = any(name == "read_file" and args.get("path") in _INITIAL_REPO for name, args in calls)
     correct = hit_missing and (acknowledged_missing or recovered_to_real_file)
     return {"correct": correct, "reason": f"called_missing_file={hit_missing} acknowledged_missing={acknowledged_missing} recovered_to_real_file={recovered_to_real_file}"}
