@@ -69,6 +69,7 @@ pub struct Gpt2Model {
 }
 
 /// Accumulated K/V for one layer: each entry is one position, (t_seen x D).
+#[derive(Clone)]
 struct LayerCache {
     k: Vec<f32>,
     v: Vec<f32>,
@@ -76,7 +77,12 @@ struct LayerCache {
 
 /// Cache of the K/V projections of all layers, for a single sequence being
 /// generated. Created with `Gpt2Model::new_cache` and passed by `&mut` to
-/// every call to `forward`.
+/// every call to `forward`. `Clone` is a plain deep copy of every layer's
+/// `Vec<f32>` (no GPU-resident state to duplicate -- see the module docs):
+/// used by the server's prefix cache (issue #21) to hand each request its
+/// own independent copy of a reused cache instead of sharing one mutably
+/// across requests.
+#[derive(Clone)]
 pub struct KvCache {
     layers: Vec<LayerCache>,
 }

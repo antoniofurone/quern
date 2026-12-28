@@ -23,8 +23,19 @@
 //! several sequences into one batched matmul is a materially bigger change
 //! to `model.rs`/`ops.rs`'s forward pass, deferred to a new issue because
 //! it is not needed to get real concurrent throughput out of multiple
-//! requests, only to make each individual one cheaper under load. No
-//! prefix/prompt caching across requests either (issue #21).
+//! requests, only to make each individual one cheaper under load.
+//!
+//! Issue #21: `--prefix-cache-entries` (default 16, `0` to disable) keeps
+//! a per-process, in-memory `generate::PrefixCache` of recently prefilled
+//! prompts, keyed by their exact tokens. A new request whose prompt starts
+//! with one of those -- the common case being an ordinary multi-turn chat
+//! resending its whole history each call (issue #60) -- only pays for a
+//! forward pass on the tokens past that point. Deliberately not a shared
+//! store: scaling `quern serve` horizontally means running more of these
+//! processes behind a load balancer, each with its own independent cache
+//! and no coordination between them -- a request landing on a process
+//! that hasn't seen its prefix before just misses, which is always safe
+//! (falls back to recomputing everything), never wrong.
 //!
 //! Only `POST /v1/chat/completions` and `GET /health` exist. The former
 //! mirrors OpenAI's request/response shape closely enough for existing SDKs
@@ -45,7 +56,7 @@
 //! fed back as-is.
 
 use crate::serve::chat::{ChatMessage, ChatTemplate, ToolCall};
-use crate::generate::{self, Batcher, CompletionRequest, LoadedModel, SamplingParams};
+use crate::generate::{self, Batcher, CompletionRequest, LoadedModel, PrefixCache, SamplingParams};
 use crate::gpu;
 use crate::hw;
 use crate::json;
@@ -72,7 +83,7 @@ const CONTINUOUS_BATCHING_WINDOW: Duration = Duration::from_millis(2);
 fn usage() -> ! {
     eprintln!(
         "uso: quern serve --model-dir DIR [--port N] [--max-ram-pct N] [--quantize] [--gpu] [--max-vram-pct N]\n\
-         [--threads N] [--max-concurrent N] [--continuous-batching]\n\n\
+         [--threads N] [--max-concurrent N] [--continuous-batching] [--prefix-cache-entries N]\n\n\
          Avvia un server HTTP minimale compatibile con l'endpoint OpenAI\n\
          POST /v1/chat/completions (issue #6): un modello caricato una sola\n\
          volta all'avvio, fino a --max-concurrent richieste gestite davvero\n\
@@ -81,8 +92,21 @@ fn usage() -> ! {
          in corso vicine nel tempo vengono uniti in un'unica chiamata\n\
          batched invece di restare separati (issue #64) -- solo per Qwen3\n\
          oggi (dense e MoE), ogni altra famiglia ricade sul comportamento\n\
-         di prima, una forward pass per richiesta. Nessun prefix caching\n\
-         tra richieste ancora (issue #21).\n\
+         di prima, una forward pass per richiesta. --prefix-cache-entries\n\
+         N (issue #21) riusa il KV cache di un prompt gia' prefillato da\n\
+         questo processo quando il prompt di una richiesta successiva\n\
+         inizia con gli stessi identici token -- il caso comune e' una\n\
+         chat multi-turno (issue #60): ogni richiesta rimanda l'intera\n\
+         conversazione, e il suo prefisso era gia' stato messo in cache\n\
+         dalla richiesta del turno precedente. Cache solo in memoria di\n\
+         *questo* processo, nessuno store condiviso: con piu' istanze di\n\
+         'quern serve' dietro un load balancer ciascuna ha la propria\n\
+         cache indipendente, e una richiesta che finisce su un'istanza\n\
+         che non ha mai visto quel prefisso e' solo un mancato colpo, mai\n\
+         una risposta sbagliata. N e' quante conversazioni distinte\n\
+         restano in cache (LRU oltre N), ciascuna con il costo in RAM di\n\
+         un KvCache in piu' (vedi --max-concurrent sotto); 0 disabilita\n\
+         il prefix caching. Default 16.\n\
          DIR deve pubblicare un vero chat_template in tokenizer_config.json\n\
          (una variante instruct/chat, non base -- vedi --chat, issue #54):\n\
          altrimenti il server si rifiuta di avviarsi con un errore chiaro.\n\n\
@@ -139,6 +163,7 @@ pub fn run(mut args: impl Iterator<Item = String>) {
     let mut threads = 0usize;
     let mut max_concurrent = 4usize;
     let mut continuous_batching = false;
+    let mut prefix_cache_entries = 16usize;
 
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -151,6 +176,7 @@ pub fn run(mut args: impl Iterator<Item = String>) {
             "--threads" => threads = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
             "--max-concurrent" => max_concurrent = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
             "--continuous-batching" => continuous_batching = true,
+            "--prefix-cache-entries" => prefix_cache_entries = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
             _ => usage(),
         }
     }
@@ -209,11 +235,15 @@ pub fn run(mut args: impl Iterator<Item = String>) {
     // of its own -- it needs to own a handle that outlives this function's
     // stack frame, not borrow from it. Cheap to share: nothing behind any
     // of these three is ever mutated after this point (see this module's
-    // doc comment), so no `Mutex` is needed either.
+    // doc comment), so no `Mutex` is needed either -- `prefix_cache` is the
+    // one exception, mutated by every request (issue #21), which is why
+    // its own `Mutex` lives inside `PrefixCache` instead of wrapping it
+    // here too.
     let server = Arc::new(server);
     let model = Arc::new(model);
     let template = Arc::new(template);
     let model_name = Arc::new(model_name);
+    let prefix_cache = Arc::new(PrefixCache::new(prefix_cache_entries));
 
     // `None` unless `--continuous-batching` was passed (issue #64):
     // `Batcher::spawn` starts its own dedicated coordinator thread, which
@@ -223,6 +253,7 @@ pub fn run(mut args: impl Iterator<Item = String>) {
     // same `Some`/`None`.
     let batcher: Option<Batcher> = if continuous_batching { Some(Batcher::spawn(Arc::clone(&model), max_concurrent, CONTINUOUS_BATCHING_WINDOW)) } else { None };
     tracing::info!(continuous_batching, "batching dei passi di forward pass");
+    tracing::info!(prefix_cache_entries, "prefix caching tra richieste");
 
     // One of the `max_concurrent` workers is this thread itself; the rest
     // are spawned here and joined at the bottom (which in practice never
@@ -234,11 +265,12 @@ pub fn run(mut args: impl Iterator<Item = String>) {
             let model = Arc::clone(&model);
             let template = Arc::clone(&template);
             let model_name = Arc::clone(&model_name);
+            let prefix_cache = Arc::clone(&prefix_cache);
             let batcher = batcher.clone();
-            thread::spawn(move || serve_loop(&server, &model, &template, stop_id, eom_id, &model_name, batcher.as_ref()))
+            thread::spawn(move || serve_loop(&server, &model, &template, stop_id, eom_id, &model_name, batcher.as_ref(), &prefix_cache))
         })
         .collect();
-    serve_loop(&server, &model, &template, stop_id, eom_id, &model_name, batcher.as_ref());
+    serve_loop(&server, &model, &template, stop_id, eom_id, &model_name, batcher.as_ref(), &prefix_cache);
     for w in workers {
         w.join().ok();
     }
@@ -250,7 +282,17 @@ pub fn run(mut args: impl Iterator<Item = String>) {
 /// to let several threads pull requests off the same listening socket --
 /// each call blocks until a request is ready, and `tiny_http` hands each
 /// one to exactly one caller, so two threads never see the same request.
-fn serve_loop(server: &tiny_http::Server, model: &LoadedModel, template: &ChatTemplate, stop_id: u32, eom_id: Option<u32>, model_name: &str, batcher: Option<&Batcher>) {
+#[allow(clippy::too_many_arguments)]
+fn serve_loop(
+    server: &tiny_http::Server,
+    model: &LoadedModel,
+    template: &ChatTemplate,
+    stop_id: u32,
+    eom_id: Option<u32>,
+    model_name: &str,
+    batcher: Option<&Batcher>,
+    prefix_cache: &PrefixCache,
+) {
     loop {
         let request = match server.recv() {
             Ok(r) => r,
@@ -262,7 +304,7 @@ fn serve_loop(server: &tiny_http::Server, model: &LoadedModel, template: &ChatTe
         let method = request.method().to_string();
         let url = request.url().to_string();
         let started = Instant::now();
-        let status = handle_request(request, model, template, stop_id, eom_id, model_name, batcher);
+        let status = handle_request(request, model, template, stop_id, eom_id, model_name, batcher, prefix_cache);
         tracing::info!(method, url, status, elapsed_ms = (started.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0, "richiesta gestita");
     }
 }
@@ -272,19 +314,39 @@ fn serve_loop(server: &tiny_http::Server, model: &LoadedModel, template: &ChatTe
 /// `Request::respond` consumes it; returns the HTTP status actually sent,
 /// only so the caller can log it (this function already sent the real
 /// response -- the return value is not itself a response).
-fn handle_request(request: tiny_http::Request, model: &LoadedModel, template: &ChatTemplate, stop_id: u32, eom_id: Option<u32>, model_name: &str, batcher: Option<&Batcher>) -> u16 {
+#[allow(clippy::too_many_arguments)]
+fn handle_request(
+    request: tiny_http::Request,
+    model: &LoadedModel,
+    template: &ChatTemplate,
+    stop_id: u32,
+    eom_id: Option<u32>,
+    model_name: &str,
+    batcher: Option<&Batcher>,
+    prefix_cache: &PrefixCache,
+) -> u16 {
     if request.method() == &tiny_http::Method::Get && request.url() == "/health" {
         let mut status = HashMap::new();
         status.insert("status".to_string(), json::Value::Str("ok".to_string()));
         respond(request, 200, &json::Value::Obj(status))
     } else if request.method() == &tiny_http::Method::Post && request.url() == "/v1/chat/completions" {
-        handle_chat_completions(request, model, template, stop_id, eom_id, model_name, batcher)
+        handle_chat_completions(request, model, template, stop_id, eom_id, model_name, batcher, prefix_cache)
     } else {
         respond_error(request, 404, "non trovato: solo POST /v1/chat/completions e GET /health sono supportati")
     }
 }
 
-fn handle_chat_completions(mut request: tiny_http::Request, model: &LoadedModel, template: &ChatTemplate, stop_id: u32, eom_id: Option<u32>, model_name: &str, batcher: Option<&Batcher>) -> u16 {
+#[allow(clippy::too_many_arguments)]
+fn handle_chat_completions(
+    mut request: tiny_http::Request,
+    model: &LoadedModel,
+    template: &ChatTemplate,
+    stop_id: u32,
+    eom_id: Option<u32>,
+    model_name: &str,
+    batcher: Option<&Batcher>,
+    prefix_cache: &PrefixCache,
+) -> u16 {
     let mut body = String::new();
     if let Err(e) = request.as_reader().read_to_string(&mut body) {
         return respond_error(request, 400, &format!("lettura del body fallita: {e}"));
@@ -313,7 +375,7 @@ fn handle_chat_completions(mut request: tiny_http::Request, model: &LoadedModel,
     let tool_stop_id = if chat_req.tools.is_some() { eom_id } else { None };
     let detect_tools = chat_req.tools.is_some();
     let req = CompletionRequest { toks, stop_id, tool_stop_id, seed: chat_req.seed, max_new: chat_req.max_tokens, sampling: &chat_req.sampling, detect_tools };
-    let result = generate::complete(model, req, batcher, |_| {});
+    let result = generate::complete(model, req, batcher, Some(prefix_cache), |_| {});
 
     let response_model = chat_req.model.as_deref().unwrap_or(model_name);
     respond(request, 200, &completion_response(response_model, &result))

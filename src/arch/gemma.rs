@@ -81,11 +81,17 @@ pub struct GemmaModel {
 /// Accumulated K/V for one layer: each entry is one position,
 /// (t_seen x kv_heads*head_dim) -- narrower than GPT-2's (t_seen x D) when
 /// `kv_heads < heads` (GQA/MQA).
+#[derive(Clone)]
 struct LayerCache {
     k: Vec<f32>,
     v: Vec<f32>,
 }
 
+/// `Clone` is a plain deep copy of every layer's `Vec<f32>`: used by the
+/// server's prefix cache (issue #21) to hand each request its own
+/// independent copy of a reused cache instead of sharing one mutably
+/// across requests.
+#[derive(Clone)]
 pub struct KvCache {
     layers: Vec<LayerCache>,
 }
