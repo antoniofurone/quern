@@ -131,19 +131,19 @@ accepted.
   elementwise kernels themselves rayon-parallel, a correctness-sensitive
   change touching every model family, not something to rush inside this
   change.
-- **Not tested here, a real gap, not an oversight:** this project's own
-  dev machine has no GPU, so `--gpu --continuous-batching` together is
-  untested. The theory behind #64 helping GPU throughput specifically
-  (fewer host↔device transfers per decode step, the bottleneck
-  `docs/benchmarks/gpu-wired-forward-pass.md` found for `Qwen3-0.6B`'s
-  `--gpu` decode) is a different, and plausibly *more* favorable,
-  tradeoff than the CPU case measured above — `gpu::Matmul` only
-  offloads the matmul calls, so the same elementwise-ops-not-batched
-  issue (#88) would still apply there too, but the matmul-side savings
-  from fewer, bigger GPU calls could matter more given how expensive
-  each individual host↔device round trip already is. Worth a real
-  RunPod run before drawing any conclusion either way, not assumed from
-  this CPU result.
+- **Now measured, issue #154 — the opposite result.** This project's
+  own dev machine has no GPU, so `--gpu --continuous-batching` together
+  was untested when this doc was first written. #154 ran it on real
+  RunPod hardware: `--continuous-batching` is **faster**, not slower,
+  than plain `--max-concurrent` once `--gpu` is added to both sides
+  (~1.7x at 3 concurrent requests, ~3.4x at 6) — see
+  `continuous-batching-gpu.md` for the full result. The theory that
+  motivated running this (fewer host↔device transfers per decode step,
+  the bottleneck `gpu-wired-forward-pass.md` found for `Qwen3-0.6B`'s
+  `--gpu` decode, plausibly outweighing the coordinator-thread
+  elementwise cost root-caused above) matches what was actually
+  measured, though that specific mechanism wasn't isolated separately
+  — see that doc's own "What this doesn't show".
 
 ## Follow-up: issue #88 (parallelizing `ops.rs`'s elementwise kernels)
 
