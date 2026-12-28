@@ -25,12 +25,22 @@ server (and a billed VM) running forever, the same failure mode already
 seen once with an unbounded agent-executor tool loop (see the project's
 own `examples/agents/README.md`).
 
+The server's own stderr (`QUERN_LOG_FORMAT=json`, forced regardless of
+the calling environment) is redirected to a log file next to `--out`
+(or `--log`), not discarded -- issue #130. Every request this script
+sends is handled strictly one at a time (no concurrency), so each
+request's own `"generation complete"` line (real `prefill_tokens_per_sec`
+and `decode_tokens_per_sec`, computed server-side) is matched back to it
+by order, not by timestamp: `generate::complete` logs exactly one such
+line per request, in the order it handled them.
+
 Usage:
     python3 scripts/qualify.py --model-dir models/Qwen3-0.6B
     python3 scripts/qualify.py --model-dir models/Llama-3.2-1B-Instruct --no-think --out /tmp/llama.json
 """
 import argparse
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -98,6 +108,40 @@ def post_json(url: str, body: dict, timeout: float) -> tuple[int | None, dict | 
             return e.code, None, f"HTTP {e.code}, non-JSON body"
     except urllib.error.URLError as e:
         return None, None, str(e.reason)
+
+
+def read_log_tail(log_path: Path, n_bytes: int = 2000) -> str:
+    """Reads the last `n_bytes` of the server's log file, via its own
+    read-only handle -- independent of the write handle `main` passed to
+    `subprocess.Popen` as `stderr`, so it's safe to call while the server
+    is still writing (startup-failure diagnostics) or after it exited."""
+    try:
+        return log_path.read_bytes()[-n_bytes:].decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def parse_server_metrics(log_path: Path) -> list[dict]:
+    """Parses every `"generation complete"` line out of the server's
+    `QUERN_LOG_FORMAT=json` log, in file order -- the per-request
+    `prefill_tokens_per_sec`/`decode_tokens_per_sec` `quern serve` already
+    computes and logs, matched back to the request that produced it by
+    this script's own caller (issue #130; see module docstring for why
+    order, not timestamp, is the right match key here)."""
+    metrics = []
+    try:
+        lines = log_path.read_text().splitlines()
+    except OSError:
+        return metrics
+    for line in lines:
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        fields = entry.get("fields", {})
+        if fields.get("message") == "generation complete":
+            metrics.append({k: v for k, v in fields.items() if k != "message"})
+    return metrics
 
 
 def wait_for_health(base_url: str, startup_timeout: float) -> bool:
@@ -191,6 +235,7 @@ def main() -> None:
     parser.add_argument("--timeout", type=float, default=180.0, help="per-request timeout in seconds (default: %(default)s)")
     parser.add_argument("--startup-timeout", type=float, default=120.0, help="seconds to wait for the server to report healthy before giving up (default: %(default)s)")
     parser.add_argument("--out", default=None, help="where to save the full JSON report (default: qualify_<model>_<timestamp>.json in the current directory)")
+    parser.add_argument("--log", default=None, help="where to save quern serve's own stderr log (default: --out's path with a .log extension)")
     args = parser.parse_args()
 
     if not Path(args.binary).is_file():
@@ -200,6 +245,7 @@ def main() -> None:
 
     model_name = Path(args.model_dir.rstrip("/")).name
     out_path = Path(args.out) if args.out else Path(f"qualify_{model_name}_{time.strftime('%Y%m%dT%H%M%S')}.json")
+    log_path = Path(args.log) if args.log else out_path.with_suffix(".log")
 
     cmd = [args.binary, "serve", "--model-dir", args.model_dir, "--port", str(args.port)]
     if args.threads:
@@ -211,38 +257,57 @@ def main() -> None:
     if args.gpu:
         cmd.append("--gpu")
 
-    print(f"starting: {' '.join(cmd)}")
-    server = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-    base_url = f"http://127.0.0.1:{args.port}"
-    try:
-        if not wait_for_health(base_url, args.startup_timeout):
-            stderr_tail = ""
-            if server.poll() is not None:
-                stderr_tail = server.stderr.read()[-2000:] if server.stderr else ""
-            sys.exit(f"server never became healthy within {args.startup_timeout}s (exited: {server.poll() is not None}){chr(10)}{stderr_tail}")
+    # Forced to "json" regardless of the calling environment: this script
+    # parses the log itself (parse_server_metrics), which needs the
+    # structured form, not whatever the caller's shell happened to export.
+    env = {**os.environ, "QUERN_LOG_FORMAT": "json"}
 
-        results = []
-        for prompt in PROMPTS:
-            print(f"running: {prompt['name']} ...", end=" ", flush=True)
-            r = run_correctness_prompt(base_url, prompt, args.no_think, args.timeout)
-            results.append(r)
-            print(f"{r.get('finish_reason', r.get('error'))} ({r['elapsed_s']}s)")
-
-        print("running: tool_call_round_trip ...", end=" ", flush=True)
-        tool_result = run_tool_round_trip(base_url, args.no_think, args.timeout)
-        results.append(tool_result)
-        print(f"{tool_result['second_leg'].get('finish_reason') if tool_result['second_leg'] else 'no tool call detected'} ({tool_result['elapsed_s']}s)")
-
-        report = {"model_dir": args.model_dir, "model_name": model_name, "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"), "no_think": args.no_think, "gpu": args.gpu, "results": results}
-        out_path.write_text(json.dumps(report, indent=2))
-        print(f"\nsaved full report to {out_path}")
-    finally:
-        server.terminate()
+    print(f"starting: {' '.join(cmd)} (log: {log_path})")
+    with open(log_path, "w") as log_file:
+        server = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=log_file, env=env)
+        base_url = f"http://127.0.0.1:{args.port}"
         try:
-            server.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            server.kill()
-            server.wait()
+            if not wait_for_health(base_url, args.startup_timeout):
+                stderr_tail = read_log_tail(log_path) if server.poll() is not None else ""
+                sys.exit(f"server never became healthy within {args.startup_timeout}s (exited: {server.poll() is not None}){chr(10)}{stderr_tail}")
+
+            results = []
+            for prompt in PROMPTS:
+                print(f"running: {prompt['name']} ...", end=" ", flush=True)
+                r = run_correctness_prompt(base_url, prompt, args.no_think, args.timeout)
+                results.append(r)
+                print(f"{r.get('finish_reason', r.get('error'))} ({r['elapsed_s']}s)")
+
+            print("running: tool_call_round_trip ...", end=" ", flush=True)
+            tool_result = run_tool_round_trip(base_url, args.no_think, args.timeout)
+            results.append(tool_result)
+            print(f"{tool_result['second_leg'].get('finish_reason') if tool_result['second_leg'] else 'no tool call detected'} ({tool_result['elapsed_s']}s)")
+        finally:
+            server.terminate()
+            try:
+                server.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
+
+    # The server has fully exited and its log file is closed/flushed now --
+    # safe to match its "generation complete" lines back to the requests
+    # that produced them, in the order both happened (issue #130).
+    server_metrics = iter(parse_server_metrics(log_path))
+    for r in results:
+        if r is tool_result:
+            continue
+        r["server_metrics"] = next(server_metrics, None)
+    tool_result["first_leg"]["server_metrics"] = next(server_metrics, None)
+    if tool_result.get("second_leg") is not None:
+        tool_result["second_leg"]["server_metrics"] = next(server_metrics, None)
+
+    report = {
+        "model_dir": args.model_dir, "model_name": model_name, "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "no_think": args.no_think, "gpu": args.gpu, "log_path": str(log_path), "results": results,
+    }
+    out_path.write_text(json.dumps(report, indent=2))
+    print(f"\nsaved full report to {out_path}")
 
 
 if __name__ == "__main__":
