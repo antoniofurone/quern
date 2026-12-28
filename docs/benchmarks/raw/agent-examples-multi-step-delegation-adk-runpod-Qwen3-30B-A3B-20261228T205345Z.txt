@@ -1,0 +1,4 @@
+App "quern-sub-agent-delegation" can transfer between agents but has no context_cache_config. Every transfer swaps the system instruction and the tool set, so the request prefix changes and the whole prompt is re-sent uncached after each transfer. Set context_cache_config on the app to give each agent its own cache.
+delegated to calculation_specialist: True
+root's final answer: The result of dividing 48219 by 3 is 16073.0.
+PASS -- expected '16073' in the final answer, reached only via real delegation
