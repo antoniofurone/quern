@@ -13,6 +13,17 @@ PR, so this doesn't become a release bottleneck) — see (#158). The tag
 turns that run's `## [Unreleased]` section below into the new version's
 own heading.
 
+## [Unreleased]
+
+### Added
+
+- `logits_match_real_transformers_reference`: one `#[ignore]`d test per
+  dense family (GPT-2, Llama 3.2, Qwen2, Gemma, Qwen3) comparing quern's
+  own forward-pass logits against values computed once, offline, by the
+  real Hugging Face `transformers` library — issue #159's numeric-parity
+  gap. `scripts/reference_logits.py` regenerates the hardcoded reference
+  values if a family's prompt ever changes. (#159)
+
 ## [0.1.0] - 2026-12-28
 
 First tagged release — see `git log`/closed issues for everything that

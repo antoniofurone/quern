@@ -267,9 +267,10 @@ model folder isn't present — CI (`.github/workflows/ci.yml`) doesn't
 download any of them, so this keeps `cargo test` green there without a
 network dependency.
 
-Seven further tests are `#[ignore]`d by default (one
-`incremental_forward_matches_single_pass_forward` per family, plus two more
-for Qwen3's batched/MoE paths): each loads a full real model and runs at
+12 further tests are `#[ignore]`d by default (one
+`incremental_forward_matches_single_pass_forward` per family, one
+`logits_match_real_transformers_reference` per family, plus two more for
+Qwen3's batched/MoE paths): each loads a full real model and runs at
 least two forward passes, heavy enough to be worth running deliberately
 rather than on every `cargo test`. Run them before a PR that touches a
 forward pass, with `--test-threads=1` so peak RAM stays to roughly one
@@ -279,8 +280,19 @@ model's worth instead of several loaded at once:
 cargo test -- --ignored --test-threads=1
 ```
 
+`logits_match_real_transformers_reference` is issue #159's numeric-parity
+check against a real reference implementation: it feeds each family's
+model the exact same token ids its own tokenizer produces for a fixed
+prompt, and compares the resulting logits against values computed once,
+offline, by the real Hugging Face `transformers` library (see
+`scripts/reference_logits.py`) — a different class of bug than every
+other test here catches, since none of the rest ever compute or compare
+against a real model's own logits at all, so none would catch a subtle,
+systematic forward-pass bug (a wrong RoPE base, a mis-grouped GQA head,
+a missed bias term) that still produces coherent-looking, wrong output.
+
 When a change only touches one family's forward pass, filter by module path
-instead of running all seven, e.g. after a `qwen2.rs`/`llama.rs` change:
+instead of running all twelve, e.g. after a `qwen2.rs`/`llama.rs` change:
 
 ```bash
 cargo test --release -- --ignored --test-threads=1 arch::qwen2

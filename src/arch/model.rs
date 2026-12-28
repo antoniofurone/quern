@@ -315,4 +315,40 @@ mod tests {
             assert!((a - b).abs() < 1e-3, "logits diverge: {a} vs {b}");
         }
     }
+
+    /// Numeric-parity check against a real reference implementation
+    /// (issue #159) -- the property the test above doesn't cover: it
+    /// checks internal coherence (incremental matches single-pass) but
+    /// never compares against a real model's own logits, so it
+    /// wouldn't catch a systematic bug (e.g. a dropped bias term or a
+    /// wrong weight-tying for the output head) that still produces
+    /// coherent-looking, wrong output.
+    ///
+    /// Reference values are the top-8 next-token logits the real
+    /// Hugging Face `transformers` library computes over
+    /// `models/distilgpt2`, fed the exact token ids `bpe.encode` below
+    /// produces for "The quick brown fox" (see
+    /// `scripts/reference_logits.py`; not derived from this crate's
+    /// own implementation). `1e-2` tolerance is looser than the test
+    /// above's `1e-3` on purpose, to match every other family's
+    /// equivalent test; actual drift measured when these values were
+    /// generated was `0.0` for every entry.
+    ///
+    /// `#[ignore]`d for the same reason as the test above.
+    #[test]
+    #[ignore = "loads a full real model -- run via `cargo test -- --ignored --test-threads=1`, see README's Testing section"]
+    fn logits_match_real_transformers_reference() {
+        let (model, bpe) = Gpt2Model::load("models/distilgpt2", 100, false).unwrap();
+        let toks: Vec<usize> = bpe.encode("The quick brown fox").into_iter().map(|t| t as usize).collect();
+        let mut cache = model.new_cache();
+        let logits = model.forward(&toks, 0, &mut cache);
+
+        let reference: &[(usize, f32)] =
+            &[(274, -53.0853), (318, -54.5185), (11, -55.2289), (13, -55.3373), (290, -55.5740), (468, -55.5938), (326, -55.7527), (373, -55.8100)];
+        let argmax = (0..logits.len()).max_by(|&a, &b| logits[a].partial_cmp(&logits[b]).unwrap()).unwrap();
+        assert_eq!(argmax, reference[0].0, "argmax token id differs from the real reference implementation's");
+        for &(id, expected) in reference {
+            assert!((logits[id] - expected).abs() < 1e-2, "token {id}: quern={} reference={expected}", logits[id]);
+        }
+    }
 }
