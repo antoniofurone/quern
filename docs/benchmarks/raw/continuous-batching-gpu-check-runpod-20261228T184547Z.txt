@@ -1,0 +1,268 @@
+== 2026-12-28T18:48:31Z ==
+== nvidia-smi ==
+Mon Dec 28 18:48:31 2026       
++-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 595.112.13             Driver Version: 595.112.13     CUDA Version: 13.2     |
++-----------------------------------------+------------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|                                         |                        |               MIG M. |
+|=========================================+========================+======================|
+|   0  NVIDIA GeForce RTX 4090        On  |   00000000:81:00.0 Off |                  Off |
+|  0%   34C    P8             26W /  450W |       1MiB /  24564MiB |      0%      Default |
+|                                         |                        |                  N/A |
++-----------------------------------------+------------------------+----------------------+
+
++-----------------------------------------------------------------------------------------+
+| Processes:                                                                              |
+|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |
+|        ID   ID                                                               Usage      |
+|=========================================================================================|
+|  No running processes found                                                             |
++-----------------------------------------------------------------------------------------+
+== Checking for cuBLAS runtime (matches quern's pinned cuda-12000 feature) ==
+libcublas.so already present -- skipping install
+== Installing Rust (rustup, stable) ==
+rustc 1.101.0 (4fe83d837 2026-12-22)
+== Cloning quern @ issue-154-batching-gpu ==
+544372e68157101b656dcd948385ffd6b0d7b75c
+== Downloading Qwen3-0.6B (ungated, no token needed) ==
+scarico https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/config.json -> /root/models/Qwen3-0.6B/config.json
+scarico https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/vocab.json -> /root/models/Qwen3-0.6B/vocab.json
+scarico https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/merges.txt -> /root/models/Qwen3-0.6B/merges.txt
+scarico https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/tokenizer.json -> /root/models/Qwen3-0.6B/tokenizer.json
+scarico https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/tokenizer_config.json -> /root/models/Qwen3-0.6B/tokenizer_config.json
+scarico https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/model.safetensors -> /root/models/Qwen3-0.6B/model.safetensors
+fatto: modello pronto in /root/models/Qwen3-0.6B
+== cargo build --release --features gpu ==
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded crossbeam-deque v0.8.8
+  Downloaded itoa v1.0.19
+  Downloaded httpdate v1.0.4
+  Downloaded cfg-if v1.0.5
+  Downloaded chunked_transfer v1.5.0
+  Downloaded tracing-serde v0.2.1
+  Downloaded lazy_static v1.5.1
+  Downloaded thread_local v1.1.10
+  Downloaded matchers v0.2.0
+  Downloaded zmij v1.0.23
+  Downloaded libloading v0.9.1
+  Downloaded crossbeam-epoch v0.9.21
+  Downloaded once_cell v1.21.4
+  Downloaded tracing-log v0.2.0
+  Downloaded pin-project-lite v0.2.19
+  Downloaded quote v1.0.47
+  Downloaded smallvec v1.16.7
+  Downloaded ascii v1.1.0
+  Downloaded nu-ansi-term v0.50.3
+  Downloaded serde_core v1.0.230
+  Downloaded memmap2 v0.9.12
+  Downloaded tiny_http v0.12.0
+  Downloaded tracing-attributes v0.1.32
+  Downloaded either v1.19.0
+  Downloaded sharded-slab v0.1.7
+  Downloaded tracing-core v0.1.37
+  Downloaded minijinja-contrib v3.1.0
+  Downloaded crossbeam-utils v0.8.23
+  Downloaded log v0.4.35
+  Downloaded rayon-core v1.13.0
+  Downloaded unicode-ident v1.0.27
+  Downloaded tracing v0.1.45
+  Downloaded aho-corasick v1.1.5
+  Downloaded memchr v2.8.4
+  Downloaded proc-macro2 v1.0.107
+  Downloaded serde v1.0.230
+  Downloaded serde_json v1.0.157
+  Downloaded rayon v1.12.0
+  Downloaded tracing-subscriber v0.3.24
+  Downloaded minijinja v3.1.0
+  Downloaded syn v3.0.10
+  Downloaded sysinfo v0.40.5
+  Downloaded regex-syntax v0.8.12
+  Downloaded regex-automata v0.4.19
+  Downloaded libc v0.2.192
+  Downloaded cudarc v0.19.10
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling serde_core v1.0.230
+   Compiling crossbeam-utils v0.8.23
+   Compiling unicode-ident v1.0.27
+   Compiling crossbeam-epoch v0.9.21
+   Compiling libc v0.2.192
+   Compiling zmij v1.0.23
+   Compiling tracing-core v0.1.37
+   Compiling serde v1.0.230
+   Compiling cfg-if v1.0.5
+   Compiling crossbeam-deque v0.8.8
+   Compiling regex-syntax v0.8.12
+   Compiling rayon-core v1.13.0
+   Compiling log v0.4.35
+   Compiling memchr v2.8.4
+   Compiling serde_json v1.0.157
+   Compiling once_cell v1.21.4
+   Compiling itoa v1.0.19
+   Compiling lazy_static v1.5.1
+   Compiling cudarc v0.19.10
+   Compiling pin-project-lite v0.2.19
+   Compiling sharded-slab v0.1.7
+   Compiling libloading v0.9.1
+   Compiling tracing-log v0.2.0
+   Compiling thread_local v1.1.10
+   Compiling chunked_transfer v1.5.0
+   Compiling minijinja v3.1.0
+   Compiling smallvec v1.16.7
+   Compiling either v1.19.0
+   Compiling httpdate v1.0.4
+   Compiling ascii v1.1.0
+   Compiling nu-ansi-term v0.50.3
+   Compiling syn v3.0.10
+   Compiling tiny_http v0.12.0
+   Compiling sysinfo v0.40.5
+   Compiling memmap2 v0.9.12
+   Compiling regex-automata v0.4.19
+   Compiling rayon v1.12.0
+   Compiling tracing-serde v0.2.1
+   Compiling matchers v0.2.0
+   Compiling tracing-attributes v0.1.32
+   Compiling minijinja-contrib v3.1.0
+   Compiling tracing v0.1.45
+   Compiling tracing-subscriber v0.3.24
+   Compiling quern v0.1.0 (/root/quern)
+    Finished `release` profile [optimized] target(s) in 14.20s
+== Starting quern serve (unbatched_c3, concurrency=3) ==
+unbatched_c3 ready after 6s
+== Firing 3 concurrent, deterministic requests (unbatched_c3) ==
+unbatched_c3 wall time: 4.22s
+== Correctness: every response (unbatched_c3) must be byte-identical ==
+/tmp/unbatched_c3_1.json: 166 chars
+/tmp/unbatched_c3_2.json: 166 chars
+/tmp/unbatched_c3_3.json: 166 chars
+MATCH: all responses byte-identical
+== forward_ms at batch_size=3 (unbatched_c3, from run_batcher's own debug log, if continuous-batching was on) ==
+(no 'forward pass batch' lines -- expected when --continuous-batching wasn't passed)
+== Starting quern serve (batched_c3, concurrency=3) ==
+batched_c3 ready after 5s
+== Firing 3 concurrent, deterministic requests (batched_c3) ==
+batched_c3 wall time: 2.49s
+== Correctness: every response (batched_c3) must be byte-identical ==
+/tmp/batched_c3_1.json: 166 chars
+/tmp/batched_c3_2.json: 166 chars
+/tmp/batched_c3_3.json: 166 chars
+MATCH: all responses byte-identical
+== forward_ms at batch_size=3 (batched_c3, from run_batcher's own debug log, if continuous-batching was on) ==
+{"timestamp":"2026-12-28T18:49:29.573932Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":3,"collect_ms":49.985289,"forward_ms":434.30489700000004,"reply_ms":0.032591},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:29.605667Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":1,"collect_ms":2.848404,"forward_ms":28.853811999999998,"reply_ms":0.0088},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:29.649419Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":3,"collect_ms":0.235807,"forward_ms":43.470969,"reply_ms":0.028301},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:29.686905Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":3,"collect_ms":1.0580100000000001,"forward_ms":36.353991,"reply_ms":0.022980999999999998},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:29.723974Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":3,"collect_ms":0.790973,"forward_ms":36.244888,"reply_ms":0.013380000000000001},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:29.763169Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":3,"collect_ms":0.66242,"forward_ms":38.503454,"reply_ms":0.015319999999999999},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:29.806779Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":3,"collect_ms":0.35029,"forward_ms":43.212931000000005,"reply_ms":0.024641},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:29.856572Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":3,"collect_ms":0.463183,"forward_ms":49.267799000000004,"reply_ms":0.02541},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:29.902738Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":3,"collect_ms":0.774742,"forward_ms":45.330483,"reply_ms":0.012371},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:29.957340Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":3,"collect_ms":0.824194,"forward_ms":53.741239,"reply_ms":0.021840000000000002},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:30.013549Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":3,"collect_ms":0.499434,"forward_ms":55.647524,"reply_ms":0.017981},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:30.070801Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":3,"collect_ms":0.49186399999999997,"forward_ms":56.707146,"reply_ms":0.0184},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:30.126721Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":3,"collect_ms":0.5112450000000001,"forward_ms":55.357636,"reply_ms":0.01749},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:30.185568Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":3,"collect_ms":0.5256660000000001,"forward_ms":58.26623,"reply_ms":0.018861000000000003},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:30.241833Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":3,"collect_ms":0.516835,"forward_ms":55.691996,"reply_ms":0.018340000000000002},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:30.297662Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":3,"collect_ms":0.503145,"forward_ms":55.270223,"reply_ms":0.020871},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:30.343378Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":3,"collect_ms":0.557296,"forward_ms":45.104786000000004,"reply_ms":0.018091},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:30.394695Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":3,"collect_ms":0.441732,"forward_ms":50.797763,"reply_ms":0.020041},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:30.445706Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":3,"collect_ms":0.463933,"forward_ms":50.490184,"reply_ms":0.02054},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:30.510402Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":3,"collect_ms":0.475723,"forward_ms":64.166413,"reply_ms":0.018351},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:30.581940Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":3,"collect_ms":0.512185,"forward_ms":70.977231,"reply_ms":0.021681000000000002},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:30.637395Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":3,"collect_ms":0.515145,"forward_ms":54.885842,"reply_ms":0.017431},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:30.691785Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":3,"collect_ms":0.442573,"forward_ms":53.884401999999994,"reply_ms":0.020311},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:30.745045Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":3,"collect_ms":0.46952400000000005,"forward_ms":52.729579,"reply_ms":0.02519},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:30.796379Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":3,"collect_ms":0.506494,"forward_ms":50.767892,"reply_ms":0.023000999999999997},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:30.848206Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":3,"collect_ms":0.522075,"forward_ms":51.235316000000005,"reply_ms":0.02525},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:30.897238Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":3,"collect_ms":0.560506,"forward_ms":48.378892,"reply_ms":0.020461},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:30.945188Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":3,"collect_ms":0.570076,"forward_ms":47.329942,"reply_ms":0.01895},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:30.996825Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":3,"collect_ms":0.514025,"forward_ms":51.066721,"reply_ms":0.024980000000000002},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:31.047084Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":3,"collect_ms":0.5390459999999999,"forward_ms":49.66281,"reply_ms":0.01788},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:31.100844Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":3,"collect_ms":0.556226,"forward_ms":53.158982,"reply_ms":0.01875},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:31.151485Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":3,"collect_ms":0.556586,"forward_ms":50.037571,"reply_ms":0.02132},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:31.205274Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":3,"collect_ms":0.606338,"forward_ms":53.12664,"reply_ms":0.029421},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:31.257560Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":3,"collect_ms":0.5774670000000001,"forward_ms":51.639337,"reply_ms":0.017061},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:31.306067Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":3,"collect_ms":0.543466,"forward_ms":47.913349000000004,"reply_ms":0.02029},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:31.356021Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":3,"collect_ms":0.33044,"forward_ms":49.35037,"reply_ms":0.029961},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:31.404592Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":3,"collect_ms":0.739202,"forward_ms":47.767544,"reply_ms":0.022961},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:31.457282Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":3,"collect_ms":0.563946,"forward_ms":52.072939999999996,"reply_ms":0.020921},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:31.510156Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":3,"collect_ms":0.590817,"forward_ms":52.169883,"reply_ms":0.042091},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:31.563997Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":3,"collect_ms":0.503875,"forward_ms":53.280175,"reply_ms":0.021211},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:31.607851Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":2,"collect_ms":2.353169,"forward_ms":41.317806,"reply_ms":0.017171},"target":"quern::generate"}
+== Starting quern serve (unbatched_c6, concurrency=6) ==
+unbatched_c6 ready after 5s
+== Firing 6 concurrent, deterministic requests (unbatched_c6) ==
+unbatched_c6 wall time: 12.04s
+== Correctness: every response (unbatched_c6) must be byte-identical ==
+/tmp/unbatched_c6_1.json: 166 chars
+/tmp/unbatched_c6_2.json: 166 chars
+/tmp/unbatched_c6_3.json: 166 chars
+/tmp/unbatched_c6_4.json: 166 chars
+/tmp/unbatched_c6_5.json: 166 chars
+/tmp/unbatched_c6_6.json: 166 chars
+MATCH: all responses byte-identical
+== forward_ms at batch_size=6 (unbatched_c6, from run_batcher's own debug log, if continuous-batching was on) ==
+(no 'forward pass batch' lines -- expected when --continuous-batching wasn't passed)
+== Starting quern serve (batched_c6, concurrency=6) ==
+batched_c6 ready after 5s
+== Firing 6 concurrent, deterministic requests (batched_c6) ==
+batched_c6 wall time: 3.55s
+== Correctness: every response (batched_c6) must be byte-identical ==
+/tmp/batched_c6_1.json: 166 chars
+/tmp/batched_c6_2.json: 166 chars
+/tmp/batched_c6_3.json: 166 chars
+/tmp/batched_c6_4.json: 166 chars
+/tmp/batched_c6_5.json: 166 chars
+/tmp/batched_c6_6.json: 166 chars
+MATCH: all responses byte-identical
+== forward_ms at batch_size=6 (batched_c6, from run_batcher's own debug log, if continuous-batching was on) ==
+{"timestamp":"2026-12-28T18:49:56.391002Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":5,"collect_ms":540.64229,"forward_ms":404.35731200000004,"reply_ms":0.029261},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:56.448162Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":2,"collect_ms":2.063751,"forward_ms":55.060507,"reply_ms":0.01443},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:56.506645Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":5,"collect_ms":2.05979,"forward_ms":56.369055,"reply_ms":0.031071},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:56.575163Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":6,"collect_ms":0.588937,"forward_ms":67.85236,"reply_ms":0.054861999999999994},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:56.624317Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":6,"collect_ms":0.8962659999999999,"forward_ms":48.188947000000006,"reply_ms":0.037341},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:56.670690Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":4,"collect_ms":2.4656919999999998,"forward_ms":43.85551,"reply_ms":0.027401000000000002},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:56.725186Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":6,"collect_ms":0.546776,"forward_ms":53.897343,"reply_ms":0.037701},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:56.780717Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":6,"collect_ms":0.466673,"forward_ms":54.921983,"reply_ms":0.043122},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:56.843787Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":6,"collect_ms":0.563617,"forward_ms":62.198255,"reply_ms":0.039781},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:56.917591Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":6,"collect_ms":1.0330700000000002,"forward_ms":72.705072,"reply_ms":0.045222},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:56.986119Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":6,"collect_ms":0.727811,"forward_ms":67.747108,"reply_ms":0.033461},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:57.047556Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":6,"collect_ms":0.532725,"forward_ms":60.833376,"reply_ms":0.034431},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:57.122750Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":6,"collect_ms":0.438473,"forward_ms":74.399821,"reply_ms":0.041502},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:57.200166Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":6,"collect_ms":0.459724,"forward_ms":76.623036,"reply_ms":0.06679199999999999},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:57.286288Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":6,"collect_ms":0.606838,"forward_ms":85.31004,"reply_ms":0.042551},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:57.371954Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":6,"collect_ms":0.333719,"forward_ms":84.96657,"reply_ms":0.036321},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:57.457658Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":6,"collect_ms":0.47195400000000004,"forward_ms":84.914068,"reply_ms":0.050652},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:57.529945Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":6,"collect_ms":0.68158,"forward_ms":71.422594,"reply_ms":0.046382},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:57.610580Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":6,"collect_ms":0.6141179999999999,"forward_ms":79.852961,"reply_ms":0.040571},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:57.691914Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":6,"collect_ms":0.741292,"forward_ms":80.50497,"reply_ms":0.045541000000000005},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:57.794649Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":6,"collect_ms":0.790594,"forward_ms":101.78648999999999,"reply_ms":0.040161999999999996},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:57.885337Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":6,"collect_ms":0.767323,"forward_ms":89.808681,"reply_ms":0.053642},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:57.970417Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":6,"collect_ms":0.7764220000000001,"forward_ms":84.125276,"reply_ms":0.041501},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:58.051529Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":6,"collect_ms":0.830894,"forward_ms":80.143849,"reply_ms":0.041261},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:58.133643Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":6,"collect_ms":0.619368,"forward_ms":81.326854,"reply_ms":0.043061},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:58.221185Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":6,"collect_ms":0.486864,"forward_ms":86.696561,"reply_ms":0.046641},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:58.301644Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":6,"collect_ms":0.659169,"forward_ms":79.594633,"reply_ms":0.046202},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:58.382556Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":6,"collect_ms":0.540116,"forward_ms":80.099878,"reply_ms":0.045301},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:58.463256Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":6,"collect_ms":0.544686,"forward_ms":79.96755399999999,"reply_ms":0.037061000000000004},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:58.545971Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":6,"collect_ms":0.3361,"forward_ms":81.972663,"reply_ms":0.037121},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:58.629401Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":6,"collect_ms":0.729561,"forward_ms":82.615302,"reply_ms":0.044091000000000005},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:58.710038Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":6,"collect_ms":0.650919,"forward_ms":79.81627900000001,"reply_ms":0.040701999999999995},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:58.792903Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":6,"collect_ms":0.650839,"forward_ms":82.12433700000001,"reply_ms":0.050221},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:58.878208Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":6,"collect_ms":0.6427889999999999,"forward_ms":84.510117,"reply_ms":0.044931},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:58.957919Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":6,"collect_ms":0.5116149999999999,"forward_ms":78.874482,"reply_ms":0.047512},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:59.038607Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":6,"collect_ms":0.814993,"forward_ms":79.649405,"reply_ms":0.048492},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:59.128705Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":6,"collect_ms":0.892436,"forward_ms":89.030919,"reply_ms":0.047451},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:59.213763Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":6,"collect_ms":0.501725,"forward_ms":84.376113,"reply_ms":0.041041},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:59.301637Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":6,"collect_ms":0.889226,"forward_ms":86.903936,"reply_ms":0.046512},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:59.384580Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":6,"collect_ms":0.9088269999999999,"forward_ms":81.947061,"reply_ms":0.042892},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:59.467718Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":6,"collect_ms":0.844295,"forward_ms":82.149758,"reply_ms":0.049400999999999994},"target":"quern::generate"}
+{"timestamp":"2026-12-28T18:49:59.514289Z","level":"DEBUG","fields":{"message":"forward pass batch","batch_size":2,"collect_ms":2.437011,"forward_ms":44.013045,"reply_ms":0.014711},"target":"quern::generate"}
+== Summary: wall time (s), unbatched vs --continuous-batching, both --gpu ==
+concurrency  unbatched    batched     
+3            4.22         2.49        
+6            12.04        3.55        
+== RESULT_MARKER exit=0 ==
