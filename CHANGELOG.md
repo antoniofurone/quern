@@ -4,6 +4,15 @@ Starts from this version onward — not a backfill of the project's earlier
 history (see `git log`/closed issues for that). Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/).
 
+Versioning: [SemVer](https://semver.org/) while in `0.x` — a MINOR bump
+means a breaking change (CLI/HTTP API/on-disk format), PATCH means
+anything else (fix or addition), no MAJOR bump until the interface is
+stable enough to commit to one. Releases are a manual `git tag` on
+`main` once a meaningful batch of issues has landed (not one per merged
+PR, so this doesn't become a release bottleneck) — see (#158). The tag
+turns that run's `## [Unreleased]` section below into the new version's
+own heading.
+
 ## [Unreleased]
 
 ### Added
