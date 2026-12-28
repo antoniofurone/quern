@@ -91,7 +91,7 @@ use crate::text::bpe::Bpe;
 use crate::gpu;
 use crate::hw;
 use crate::json;
-use crate::ops::{add_in_place, apply_rope, causal_gqa_attention, moe_topk, rmsnorm, silu};
+use crate::ops::{add_in_place, apply_rope, moe_topk, rmsnorm, silu};
 use crate::weights::safetensors::{ModelWeights, TensorView};
 use rayon::prelude::*;
 use std::fs;
@@ -170,10 +170,24 @@ pub struct Qwen3Model {
 
 /// Accumulated K/V for one layer: each entry is one position,
 /// (t_seen x kv_heads*head_dim) -- same shape as Qwen2's `LayerCache`.
-#[derive(Clone)]
+/// `gpu_cache` is `k`/`v`'s device-resident mirror (issue #153, see
+/// `gpu::GpuKvCache`'s own doc comment) -- lazily populated by
+/// `gpu::Matmul::causal_gqa_attention`, never constructed directly here.
 struct LayerCache {
     k: Vec<f32>,
     v: Vec<f32>,
+    gpu_cache: Option<gpu::GpuKvCache>,
+}
+
+/// A plain deep copy of `k`/`v`, same as the derived `Clone` this
+/// replaces -- `gpu_cache` is deliberately *not* cloned (device memory
+/// can't be cheaply deep-copied, and there is no need to: resetting it to
+/// `None` just means the next `causal_gqa_attention` call resyncs it
+/// fresh from `k`/`v`, the same path a GPU error already takes).
+impl Clone for LayerCache {
+    fn clone(&self) -> Self {
+        Self { k: self.k.clone(), v: self.v.clone(), gpu_cache: None }
+    }
 }
 
 /// `Clone` is a plain deep copy of every layer's `Vec<f32>`: used by the
@@ -469,7 +483,7 @@ impl Qwen3Model {
 
     /// Creates an empty KV cache, one entry per layer, for a new sequence.
     pub fn new_cache(&self) -> KvCache {
-        KvCache { layers: (0..self.cfg.layers).map(|_| LayerCache { k: Vec::new(), v: Vec::new() }).collect() }
+        KvCache { layers: (0..self.cfg.layers).map(|_| LayerCache { k: Vec::new(), v: Vec::new(), gpu_cache: None }).collect() }
     }
 
     /// One SwiGLU MLP (`silu(gate) * up`, then `down`) over `rows` rows of
@@ -848,7 +862,18 @@ impl Qwen3Model {
                     lc.k.extend_from_slice(k_item);
                     lc.v.extend_from_slice(&v_new[off * kv_dim..(off + tn) * kv_dim]);
 
-                    causal_gqa_attention(q_item, &lc.k, &lc.v, tn, heads, kv_heads, hd, item.start_pos)
+                    // Issue #153: each item owns its own `lc.gpu_cache`
+                    // (no shared mutable device state across concurrent
+                    // items), but under `--continuous-batching` with 2+
+                    // items this *does* call into the shared
+                    // `self.matmul`'s GPU attention kernel concurrently
+                    // from multiple rayon threads for the first time for a
+                    // custom (non-cuBLAS) kernel -- see `gpu.rs`'s own doc
+                    // comment and this project's `--max-concurrent`
+                    // convention (`serve/server.rs`) for why that's not a
+                    // new category of risk, just a first for this
+                    // particular kernel.
+                    self.matmul.causal_gqa_attention(q_item, &lc.k, &lc.v, &mut lc.gpu_cache, tn, heads, kv_heads, hd, item.start_pos)
                 })
                 .collect();
 

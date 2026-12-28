@@ -49,7 +49,7 @@ use crate::text::bpe::Bpe;
 use crate::gpu;
 use crate::hw;
 use crate::json;
-use crate::ops::{add_in_place, apply_rope, causal_gqa_attention, rmsnorm, silu, RopeScaling};
+use crate::ops::{add_in_place, apply_rope, rmsnorm, silu, RopeScaling};
 use crate::weights::safetensors::{ModelWeights, TensorView};
 use std::fs;
 
@@ -95,11 +95,24 @@ pub struct LlamaModel {
 
 /// Accumulated K/V for one layer: each entry is one position,
 /// (t_seen x kv_heads*head_dim) -- same shape as Gemma's/Qwen2's
-/// `LayerCache`.
-#[derive(Clone)]
+/// `LayerCache`. `gpu_cache` is `k`/`v`'s device-resident mirror (issue
+/// #153, see `gpu::GpuKvCache`'s own doc comment) -- lazily populated by
+/// `gpu::Matmul::causal_gqa_attention`, never constructed directly here.
 struct LayerCache {
     k: Vec<f32>,
     v: Vec<f32>,
+    gpu_cache: Option<gpu::GpuKvCache>,
+}
+
+/// A plain deep copy of `k`/`v`, same as the derived `Clone` this
+/// replaces -- `gpu_cache` is deliberately *not* cloned (device memory
+/// can't be cheaply deep-copied, and there is no need to: resetting it to
+/// `None` just means the next `causal_gqa_attention` call resyncs it
+/// fresh from `k`/`v`, the same path a GPU error already takes).
+impl Clone for LayerCache {
+    fn clone(&self) -> Self {
+        Self { k: self.k.clone(), v: self.v.clone(), gpu_cache: None }
+    }
 }
 
 /// `Clone` is a plain deep copy of every layer's `Vec<f32>` (the GPU-backed
@@ -266,7 +279,7 @@ impl LlamaModel {
 
     /// Creates an empty KV cache, one entry per layer, for a new sequence.
     pub fn new_cache(&self) -> KvCache {
-        KvCache { layers: (0..self.cfg.layers).map(|_| LayerCache { k: Vec::new(), v: Vec::new() }).collect() }
+        KvCache { layers: (0..self.cfg.layers).map(|_| LayerCache { k: Vec::new(), v: Vec::new(), gpu_cache: None }).collect() }
     }
 
     /// Runs the forward pass only on the new tokens `new_toks`, which start
@@ -305,7 +318,7 @@ impl LlamaModel {
             lc.k.extend_from_slice(&k_new);
             lc.v.extend_from_slice(&v_new);
 
-            let att = causal_gqa_attention(&q, &lc.k, &lc.v, tn, heads, kv_heads, hd, start_pos);
+            let att = self.matmul.causal_gqa_attention(&q, &lc.k, &lc.v, &mut lc.gpu_cache, tn, heads, kv_heads, hd, start_pos);
             let proj = self.matmul.matmul_wt_cached_bf16_or_f32(&att, &layer.o_w, &|| self.tensor_int8_quantized(&layer.o_w), &|| self.tensor_bf16_bits(&layer.o_w), &|| self.tensor(&layer.o_w), tn, q_dim, d);
             add_in_place(&mut x, &proj);
 
