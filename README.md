@@ -273,7 +273,7 @@ model weights — each tokenizer against known token ids, and each family's
 KV cache by checking that running the forward pass token-by-token gives the
 same logits as a single pass over the whole sequence:
 
-- GPT-2's two such tests need `models/distilgpt2` (see below).
+- GPT-2's three such tests need `models/distilgpt2` (see below).
 - Qwen2's two such tests need `models/Qwen2.5-0.5B`, ungated, same as
   `distilgpt2` — no token required, just a download.
 - Qwen3's three such tests need `models/Qwen3-0.6B`, ungated, same as
@@ -282,9 +282,12 @@ same logits as a single pass over the whole sequence:
   variants aren't covered by a real-weights test here).
 - Gemma's and Llama 3.2's tests need `models/gemma-2b`/`models/Llama-3.2-1B`,
   which are gated (require an HF account that has accepted the license, and
-  a token — see [Downloading a model](#downloading-a-model)) and skip
-  themselves with a message rather than failing if the folder isn't
-  present, since not every contributor will have gone through that.
+  a token — see [Downloading a model](#downloading-a-model)).
+
+Every one of these (GPT-2/Qwen2 included, since issue #158) skips itself
+with a message rather than failing if its model folder isn't present —
+CI (`.github/workflows/ci.yml`) doesn't download any of them, so this is
+what keeps `cargo test` green there without a network dependency.
 
 The seven `#[ignore]`d tests above (one `incremental_forward_matches_single_pass_forward`
 each for `arch/model.rs`/`arch/gemma.rs`/`arch/qwen2.rs`/`arch/llama.rs`, plus
