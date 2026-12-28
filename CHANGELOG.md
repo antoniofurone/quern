@@ -24,3 +24,15 @@ came before it; this changelog doesn't backfill that history.
   on every PR and push to `main` — Linux (default features, and a
   compile-only check with `--features gpu`) and Windows (default
   features only). (#158)
+
+### Changed
+
+- `README.md` and `examples/agents/README.md` rewritten to describe
+  current behavior rather than narrate how it was built — issue-number
+  citations and step-by-step bug-hunt history removed (still in `git
+  log`/closed issues), GPU-throughput figures pointed at
+  `docs/benchmarks/performance-summary.md` instead of inlined (it's
+  kept current in place; the README copy wasn't). A couple of
+  genuinely stale claims caught along the way: "HTTP API" described as
+  future work in two places where it already exists, and `--gpu`'s own
+  entry still describing its pre-attention-kernel throughput numbers.
