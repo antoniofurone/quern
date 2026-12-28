@@ -41,6 +41,11 @@ pub(crate) enum LoadedModel {
 /// The KV cache variant matching whichever `LoadedModel` variant created
 /// it. `LoadedModel::forward` matches the two together; mismatching them
 /// is a logic error in this file, not something a caller could trigger.
+/// `Clone` (a plain deep copy, see each family's own `KvCache` doc
+/// comment) is what lets `PrefixCache` hand out independent copies of a
+/// reused cache (issue #21) instead of sharing one mutably across
+/// requests.
+#[derive(Clone)]
 pub(crate) enum Cache {
     Gpt2(crate::arch::model::KvCache),
     Gemma(crate::arch::gemma::KvCache),
@@ -275,6 +280,116 @@ impl LoadedModel {
                 "model loaded"
             ),
         }
+    }
+}
+
+/// One prompt this process has already prefilled, kept by `PrefixCache`
+/// for a later request to reuse (see its own doc comment).
+struct PrefixEntry {
+    toks: Vec<usize>,
+    cache: Cache,
+    last_used: Instant,
+}
+
+/// Cross-request KV-cache reuse for a shared prompt prefix (issue #21):
+/// when a new request's prompt starts with the exact tokens of a prompt
+/// this process already prefilled, `lookup` hands back that earlier KV
+/// cache -- cloned, so the caller gets its own independent copy to
+/// extend (see `Cache`'s own doc comment on why cloning a plain
+/// `Vec<f32>`-backed cache is so much cheaper than recomputing it) --
+/// so `complete` only has to run the forward pass on the tokens past
+/// that point, not the whole prompt again. The common case this helps
+/// is an ordinary multi-turn chat: each new request resends the whole
+/// conversation so far (issue #60), and that whole prefix was already
+/// cached by the previous turn's own request.
+///
+/// Only ever stores state from this process's own prefills, taken right
+/// after the prompt is processed and before any token is generated from
+/// it (see `complete`'s call to `insert`) -- never a request's generated
+/// answer, whose retokenized form (if a caller feeds it back as the next
+/// turn's conversation history) is not guaranteed to match the literal
+/// token ids this process generated it as. That's never a correctness
+/// risk either way: a hit requires the stored tokens to match the new
+/// request's own tokens exactly (`lookup`), so anything that doesn't
+/// retokenize identically just misses -- falling back to the
+/// always-correct, always-available behavior of recomputing everything,
+/// never to a wrong answer.
+///
+/// Deliberately a plain in-process, in-memory LRU, not a shared store:
+/// `quern serve` scales horizontally by running more independent
+/// processes behind a load balancer, each with its own cache and no
+/// coordination between them (see `server.rs`). A request that lands on
+/// a process that hasn't seen its prefix before is just a miss, not a
+/// correctness issue -- so there is nothing to keep synchronized across
+/// processes, and no shared cache server to add as a dependency or a
+/// bottleneck. Sizing `capacity` (one entry per distinct prompt prefix
+/// this process has prefilled, each holding a full KV cache -- real
+/// additional RAM, same as an extra concurrent `KvCache` would cost, see
+/// `quern serve --help`'s note on `--max-concurrent`) is on whoever
+/// deploys this process, same as `--max-concurrent` already is.
+pub(crate) struct PrefixCache {
+    entries: std::sync::Mutex<Vec<PrefixEntry>>,
+    capacity: usize,
+}
+
+/// The index of the longest entry in `candidates` that is a *strict*
+/// prefix of `toks` (shorter than `toks`, every token equal) -- `None` if
+/// none qualifies. A free function, not a `PrefixCache` method, so it can
+/// be unit tested directly on plain token vectors, without a real `Cache`
+/// (which only a loaded model can create).
+fn longest_strict_prefix_match(candidates: &[&[usize]], toks: &[usize]) -> Option<usize> {
+    candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.len() < toks.len() && **c == &toks[..c.len()])
+        .max_by_key(|(_, c)| c.len())
+        .map(|(i, _)| i)
+}
+
+impl PrefixCache {
+    pub(crate) fn new(capacity: usize) -> PrefixCache {
+        PrefixCache { entries: std::sync::Mutex::new(Vec::new()), capacity }
+    }
+
+    /// The longest stored entry whose tokens are a *strict* prefix of
+    /// `toks` -- never the full length, since `complete` always needs at
+    /// least one fresh token to forward to get logits for sampling the
+    /// first generated token (a cache has no stored logits, only K/V).
+    /// Returns how many of `toks` that entry already covers, plus a
+    /// clone of its cache for the caller to extend; `None` when
+    /// `capacity` is 0 (prefix caching disabled) or nothing matches.
+    fn lookup(&self, toks: &[usize]) -> Option<(usize, Cache)> {
+        if self.capacity == 0 {
+            return None;
+        }
+        let mut entries = self.entries.lock().unwrap();
+        let candidates: Vec<&[usize]> = entries.iter().map(|e| e.toks.as_slice()).collect();
+        let i = longest_strict_prefix_match(&candidates, toks)?;
+        entries[i].last_used = Instant::now();
+        Some((entries[i].toks.len(), entries[i].cache.clone()))
+    }
+
+    /// Records `toks`'s cache state for a future request to reuse. A
+    /// no-op when `capacity` is 0, or when an entry for these exact
+    /// tokens already exists (same tokens -> the same deterministic
+    /// cache content, nothing to update but how recently it was used).
+    /// Evicts the least-recently-used entry first when already at
+    /// `capacity`.
+    fn insert(&self, toks: Vec<usize>, cache: Cache) {
+        if self.capacity == 0 {
+            return;
+        }
+        let mut entries = self.entries.lock().unwrap();
+        if let Some(e) = entries.iter_mut().find(|e| e.toks == toks) {
+            e.last_used = Instant::now();
+            return;
+        }
+        if entries.len() >= self.capacity {
+            if let Some((i, _)) = entries.iter().enumerate().min_by_key(|(_, e)| e.last_used) {
+                entries.remove(i);
+            }
+        }
+        entries.push(PrefixEntry { toks, cache, last_used: Instant::now() });
     }
 }
 
@@ -729,7 +844,7 @@ pub fn run(mut args: impl Iterator<Item = String>) {
 
     let stdout = std::io::stdout();
     let req = CompletionRequest { toks, stop_id, tool_stop_id, seed, max_new, sampling: &sampling, detect_tools: tools.is_some() };
-    complete(&model, req, None, |chunk| {
+    complete(&model, req, None, None, |chunk| {
         print!("{chunk}");
         stdout.lock().flush().ok();
     });
@@ -814,15 +929,35 @@ fn forward_step(model: &LoadedModel, batcher: Option<&Batcher>, toks: &[usize], 
 /// response is not streamed in this first version. `batcher` is `Some`
 /// only when `quern serve --continuous-batching` is running and `model`
 /// is a family `LoadedModel::forward_batch` actually batches (issue #64);
-/// the CLI always passes `None` (see `forward_step`).
-pub(crate) fn complete(model: &LoadedModel, req: CompletionRequest, batcher: Option<&Batcher>, mut on_text: impl FnMut(&str)) -> CompletionResult {
+/// the CLI always passes `None` (see `forward_step`). `prefix_cache` is
+/// `Some` only when the server has one configured (issue #21); the CLI
+/// always passes `None` -- there is only ever one request per process
+/// invocation there, so there is never a later request to reuse anything
+/// for.
+pub(crate) fn complete(
+    model: &LoadedModel,
+    req: CompletionRequest,
+    batcher: Option<&Batcher>,
+    prefix_cache: Option<&PrefixCache>,
+    mut on_text: impl FnMut(&str),
+) -> CompletionResult {
     let CompletionRequest { mut toks, stop_id, tool_stop_id, seed, max_new, sampling, detect_tools } = req;
     if toks.len() > model.ctx() {
         toks = toks[toks.len() - model.ctx()..].to_vec();
     }
     let start = toks.len(); // from here on these are generated tokens, not the prompt
     let mut rng = Rng::new(seed);
-    let mut cache = Some(model.new_cache());
+
+    // Issue #21: reuse an earlier prefill's KV cache when this prompt
+    // starts with its exact tokens, so only the tokens past that point
+    // (`prefix_hit_tokens..`) need a real forward pass below.
+    // `prefix_hit_tokens` is 0, and `cache` a fresh one, on a miss
+    // (including `prefix_cache` being `None`) -- `forward_step` below
+    // then runs on the whole prompt, exactly as before this issue.
+    let (prefix_hit_tokens, mut cache) = match prefix_cache.and_then(|pc| pc.lookup(&toks)) {
+        Some((hit_len, cached)) => (hit_len, Some(cached)),
+        None => (0, Some(model.new_cache())),
+    };
 
     // Seeded from the prompt, then updated as each token is generated: how
     // many times each token id has appeared in the sequence so far, for
@@ -837,9 +972,16 @@ pub(crate) fn complete(model: &LoadedModel, req: CompletionRequest, batcher: Opt
     // generated), never truncated, used only to decode the final text.
     let mut window = toks.clone();
     let prefill_start = Instant::now();
-    let mut logits = forward_step(model, batcher, &window, 0, &mut cache); // prefill
+    let mut logits = forward_step(model, batcher, &window[prefix_hit_tokens..], prefix_hit_tokens, &mut cache); // prefill (or its tail, on a prefix-cache hit)
     let prefill_ms = (prefill_start.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
-    let prefill_tokens = window.len();
+    let prefill_tokens = window.len() - prefix_hit_tokens;
+
+    // Right after the prompt is processed, before any token is generated
+    // from it: the one point `PrefixCache::insert`'s own doc comment
+    // promises is all this ever stores (see there for why).
+    if let Some(pc) = prefix_cache {
+        pc.insert(window.clone(), cache.as_ref().expect("cache is only ever None mid-call, never across calls").clone());
+    }
 
     // Autoregressive generation with a sliding KV cache: most steps run the
     // forward pass on just the token that was just generated, reusing the
@@ -904,6 +1046,7 @@ pub(crate) fn complete(model: &LoadedModel, req: CompletionRequest, batcher: Opt
     let decode_tokens = toks.len() - start;
     tracing::info!(
         prefill_tokens,
+        prefix_cache_hit_tokens = prefix_hit_tokens,
         prefill_ms,
         prefill_tokens_per_sec = ((prefill_tokens as f64 / (prefill_ms / 1000.0).max(1e-6)) * 100.0).round() / 100.0,
         decode_tokens,
@@ -935,6 +1078,44 @@ mod tests {
 
     fn default_params(temp: f32) -> SamplingParams {
         SamplingParams { temp, top_k: 0, top_p: 1.0, frequency_penalty: 0.0, presence_penalty: 0.0 }
+    }
+
+    // `longest_strict_prefix_match` is `PrefixCache::lookup`'s whole matching
+    // algorithm (issue #21), factored out so it's testable on plain token
+    // vectors without a real `Cache` (only a loaded model can create one).
+
+    #[test]
+    fn prefix_match_picks_the_longest_qualifying_candidate() {
+        let short: &[usize] = &[1, 2];
+        let long: &[usize] = &[1, 2, 3, 4];
+        let unrelated: &[usize] = &[9, 9];
+        let i = longest_strict_prefix_match(&[short, long, unrelated], &[1, 2, 3, 4, 5]).unwrap();
+        assert_eq!(i, 1, "expected the longer of the two real prefixes to win");
+    }
+
+    #[test]
+    fn prefix_match_rejects_a_candidate_equal_in_length_to_the_query() {
+        // `complete` always needs at least one fresh token to forward for
+        // logits -- a full-length match must never be returned.
+        let exact: &[usize] = &[1, 2, 3];
+        assert_eq!(longest_strict_prefix_match(&[exact], &[1, 2, 3]), None);
+    }
+
+    #[test]
+    fn prefix_match_rejects_a_candidate_longer_than_the_query() {
+        let longer: &[usize] = &[1, 2, 3, 4];
+        assert_eq!(longest_strict_prefix_match(&[longer], &[1, 2, 3]), None);
+    }
+
+    #[test]
+    fn prefix_match_rejects_a_candidate_that_diverges_partway_through() {
+        let diverges: &[usize] = &[1, 2, 9];
+        assert_eq!(longest_strict_prefix_match(&[diverges], &[1, 2, 3, 4]), None);
+    }
+
+    #[test]
+    fn prefix_match_on_no_candidates_is_none() {
+        assert_eq!(longest_strict_prefix_match(&[], &[1, 2, 3]), None);
     }
 
     /// Regression test for a real dispatch bug found by fetching
@@ -1121,5 +1302,48 @@ mod tests {
         let params = default_params(0.0);
         let mut rng = Rng::new(1);
         assert_eq!(sample(&logits, &params, &counts, &mut rng), 1);
+    }
+
+    /// Requires `models/distilgpt2` (see `scripts/fetch_hf_model.py`), same
+    /// as `model.rs`'s own `incremental_forward_matches_single_pass_forward`
+    /// (whose property this issue #21 feature relies on, extended here from
+    /// one-token steps to an arbitrary prefix/suffix split): a request whose
+    /// prompt extends one already recorded in a `PrefixCache` must produce
+    /// byte-for-byte the same generation as the same request against a cold
+    /// cache, same seed -- the whole point of reusing cached K/V instead of
+    /// recomputing it is that it changes nothing about the result.
+    ///
+    /// `#[ignore]`d by default along with every other family's equivalent
+    /// real-model test (see README's "Testing" section) -- run explicitly
+    /// via `cargo test -- --ignored --test-threads=1`.
+    #[test]
+    #[ignore = "loads a full real model -- run via `cargo test -- --ignored --test-threads=1`, see README's Testing section"]
+    fn prefix_cache_hit_matches_a_cold_cache_generation() {
+        let model = LoadedModel::load("models/distilgpt2", 100, false, false, gpu::DEFAULT_MAX_VRAM_PCT).unwrap();
+        let prefix_toks = model.encode("The quick brown fox jumps over");
+        let full_toks = model.encode("The quick brown fox jumps over the lazy dog, then");
+        assert!(prefix_toks.len() < full_toks.len(), "fixture prompts must actually share a strict prefix");
+        assert_eq!(full_toks[..prefix_toks.len()], prefix_toks[..], "fixture prompts must actually share a strict prefix");
+
+        let params = default_params(0.8);
+        let make_req = |toks: Vec<usize>| CompletionRequest { toks, stop_id: model.eos_token_id(), tool_stop_id: None, seed: 7, max_new: 8, sampling: &params, detect_tools: false };
+
+        // Cold run: primes the cache with `prefix_toks`'s prefill, as an
+        // ordinary earlier request would have.
+        let pc = PrefixCache::new(4);
+        let _ = complete(&model, make_req(prefix_toks), None, Some(&pc), |_| {});
+
+        // Warm run: `full_toks` starts with `prefix_toks`, so this should
+        // hit the entry just inserted above and skip forwarding those
+        // tokens again.
+        let warm = complete(&model, make_req(full_toks.clone()), None, Some(&pc), |_| {});
+
+        // Reference: the same request against a cache that was never
+        // primed (`None`) -- forces every token through a real forward
+        // pass, exactly as before this issue existed.
+        let cold = complete(&model, make_req(full_toks), None, None, |_| {});
+
+        assert_eq!(warm.text, cold.text);
+        assert_eq!(warm.finish_reason, cold.finish_reason);
     }
 }

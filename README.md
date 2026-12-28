@@ -809,9 +809,16 @@ this README isn't recommending it. Without it, measured directly on
 the same 3 requests with `--max-concurrent 3` all finished within ~10.9s
 wall-clock (each individually slower, ~10.7–10.9s, from sharing 2 threads
 three ways) — lower latency per request isn't the win here, *total*
-throughput under concurrent load is. Still no prefix/prompt caching across
-requests (issue #21) — a separate, later concern. No streaming response
-either (`generate::complete`'s per-chunk callback already supports it
+throughput under concurrent load is. `--prefix-cache-entries` (issue #21,
+default 16, `0` disables it) reuses an earlier request's KV cache when a
+new request's prompt starts with the exact same tokens — the common case
+being an ordinary multi-turn chat resending its whole history each call
+(issue #60), so only the newly added turns need a real forward pass. A
+plain per-process, in-memory LRU, not a shared store: see `quern serve
+--help` for why that's also what keeps it compatible with running `quern`
+as a horizontally-scaled, stateless-per-instance service (a request
+landing on an instance that hasn't seen its prefix before just misses,
+never a wrong answer). No streaming response either (`generate::complete`'s per-chunk callback already supports it
 internally; the HTTP layer doesn't expose it in this first version). A
 real multi-turn tool-execution loop — the model calls
 a tool, the caller runs it, the result is fed back as a new turn, a
@@ -939,9 +946,15 @@ same host-RAM weight cache in `weights/safetensors.rs` has an even cruder
 all-or-nothing caching scheme than the GPU one did, discovered while
 investigating this — split off into its own issue (#98), a
 deliberately larger, separate follow-up (it touches `get_f32_view`'s
-signature across all 5 model families), not yet started. What's still
-genuinely ahead:
-prefix/prompt caching across requests (issue #21). A scripted
+signature across all 5 model families), not yet started. Prefix/prompt
+caching across requests (issue #21) has also landed: `quern serve
+--prefix-cache-entries` keeps a per-process, in-memory LRU of recently
+prefilled prompts, keyed by their exact tokens, so a new request whose
+prompt starts with one of those only pays for a forward pass on the
+tokens past that point — verified byte-identical to a cold cache on a
+real model (see
+`generate::tests::prefix_cache_hit_matches_a_cold_cache_generation`,
+distilgpt2). What's still genuinely ahead: a scripted
 correctness/behavior test battery for qualifying any of this on real
 checkpoints and rented/company hardware, not just one-off manual runs, is
 tracked separately (issue #66; distinct from issue #42's throughput-only
