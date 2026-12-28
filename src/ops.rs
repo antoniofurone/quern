@@ -513,6 +513,27 @@ impl RopeScaling {
     }
 }
 
+/// Precomputes RoPE's per-dimension-pair frequency table (`head_dim/2`
+/// entries): `freq[k]` depends only on `k`/`theta`/`scaling`, never on
+/// `t`/`i`/`n_heads`, so [`apply_rope`]'s own loop below computes it once
+/// per call instead of redundantly on every `(i, h)` pair the way an
+/// inlined version does it. Also what `gpu::GpuMatmul::apply_rope`
+/// (issue #163) uploads once per call -- extracted here, not duplicated
+/// in CUDA, so the "llama3" smoothing formula ([`RopeScaling::adjust`])
+/// exists in exactly one place regardless of which path runs.
+pub(crate) fn rope_freqs(head_dim: usize, theta: f32, scaling: Option<&RopeScaling>) -> Vec<f32> {
+    let half = head_dim / 2;
+    (0..half)
+        .map(|k| {
+            let mut freq = theta.powf(-2.0 * k as f32 / head_dim as f32);
+            if let Some(s) = scaling {
+                freq = s.adjust(freq);
+            }
+            freq
+        })
+        .collect()
+}
+
 /// Applies rotary position embeddings (RoPE) in place to `x`, laid out as
 /// `t` positions x `n_heads` heads x `head_dim` (row-major, that order).
 /// Rotates each head's vector as `head_dim / 2` pairs `(i, i + head_dim/2)`
@@ -527,16 +548,13 @@ impl RopeScaling {
 /// position (Gemma/Qwen2 always pass `None`: plain RoPE, no rescaling).
 pub fn apply_rope(x: &mut [f32], t: usize, n_heads: usize, head_dim: usize, start_pos: usize, theta: f32, scaling: Option<&RopeScaling>) {
     let half = head_dim / 2;
+    let freqs = rope_freqs(head_dim, theta, scaling);
     for i in 0..t {
         let pos = (start_pos + i) as f32;
         for h in 0..n_heads {
             let base = (i * n_heads + h) * head_dim;
             for k in 0..half {
-                let mut freq = theta.powf(-2.0 * k as f32 / head_dim as f32);
-                if let Some(s) = scaling {
-                    freq = s.adjust(freq);
-                }
-                let (sin, cos) = (pos * freq).sin_cos();
+                let (sin, cos) = (pos * freqs[k]).sin_cos();
                 let x1 = x[base + k];
                 let x2 = x[base + k + half];
                 x[base + k] = x1 * cos - x2 * sin;

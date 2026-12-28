@@ -49,7 +49,7 @@ use crate::text::bpe::Bpe;
 use crate::gpu;
 use crate::hw;
 use crate::json;
-use crate::ops::{add_in_place, apply_rope, rmsnorm, silu, RopeScaling};
+use crate::ops::{add_in_place, silu, RopeScaling};
 use crate::weights::safetensors::{ModelWeights, TensorView};
 use std::fs;
 
@@ -307,14 +307,14 @@ impl LlamaModel {
         for (layer, lc) in self.layers.iter().zip(cache.layers.iter_mut()) {
             // Attention block (pre-norm + residual), no bias anywhere.
             let ln1_w = self.tensor(&layer.ln1_w);
-            let h = rmsnorm(&x, tn, d, &ln1_w, self.cfg.eps, false);
+            let h = self.matmul.rmsnorm(&x, tn, d, &ln1_w, self.cfg.eps, false);
 
             let mut q = self.matmul.matmul_wt_cached_bf16_or_f32(&h, &layer.q_w, &|| self.tensor_int8_quantized(&layer.q_w), &|| self.tensor_bf16_bits(&layer.q_w), &|| self.tensor(&layer.q_w), tn, d, q_dim);
             let mut k_new = self.matmul.matmul_wt_cached_bf16_or_f32(&h, &layer.k_w, &|| self.tensor_int8_quantized(&layer.k_w), &|| self.tensor_bf16_bits(&layer.k_w), &|| self.tensor(&layer.k_w), tn, d, kv_dim);
             let v_new = self.matmul.matmul_wt_cached_bf16_or_f32(&h, &layer.v_w, &|| self.tensor_int8_quantized(&layer.v_w), &|| self.tensor_bf16_bits(&layer.v_w), &|| self.tensor(&layer.v_w), tn, d, kv_dim);
 
-            apply_rope(&mut q, tn, heads, hd, start_pos, self.cfg.rope_theta, scaling);
-            apply_rope(&mut k_new, tn, kv_heads, hd, start_pos, self.cfg.rope_theta, scaling);
+            self.matmul.apply_rope(&mut q, tn, heads, hd, start_pos, self.cfg.rope_theta, scaling);
+            self.matmul.apply_rope(&mut k_new, tn, kv_heads, hd, start_pos, self.cfg.rope_theta, scaling);
             lc.k.extend_from_slice(&k_new);
             lc.v.extend_from_slice(&v_new);
 
@@ -324,7 +324,7 @@ impl LlamaModel {
 
             // MLP block (pre-norm + residual): SwiGLU, silu(gate) * up.
             let ln2_w = self.tensor(&layer.ln2_w);
-            let h = rmsnorm(&x, tn, d, &ln2_w, self.cfg.eps, false);
+            let h = self.matmul.rmsnorm(&x, tn, d, &ln2_w, self.cfg.eps, false);
             let mut gate = self.matmul.matmul_wt_cached_bf16_or_f32(&h, &layer.gate_w, &|| self.tensor_int8_quantized(&layer.gate_w), &|| self.tensor_bf16_bits(&layer.gate_w), &|| self.tensor(&layer.gate_w), tn, d, ff);
             for e in gate.iter_mut() {
                 *e = silu(*e);
@@ -336,7 +336,7 @@ impl LlamaModel {
         }
 
         let norm_w = self.tensor("model.norm.weight");
-        let x = rmsnorm(&x, tn, d, &norm_w, self.cfg.eps, false);
+        let x = self.matmul.rmsnorm(&x, tn, d, &norm_w, self.cfg.eps, false);
         let last = &x[(tn - 1) * d..tn * d];
         // Output head = transposed embedding (weight tying), routed
         // through the same GPU-capable matmul as every other weight in
