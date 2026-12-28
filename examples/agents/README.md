@@ -496,9 +496,105 @@ produced the same 3/5 pass/fail pattern on the same model, confirming
 `agent_battery_scenarios.py`'s shared scoring is consistent across
 frameworks. Not a substitute for the real GPU qualification against
 `Qwen3-30B-A3B` this issue actually asks for -- see
-`docs/benchmarks/` for that result once run (this project's own
-convention is to qualify on real RunPod hardware, not local-machine
-timing, for anything that goes in that directory).
+`docs/benchmarks/coding-agent-battery-qwen3-30b-a3b.md` for that result
+(this project's own convention is to qualify on real RunPod hardware,
+not local-machine timing, for anything that goes in that directory):
+**4/5 passed on both frameworks**, identical pattern, the one failure
+(`file_edit`) a real model-quality gap, not a wiring problem.
+
+## More complex agent examples (issue #140)
+
+Issue #140 names three gaps beyond #141's five scenarios above:
+parallel/concurrent tool calls, sub-agent delegation, and a
+longer-horizon task. Its own issue body says it depends on #134
+(`gpt-oss-20b`) landing first, reasoning that a model purpose-built for
+agentic use is the natural one to exercise these against -- but #134 is
+still open, so this applies #141's own reasoning (check an
+already-supported model before waiting on a new architecture) to these
+three gaps too, instead of waiting.
+
+**Two more battery scenarios**, added to `agent_battery_scenarios.py`
+alongside #141's original five (seven total now, still shared unmodified
+by both frameworks' runner scripts):
+
+| Scenario | What it checks |
+|---|---|
+| `parallel_tool_calls` | two *independent* tool calls (reading two unrelated files, neither depending on the other) that could be issued in a single turn -- correctness only needs both facts in the final answer; whether they were actually issued together is a separate, non-gating diagnostic (see below) |
+| `longer_horizon_report` | read two files, then write a third combining a fact from each ("research and summarize") -- more tool-call rounds than any #141 scenario needs |
+
+**Parallel-call instrumentation**: both battery scripts now also return
+`call_rounds` (the size of the tool-call round each call in `calls` came
+from) and `parallel_calls_observed` (whether any round had more than one
+call), printed as `[parallel tool calls observed]` next to a scenario's
+result when true. The LangChain script gets this directly from
+`len(resp.tool_calls)` per iteration of its own bounded loop; the ADK
+script gets it from each `Event`'s own `get_function_calls()` -- the raw
+list of calls the model requested in that turn, before execution --
+since `InMemoryRunner` doesn't expose round boundaries any other way.
+This is deliberately a measurement, not a pass/fail gate: issue #140
+itself frames parallel calls as "if the chosen model/framework
+combination supports it," not a requirement.
+
+```sh
+quern serve --model-dir models/Qwen3-30B-A3B --port 8100 --gpu --quantize
+
+# in another terminal -- same commands as the #141 battery above, now
+# running all seven scenarios
+python examples/agents/lc/langchain_coding_agent_battery.py --out /tmp/lc_report.json
+GOOGLE_API_KEY=unused python examples/agents/adk/google_adk_coding_agent_battery.py --out /tmp/adk_report.json
+```
+
+**Sub-agent delegation**, deliberately *not* folded into the shared
+battery above: it needs a second LLM call wired in a framework-specific
+way, so it can't be expressed as one of `agent_battery_scenarios.py`'s
+framework-agnostic tool functions. Both scripts ask a root agent to
+delegate "what is 48219 / 3?" to a specialist that can compute it -- the
+root has no `compute` tool of its own, so a correct final answer
+(`16073`) is only reachable via real delegation:
+
+- **`lc/langchain_sub_agent_delegation.py`**: hand-rolled, since this
+  project's LangChain examples have no multi-agent dependency
+  (LangGraph) installed -- issue #140's own body explicitly leaves that
+  choice open ("Doesn't commit to... whether LangGraph gets added as a
+  new dependency"). `delegate_to_specialist` is a tool whose
+  implementation is itself a second, independent `ChatOpenAI` with its
+  own `compute` tool and its own bounded loop, same shape as this file's
+  own coding-agent battery runner.
+- **`adk/google_adk_sub_agent_delegation.py`**: ADK's **native**
+  multi-agent support instead -- confirmed in the installed
+  `google-adk==2.17.1`: an `LlmAgent` with `mode="single_turn"`,
+  attached to a parent via `sub_agents=[...]`, is automatically exposed
+  as a tool the parent can call (`AgentTool`'s own docstring recommends
+  this over wrapping it directly for exactly this case). The parent
+  never sees the sub-agent's own tool calls or reasoning, only its final
+  answer.
+
+```sh
+quern serve --model-dir models/Qwen3-30B-A3B --port 8100 --gpu --quantize
+
+python examples/agents/lc/langchain_sub_agent_delegation.py
+GOOGLE_API_KEY=unused python examples/agents/adk/google_adk_sub_agent_delegation.py
+```
+
+**A real bug found and fixed while testing the ADK script locally**: its
+first run printed the specialist's answer twice.
+`InMemoryRunner`'s event stream surfaces both the sub-agent's own answer
+text and the root's (here, identical) final text, so appending every
+event's text -- what the coding-agent battery script above already does
+safely, since it has no sub-agent -- double-prints the number here.
+Fixed by filtering on `event.author == root.name`; confirmed by
+re-running locally before this was ever tried against real GPU hardware.
+
+Validated locally first, same convention as the #141 battery above
+(`Qwen2.5-0.5B-Instruct`, CPU): both new battery scenarios ran without
+errors (3/7 total passed on this small model, same framework-consistent
+pattern as #141's own local check), and both delegation scripts passed
+on their first real run. Real GPU qualification against `Qwen3-30B-A3B`:
+see `docs/benchmarks/agent-examples-multi-step-qwen3-30b-a3b.md` --
+**6/7 (LangChain) and 5/7 (ADK)** on the battery (parallel calls were
+never actually issued together by either framework; ADK additionally
+hallucinated a wrong answer on that scenario instead of reading the file
+it needed), **delegation passed on both frameworks**.
 
 ## Automated qualification: local vs. remote (issue #128)
 

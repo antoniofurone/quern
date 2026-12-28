@@ -334,6 +334,27 @@ are each one question's full story.
   every layer touches 101-124 of 128 experts across just 8 prompts).
   **Recommendation: close #161 as "measured, not worth it"** rather
   than writing the eviction-policy code.
+- [`coding-agent-battery-qwen3-30b-a3b.md`](coding-agent-battery-qwen3-30b-a3b.md) — issue #141's
+  prerequisite check ahead of #134 (a brand-new architecture,
+  `gpt-oss-20b`, meant specifically to help coding/dev agents): is a
+  model this project *already* supports well actually good at being one?
+  Five scenarios (file edit, a dependent multi-tool call, a tool-call
+  error, long context, completion signal), run against real hardware.
+  **4/5 passed on both LangChain and ADK**, identical pattern on both
+  frameworks — the one failure, `file_edit`, is a real model-quality gap
+  (describes the edit correctly, never calls `write_file`), not a wiring
+  problem.
+- [`agent-examples-multi-step-qwen3-30b-a3b.md`](agent-examples-multi-step-qwen3-30b-a3b.md) — issue #140's
+  three remaining gaps beyond #141's five: parallel/concurrent tool
+  calls, sub-agent delegation, and a longer-horizon
+  "research-and-summarize" task — checked against the same
+  already-supported model rather than waiting on #134. **6/7 (LangChain)
+  and 5/7 (ADK)** on the extended seven-scenario battery (reproduces
+  #141's own `file_edit` failure again; `parallel_tool_calls` passed on
+  LangChain but failed on ADK, which hallucinated a wrong answer instead
+  of reading the needed file); **real sub-agent delegation passed on
+  both frameworks** (LangChain hand-rolled, ADK's native
+  `mode="single_turn"`).
 - [`raw/`](raw/) — the unedited log output `run_gpu_qualification.sh` downloads
   from each run, one file per run, timestamped and tagged by provider in
   the name (`-runpod-`, or `-gcp-`/untagged for the two kept for future

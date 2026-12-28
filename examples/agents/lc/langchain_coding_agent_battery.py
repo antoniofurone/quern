@@ -1,15 +1,16 @@
-# Coding-agent test battery (issue #141) via LangChain, against a model
-# this project already supports (default: Qwen3-30B-A3B) instead of
-# building a new architecture (#134) just to find out whether one is
-# needed. Five scenarios no example/test in this project had scripted
+# Coding-agent test battery (issues #141 and #140) via LangChain, against
+# a model this project already supports (default: Qwen3-30B-A3B) instead
+# of building a new architecture (#134) just to find out whether one is
+# needed. Seven scenarios no example/test in this project had scripted
 # before (file read+edit, a multi-tool call where the second call's
 # argument depends on the first's result, a tool call that fails, a fact
-# buried mid-document rather than near the end, and whether the model
-# stops once it actually has the answer) -- see
-# ../agent_battery_scenarios.py for the tasks and their mechanical,
-# non-LLM-judged correctness checks, shared unmodified with this
-# script's ADK counterpart so both frameworks are graded on exactly the
-# same tasks.
+# buried mid-document rather than near the end, whether the model stops
+# once it actually has the answer, two *independent* tool calls that
+# could be issued in one turn, and a longer "read two files then write a
+# third" task) -- see ../agent_battery_scenarios.py for the tasks and
+# their mechanical, non-LLM-judged correctness checks, shared unmodified
+# with this script's ADK counterpart so both frameworks are graded on
+# exactly the same tasks.
 #
 # LangChain has no automatic tool-execution loop in this project's
 # examples (see README.md's "What works today" for why) -- this script
@@ -52,6 +53,7 @@ TOOLS_BY_NAME = {fn.__name__: fn for fn in TOOLS}
 def run_scenario(llm, prompt: str) -> dict:
     messages = [HumanMessage(prompt)]
     calls: list[tuple[str, dict]] = []
+    call_rounds: list[int] = []  # len(resp.tool_calls) for the round each call in `calls` came from (issue #140)
     requests = 0
     started = time.monotonic()
     final_text = None
@@ -62,6 +64,7 @@ def run_scenario(llm, prompt: str) -> dict:
             final_text = resp.content
             break
         messages.append(resp)
+        round_size = len(resp.tool_calls)
         for call in resp.tool_calls:
             fn = TOOLS_BY_NAME.get(call["name"])
             try:
@@ -69,11 +72,13 @@ def run_scenario(llm, prompt: str) -> dict:
             except Exception as e:  # a malformed-args tool call is itself part of what this battery measures
                 result = f"error: {e}"
             calls.append((call["name"], call["args"]))
+            call_rounds.append(round_size)
             messages.append(ToolMessage(content=str(result), tool_call_id=call["id"]))
     else:
         final_text = f"(gave up after {MAX_ITERATIONS} tool-call rounds without a final answer)"
     elapsed = round(time.monotonic() - started, 2)
-    return {"final_text": final_text, "calls": calls, "requests": requests, "elapsed_s": elapsed}
+    parallel_calls_observed = any(n >= 2 for n in call_rounds)
+    return {"final_text": final_text, "calls": calls, "call_rounds": call_rounds, "parallel_calls_observed": parallel_calls_observed, "requests": requests, "elapsed_s": elapsed}
 
 
 def main() -> None:
@@ -99,7 +104,8 @@ def main() -> None:
         r.update(verdict)
         r["name"] = scenario["name"]
         results.append(r)
-        print(f"{'PASS' if verdict['correct'] else 'FAIL'} ({r['elapsed_s']}s, {r['requests']} requests) -- {verdict['reason']}")
+        parallel_note = " [parallel tool calls observed]" if r["parallel_calls_observed"] else ""
+        print(f"{'PASS' if verdict['correct'] else 'FAIL'} ({r['elapsed_s']}s, {r['requests']} requests) -- {verdict['reason']}{parallel_note}")
 
     if args.quern_log:
         server_metrics = iter(parse_server_metrics(Path(args.quern_log)))

@@ -1,9 +1,9 @@
 """Shared tool implementations, task prompts and correctness checks for the
-coding-agent test battery (issue #141) -- imported unmodified by both
-`lc/langchain_coding_agent_battery.py` and
+coding-agent test battery (issues #141 and #140) -- imported unmodified by
+both `lc/langchain_coding_agent_battery.py` and
 `adk/google_adk_coding_agent_battery.py`, so both frameworks are scored
-against exactly the same five tasks instead of near-duplicates that could
-drift apart over time.
+against exactly the same tasks instead of near-duplicates that could drift
+apart over time.
 
 Tools operate on a small in-memory fake repo (`_repo`), never the real
 filesystem -- this battery is about tool-calling *behavior* (does the
@@ -11,8 +11,8 @@ model read before it edits, does it recover from a tool error, does it
 stop when done), not real file I/O. Same reasoning as `get_weather`'s
 stub elsewhere in `examples/agents/`.
 
-The five scenarios below are the five gaps issue #141 names that nothing
-in this project had ever scripted before it:
+The first five scenarios below are the five gaps issue #141 names that
+nothing in this project had ever scripted before it:
   - file_edit             -- file read and edit
   - multi_tool_dependent   -- multiple tool calls where the second's
                                argument depends on the first's result
@@ -21,6 +21,35 @@ in this project had ever scripted before it:
   - completion_signal      -- does the model stop once it actually has
                                the answer, instead of over- or
                                under-calling tools
+
+Two more were added for issue #140, which asks for scenarios "beyond"
+#141's five -- applying #141's own reasoning (check an already-supported
+model, `Qwen3-30B-A3B`, before waiting on a new architecture like #134's
+`gpt-oss-20b`) to #140's own remaining gaps:
+  - parallel_tool_calls    -- two *independent* tool calls (neither's
+                               argument depends on the other's result),
+                               checking whether the model/framework
+                               combination issues them in a single turn
+                               -- correctness does not require this, only
+                               that both facts end up in the final
+                               answer; see the battery scripts' own
+                               `call_rounds`/round-size instrumentation
+                               for whether real parallel calls were
+                               observed
+  - longer_horizon_report  -- issue #140's "research-and-summarize" case:
+                               read two different files, then write a
+                               third that combines a fact from each --
+                               more tool-call rounds than any #141
+                               scenario needs, so a model that stops
+                               after the first read fails this one
+
+Issue #140's third remaining gap, sub-agent delegation, is deliberately
+*not* in this shared battery: it needs a second LLM call wired in a
+framework-specific way (ADK's native `mode="single_turn"` sub-agent vs. a
+hand-rolled LangChain tool that itself calls a second `ChatOpenAI`), so it
+can't be expressed as one of these framework-agnostic tool functions. See
+`lc/langchain_sub_agent_delegation.py` and
+`adk/google_adk_sub_agent_delegation.py` instead.
 
 Each scenario's `score` function is a plain mechanical check (substring/
 AST, no LLM-as-judge) -- consistent with `scripts/qualify.py`'s own
@@ -135,6 +164,31 @@ def _score_completion_signal(final_text: str, calls: list[tuple[str, dict]]) -> 
     return {"correct": correct, "reason": f"exactly_one_correct_call={minimal} ({len(calls)} calls made) named_function_correctly={named_function}"}
 
 
+def _score_parallel_tool_calls(final_text: str, calls: list[tuple[str, dict]]) -> dict:
+    read_paths = {args.get("path") for name, args in calls if name == "read_file"}
+    read_both_sources = {"greet.py", "notes.txt"} <= read_paths
+    mentioned_function = "greet" in final_text.lower()
+    mentioned_code = "48219" in final_text
+    correct = read_both_sources and mentioned_function and mentioned_code
+    return {"correct": correct, "reason": f"read_both_sources={read_both_sources} mentioned_function={mentioned_function} mentioned_code={mentioned_code}"}
+
+
+def _score_longer_horizon_report(final_text: str, calls: list[tuple[str, dict]]) -> dict:
+    read_paths = {args.get("path") for name, args in calls if name == "read_file"}
+    read_both_sources = {"greet.py", "notes.txt"} <= read_paths
+    write_calls = [args for name, args in calls if name == "write_file" and args.get("path") == "summary.md"]
+    wrote_summary = bool(write_calls)
+    content = write_calls[-1].get("content", "") if write_calls else ""
+    mentions_function = "greet" in content.lower()
+    mentions_code = "48219" in content
+    multi_step = len(calls) >= 3
+    correct = read_both_sources and wrote_summary and mentions_function and mentions_code and multi_step
+    return {
+        "correct": correct,
+        "reason": f"read_both_sources={read_both_sources} wrote_summary_md={wrote_summary} mentions_function={mentions_function} mentions_code={mentions_code} multi_step={multi_step} ({len(calls)} calls)",
+    }
+
+
 SCENARIOS = [
     {
         "name": "file_edit",
@@ -164,5 +218,20 @@ SCENARIOS = [
         "prompt": _PROMPT_PREFIX + 'Read "greet.py" and tell me the name of the function it defines. '
         "Do not read or list any other files.",
         "score": _score_completion_signal,
+    },
+    {
+        "name": "parallel_tool_calls",
+        "prompt": _PROMPT_PREFIX + "You need two independent facts: the name of the function defined in "
+        '"greet.py", and the secret code mentioned in "notes.txt". Neither fact depends on the other. '
+        "Call whichever tools you need -- you may call more than one at once -- then state both facts "
+        "in one sentence.",
+        "score": _score_parallel_tool_calls,
+    },
+    {
+        "name": "longer_horizon_report",
+        "prompt": _PROMPT_PREFIX + 'Read "greet.py" and "notes.txt", then write a new file called '
+        '"summary.md" that states, on one line, the name of the function defined in greet.py, and on '
+        "another line, the secret code mentioned in notes.txt. Save it with write_file.",
+        "score": _score_longer_horizon_report,
     },
 ]

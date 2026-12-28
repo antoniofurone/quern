@@ -63,6 +63,14 @@ runpodctl ssh add-key --key-file "${KEY_FILE}.pub" >/dev/null
 echo "SSH key registered with the RunPod account: $KEY_NAME" >&2
 
 echo "== Creating pod: GPU=$GPU_ID, image=$IMAGE, cloud=$CLOUD_TYPE ==" >&2
+# `set -e` would otherwise exit this script on a failing `pod create`
+# *before* the `echo` below ever ran -- a real pod-create error (e.g. a
+# transient "no instances available" capacity blip, hit for real during
+# issue #140's qualification run) was silently swallowed this way,
+# printing nothing past the line above. Disabled around just this one
+# command so its output always gets printed, success or failure, then
+# checked explicitly.
+set +e
 CREATE_OUTPUT=$(runpodctl pod create \
   --name "$POD_NAME" \
   --gpu-id "$GPU_ID" \
@@ -71,7 +79,13 @@ CREATE_OUTPUT=$(runpodctl pod create \
   --ports "22/tcp" \
   --container-disk-in-gb "$CONTAINER_DISK_GB" \
   --wait --wait-for ssh --wait-timeout "$WAIT_TIMEOUT" 2>&1)
+CREATE_STATUS=$?
+set -e
 echo "$CREATE_OUTPUT" >&2
+if [[ $CREATE_STATUS -ne 0 ]]; then
+  echo "runpodctl pod create failed (exit $CREATE_STATUS) -- see its output above for the real error (e.g. retry on a transient capacity error)." >&2
+  exit 1
+fi
 
 # `pod create`'s own stdout mixes human progress lines ("waiting for
 # ssh on pod ...") with a final JSON object -- extracted by finding the
