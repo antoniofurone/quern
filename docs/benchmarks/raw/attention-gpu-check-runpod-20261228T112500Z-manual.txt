@@ -1,0 +1,87 @@
+== 2026-12-28, RunPod RTX 4090, Secure Cloud, pod p8du375f2fo6jl ==
+== Manual continuation of the automated run (see
+   attention-gpu-check-runpod-20261228T111107Z.txt for that run's full
+   setup/clone/build log) -- the automated script's first version
+   aborted before this point because it (wrongly) gated on the whole
+   `cargo test --release --features gpu gpu::` suite, which includes
+   two unrelated pre-existing flaky tests. Both branches were already
+   built release+--features gpu on this same pod by that point, so the
+   rest of this ran directly against those binaries instead of
+   reprovisioning. ==
+
+== cargo test --release --features gpu gpu::tests::causal_gqa_attention_matches_cpu_on_random_input ==
+(first attempt, before the fix below)
+thread 'gpu::tests::causal_gqa_attention_matches_cpu_on_random_input' (1390) panicked at src/gpu.rs:2130:22:
+attention kernel should succeed on a real device: "causal GQA attention GPU kernel unavailable (nvrtc)"
+
+Root cause (isolated by temporarily eprintln-ing the swallowed nvrtc
+error): nvrtc compile failed: CompileError { nvrtc: NvrtcError(NVRTC_ERROR_COMPILATION), options: [], log: "default_program(26): error: identifier \"INFINITY\" is undefined\n      float m = -INFINITY;\n                 ^\n\n1 error detected in the compilation of \"default_program\".\n" }
+
+Fixed (commit b7bb6f3): -INFINITY -> -3.402823466e38f (-FLT_MAX), since
+nvrtc's default headerless compile has no <cfloat>/<math_constants.h>.
+
+(after the fix)
+test gpu::tests::causal_gqa_attention_matches_cpu_on_random_input ... ok
+
+Also observed, same pod, unrelated to this change, reproduced with
+--test-threads=1 too (not a scheduling race):
+thread 'gpu::tests::f32_and_bf16_weight_caches_share_one_live_vram_budget' panicked:
+  left: 19833815040
+ right: 19833815065
+thread 'gpu::tests::f32_bf16_and_int8_weight_caches_share_one_live_vram_budget' panicked:
+  left: 19833815072
+ right: 19833815081
+
+== Decode throughput comparison: main vs issue-153-gpu-attention, both --gpu ==
+Model: Qwen3-0.6B. Prompt: "The quick brown fox jumps over the lazy dog,
+and then runs away quickly into the forest. " x40 (761 prefill tokens).
+--seed 42 --temp 0 --max 32.
+
+-- base (main @ ead15ba, CPU attention even under --gpu) --
+$ time (QUERN_LOG_FORMAT=json ~/quern-base/target/release/quern --model-dir ~/models/Qwen3-0.6B --seed 42 --temp 0 --max 32 --gpu "$(cat ~/short_prompt.txt)" >/tmp/base2.out 2>/tmp/base2.log)
+real	0m57.814s
+user	0m52.595s
+sys	0m6.185s
+exit=0
+{"timestamp":"2026-12-28T11:32:39.944526Z","level":"INFO","fields":{"message":"generation complete","prefill_tokens":761,"prefix_cache_hit_tokens":0,"prefill_ms":47705.47,"prefill_tokens_per_sec":15.95,"decode_tokens":32,"decode_ms":4682.48,"decode_tokens_per_sec":6.83,"context_len":792,"finish_reason":"length"},"target":"quern::generate"}
+
+-- new (issue-153-gpu-attention @ b7bb6f3, GPU attention kernel) --
+$ time (QUERN_LOG_FORMAT=json ~/quern-new/target/release/quern --model-dir ~/models/Qwen3-0.6B --seed 42 --temp 0 --max 32 --gpu "$(cat ~/short_prompt.txt)" >/tmp/new2.out 2>/tmp/new2.log)
+real	0m9.061s
+user	0m4.056s
+sys	0m5.880s
+exit=0
+{"timestamp":"2026-12-28T11:32:49.028062Z","level":"INFO","fields":{"message":"generation complete","prefill_tokens":761,"prefix_cache_hit_tokens":0,"prefill_ms":2564.55,"prefill_tokens_per_sec":296.74,"decode_tokens":32,"decode_ms":1047.3,"decode_tokens_per_sec":30.55,"context_len":792,"finish_reason":"length"},"target":"quern::generate"}
+
+Summary:
+  prefill tok/s: 15.95 -> 296.74  (~18.6x)
+  decode tok/s:   6.83 ->  30.55  (~4.5x)
+  wall time:     57.8s ->   9.1s  (~6.3x)
+
+Note: an earlier attempt at this comparison used a 300-repeat (~6000
+prefill token) prompt and had to be killed by hand -- `main`'s CPU
+attention path (ops::causal_gqa_attention, no rayon parallelism, see
+qwen3.rs's own comment on this) is single-threaded and O(context^2),
+and didn't finish in any reasonable time at that length. 40 repeats
+(~760 tokens) is long enough to show the point without the baseline's
+own slowness becoming the thing being measured.
+
+== Continuous-batching smoke check (issue-153-gpu-attention, Qwen3, --gpu --continuous-batching --max-concurrent 4) ==
+quern serve started, healthy after 6s. Two concurrent POST
+/v1/chat/completions ("Count from 1 to 20.", "Name three colors.",
+max_tokens=40 each), fired together:
+
+c1 exit=0
+c2 exit=0
+--- c1 ---
+{"choices":[{"finish_reason":"length","index":0,"message":{"role":"assistant","content":"<think>\nOkay, so I need to count from 1 to 20. Let me think about how to approach this. I remember that counting in sequence means adding 1 each time. So"}}],"usage":{"prompt_tokens":17,"completion_tokens":40,"total_tokens":57},"created":1798457590,"object":"chat.completion","model":"Qwen3-0.6B","id":"chatcmpl-0"}
+--- c2 ---
+{"choices":[{"finish_reason":"length","message":{"role":"assistant","content":"<think>\nOkay, the user is asking to name three colors. Let me think. The first color is red. Then blue is a common color associated with industries or emotions. There's also green,"},"index":0}],"usage":{"total_tokens":52,"completion_tokens":40,"prompt_tokens":12},"object":"chat.completion","id":"chatcmpl-1","created":1798457590,"model":"Qwen3-0.6B"}
+
+Both completed cleanly, no crash, no hang, coherent (if truncated at
+max_tokens=40, mid-thinking) output from both -- confirms the new
+concurrent custom-kernel-launch path (qwen3.rs's forward_batch,
+par_iter_mut across >=2 batched items) is stable on real hardware, not
+just type-checked.
+
+Pod torn down immediately after this session via cloud/runpod/teardown.sh.

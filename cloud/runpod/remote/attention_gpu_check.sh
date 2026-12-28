@@ -29,7 +29,17 @@ BASE_BRANCH="${1:?usage: attention_gpu_check.sh <base-branch> <new-branch>}"
 NEW_BRANCH="${2:?usage: attention_gpu_check.sh <base-branch> <new-branch>}"
 RESULT_FILE="$HOME/quern-attention-gpu-result.txt"
 MODEL_DIR="$HOME/models/Qwen3-0.6B"
-LONG_PROMPT_REPEATS=300
+# 40 repeats -> ~760 prefill tokens on Qwen3-0.6B (confirmed directly,
+# RunPod, 2026-12-28). *Not* 300+ as an earlier version of this script
+# tried: `ops::causal_gqa_attention` (the CPU path, what `$BASE_BRANCH`
+# still runs under `--gpu`) has no rayon parallelism at all (see
+# `qwen3.rs`'s own comment on this -- only `matmul`/`matmul_wt` do), so
+# it runs on a single core; at ~6000 prefill tokens that single-threaded
+# O(context^2) loop didn't finish in any reasonable time and had to be
+# killed by hand. 40 repeats is still long enough to show the point
+# (attention cost grows with context) without burning pod-minutes on
+# the baseline`s own slowness being the thing measured.
+LONG_PROMPT_REPEATS=40
 
 {
   echo "== $(date -u +%FT%TZ) =="
@@ -72,10 +82,26 @@ if [[ "$FETCH_EXIT" -ne 0 ]]; then
   exit "$FETCH_EXIT"
 fi
 
-echo "== cargo test --release --features gpu gpu:: (on \$NEW_BRANCH) ==" | tee -a "$RESULT_FILE"
+echo "== cargo test --release --features gpu gpu::causal_gqa_attention (on \$NEW_BRANCH, this issue's own correctness gate) ==" | tee -a "$RESULT_FILE"
+set +e
+cargo test --release --features gpu gpu::tests::causal_gqa_attention -- --nocapture 2>&1 | tee -a "$RESULT_FILE"
+TEST_EXIT=${PIPESTATUS[0]}
+set -e
+
+# The *whole* gpu:: suite too, but informational only, never gating this
+# script's own exit code: f32_and_bf16_weight_caches_share_one_live_vram_budget
+# and f32_bf16_and_int8_weight_caches_share_one_live_vram_budget (both
+# pre-existing, unrelated to attention) were found flaky on real
+# hardware during this issue's own qualification (RunPod, 2026-12-28) --
+# two mem_get_info() calls milliseconds apart disagreeing by a handful
+# of bytes on free VRAM, reproduced with --test-threads=1 too, so not a
+# scheduling race this script could fix by serializing. Logged here so a
+# real regression elsewhere in gpu:: is still visible, without blocking
+# the decode comparison and continuous-batching check below over a
+# flake neither of them has anything to do with.
+echo "== cargo test --release --features gpu gpu:: (informational only, see comment above -- not gating) ==" | tee -a "$RESULT_FILE"
 set +e
 cargo test --release --features gpu gpu:: -- --nocapture 2>&1 | tee -a "$RESULT_FILE"
-TEST_EXIT=${PIPESTATUS[0]}
 set -e
 
 echo "== cargo build --release --features gpu (\$NEW_BRANCH) ==" | tee -a "$RESULT_FILE"
