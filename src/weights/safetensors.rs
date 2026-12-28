@@ -293,7 +293,7 @@ impl SafeTensors {
                     let f32s = unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const f32, slice.len() / 4) };
                     Ok(TensorView::Borrowed(f32s))
                 } else {
-                    Ok(TensorView::Owned(slice.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()))
+                    Ok(TensorView::Owned(slice.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect()))
                 }
             }
             "BF16" => {
@@ -307,7 +307,7 @@ impl SafeTensors {
                 // never be viewed in place as four-byte ones, so this is
                 // always a decode into an owned Vec, never zero-copy.
                 Ok(TensorView::Owned(
-                    slice.chunks_exact(2).map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16)).collect(),
+                    slice.as_chunks::<2>().0.iter().map(|c| f32::from_bits((u16::from_le_bytes(*c) as u32) << 16)).collect(),
                 ))
             }
             other => Err(format!("tensore '{name}' ha dtype {other}, atteso F32 o BF16")),

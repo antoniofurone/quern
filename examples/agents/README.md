@@ -33,6 +33,35 @@ Both model dirs need a real `chat_template` published (an instruct/chat
 repo, not a base one) -- `quern serve` refuses to start otherwise. See the
 top-level README's "Generating text" section for how to download one.
 
+## Windows
+
+Not covered by CI (these need a downloaded model and a running `quern
+serve`, not something to automate on every PR -- see the top-level
+README's "Testing" section) -- just the local equivalents of the Linux/
+bash commands above, so a Windows user has what's needed to run these
+by hand. Everything else in this file (remote/RunPod sections) is
+Linux/bash-only and out of scope for Windows.
+
+```powershell
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+pip install -r lc/requirements.txt    # langchain_chat.py, langchain_tool_call.py, langchain_tool_loop.py
+pip install -r adk/requirements.txt   # google_adk_chat.py
+```
+
+```powershell
+# terminal 1: the server (see the top-level README's "Build" section --
+# target\release\quern.exe once built)
+.\target\release\quern.exe serve --model-dir models\Llama-3.2-1B-Instruct --port 8100
+
+# terminal 2
+python examples\agents\lc\langchain_chat.py
+$env:GOOGLE_API_KEY = "unused"; python examples\agents\adk\google_adk_chat.py
+```
+
+`QUERN_BASE_URL`/`QUERN_MODEL` (see below) are set the PowerShell way,
+e.g. `$env:QUERN_MODEL = "Qwen2.5-0.5B-Instruct"`, not `VAR=value cmd`.
+
 ## Pointing a script at a different `quern serve` (issue #128)
 
 `lc/langchain_chat.py` and `adk/quern_agent/agent.py` (the package behind

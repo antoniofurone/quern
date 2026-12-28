@@ -70,7 +70,7 @@ fn byte_to_unicode() -> [char; 256] {
         }
     }
     let mut table = ['\0'; 256];
-    for (b, c) in bs.into_iter().zip(cs.into_iter()) {
+    for (b, c) in bs.into_iter().zip(cs) {
         table[b as usize] = char::from_u32(c).expect("invalid byte->unicode map");
     }
     table
@@ -473,7 +473,7 @@ impl Bpe {
             let mut best: Option<(usize, usize)> = None; // (rank, index)
             for idx in 0..word.len() - 1 {
                 if let Some(&r) = self.merges.get(&(word[idx].clone(), word[idx + 1].clone())) {
-                    if best.map_or(true, |(br, _)| r < br) {
+                    if best.is_none_or(|(br, _)| r < br) {
                         best = Some((r, idx));
                     }
                 }

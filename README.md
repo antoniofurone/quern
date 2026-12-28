@@ -230,6 +230,15 @@ use the bare `quern` form since they're a signature to read, not a
 command to run as-is — substitute `./target/release/quern` or your
 installed `quern` for those too.
 
+Builds and runs on Windows too (plain `cargo build --release`, needs the
+MSVC linker — Rust's own `rustup` installer offers to install it;
+binary at `target\release\quern.exe`): CI (`.github/workflows/ci.yml`)
+builds and runs the default test suite on `windows-latest` on every PR.
+The `--features gpu` build below is Linux/CUDA-only and untested on
+Windows — plain CPU inference against a local model is the supported
+Windows path (see `examples/agents/README.md`'s "Windows" section for
+running the Python agent examples against it).
+
 GPU offload (`--gpu`, see [Generating text](#generating-text) below) is
 an opt-in **build-time** feature, not just a runtime flag — the default
 build above does not include it:

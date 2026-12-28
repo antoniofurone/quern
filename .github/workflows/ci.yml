@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  # Default-feature build+test+lint on Linux. `cargo test` already builds
+  # everything it needs, so there's no separate "build" step.
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --verbose
+      - run: cargo clippy --locked --all-targets -- -D warnings
+
+  # `gpu` is a compile-time-only opt-in (cudarc loads libcuda/libcublas/
+  # libnvrtc via dlopen at *runtime*, see Cargo.toml's "gpu" feature
+  # comment), so it needs no CUDA toolkit or device to build here. A
+  # compile check is enough -- the full test suite under this feature is
+  # already covered by the Linux job above; GPU-specific behavior needs a
+  # real device, which is a separate, not-assumed-here concern (see #158).
+  linux-gpu-feature-compiles:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --locked --features gpu --all-targets -- -D warnings
+
+  # Windows: default-feature build+test only (no gpu, no clippy) -- just
+  # enough to confirm quern still builds and its test suite still passes
+  # for a local, CPU-only Windows user. See examples/agents/README.md for
+  # the (manual, not CI) Windows steps to run a local model + the Python
+  # agent examples against it.
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --verbose

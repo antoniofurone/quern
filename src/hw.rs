@@ -172,7 +172,7 @@ pub fn simd_tier() -> &'static str {
         if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
             return "avx2+fma";
         }
-        return "scalar";
+        "scalar"
     }
     #[cfg(target_arch = "aarch64")]
     {

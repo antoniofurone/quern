@@ -435,7 +435,7 @@ pub fn moe_topk(router_logits: &[f32], top_k: usize, norm_topk_prob: bool) -> Ve
 /// and -- verified against Google's reference implementation -- by
 /// Gemma's GeGLU MLP too).
 pub fn gelu(x: f32) -> f32 {
-    0.5 * x * (1.0 + (0.7978845608 * (x + 0.044715 * x * x * x)).tanh())
+    0.5 * x * (1.0 + (0.797_884_6 * (x + 0.044715 * x * x * x)).tanh())
 }
 
 /// RMSNorm (root-mean-square layer norm): normalizes each row by its RMS
@@ -575,6 +575,7 @@ pub fn apply_rope(x: &mut [f32], t: usize, n_heads: usize, head_dim: usize, star
 /// Shared between Gemma's and Qwen2's forward passes, which both need
 /// exactly this (identical math in both; only how the q/k/v projections
 /// themselves are computed differs per architecture).
+#[allow(clippy::too_many_arguments)] // a struct wrapper would cost callers more clarity than it buys here
 pub fn causal_gqa_attention(q: &[f32], k: &[f32], v: &[f32], t: usize, heads: usize, kv_heads: usize, head_dim: usize, start_pos: usize) -> Vec<f32> {
     let queries_per_kv = heads / kv_heads;
     let q_dim = heads * head_dim;
@@ -817,7 +818,7 @@ mod tests {
         // frequency (angle close to 0, so nearly unrotated).
         let mut x = [1.0, 0.0, 0.0, 1.0]; // [pair0.a, pair1.a, pair0.b, pair1.b]
         apply_rope(&mut x, 1, 1, 4, 1, 10000.0, None);
-        let expected = [0.5403023, -0.009999833, 0.8414710, 0.9999500];
+        let expected = [0.5403023, -0.009999833, 0.841_471, 0.999_95];
         for (actual, exp) in x.iter().zip(expected) {
             assert!((actual - exp).abs() < 1e-5, "{x:?} vs {expected:?}");
         }
@@ -852,10 +853,10 @@ mod tests {
         let head_dim = 64.0_f32;
         let cases: [(f32, f32); 5] = [
             (0.0, 1.0),            // short wavelength: unchanged
-            (8.0, 3.76060309e-2),  // short wavelength: unchanged
-            (16.0, 4.29556797e-4), // medium wavelength: blended
-            (24.0, 1.66196747e-6), // long wavelength: freq / factor
-            (31.0, 9.41830673e-8), // long wavelength: freq / factor
+            (8.0, 3.760_603e-2),   // short wavelength: unchanged
+            (16.0, 4.295_568e-4),  // medium wavelength: blended
+            (24.0, 1.661_967_4e-6), // long wavelength: freq / factor
+            (31.0, 9.418_306_5e-8), // long wavelength: freq / factor
         ];
         for (k, expected) in cases {
             let freq = theta.powf(-2.0 * k / head_dim);
@@ -877,7 +878,7 @@ mod tests {
         let k = [1.0, 0.0, 0.0, 1.0]; // pos0=[1,0], pos1=[0,1]
         let v = [10.0, 20.0, 30.0, 40.0]; // pos0=[10,20], pos1=[30,40]
         let out = causal_gqa_attention(&q, &k, &v, 1, 2, 1, 2, 1);
-        let expected = [16.60476901, 26.60476901, 23.39523098, 33.39523098];
+        let expected = [16.604_769, 26.604_769, 23.395_231, 33.395_23];
         for (actual, exp) in out.iter().zip(expected) {
             assert!((actual - exp).abs() < 1e-4, "{out:?} vs {expected:?}");
         }
