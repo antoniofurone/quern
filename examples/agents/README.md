@@ -1,6 +1,6 @@
 # Agent framework samples
 
-Minimal scripts showing `quern serve` (issue #6) used as a drop-in backend
+Minimal scripts showing `quern serve` used as a drop-in backend
 for real agent frameworks, instead of a cloud LLM provider -- the whole
 point of exposing an OpenAI-compatible HTTP API in the first place. Each
 one was actually run against a real `quern serve` process and a real
@@ -33,7 +33,36 @@ Both model dirs need a real `chat_template` published (an instruct/chat
 repo, not a base one) -- `quern serve` refuses to start otherwise. See the
 top-level README's "Generating text" section for how to download one.
 
-## Pointing a script at a different `quern serve` (issue #128)
+## Windows
+
+Not covered by CI (these need a downloaded model and a running `quern
+serve`, not something to automate on every PR -- see the top-level
+README's "Testing" section) -- just the local equivalents of the Linux/
+bash commands above, so a Windows user has what's needed to run these
+by hand. Everything else in this file (remote/RunPod sections) is
+Linux/bash-only and out of scope for Windows.
+
+```powershell
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+pip install -r lc/requirements.txt    # langchain_chat.py, langchain_tool_call.py, langchain_tool_loop.py
+pip install -r adk/requirements.txt   # google_adk_chat.py
+```
+
+```powershell
+# terminal 1: the server (see the top-level README's "Build" section --
+# target\release\quern.exe once built)
+.\target\release\quern.exe serve --model-dir models\Llama-3.2-1B-Instruct --port 8100
+
+# terminal 2
+python examples\agents\lc\langchain_chat.py
+$env:GOOGLE_API_KEY = "unused"; python examples\agents\adk\google_adk_chat.py
+```
+
+`QUERN_BASE_URL`/`QUERN_MODEL` (see below) are set the PowerShell way,
+e.g. `$env:QUERN_MODEL = "Qwen2.5-0.5B-Instruct"`, not `VAR=value cmd`.
+
+## Pointing a script at a different `quern serve`
 
 `lc/langchain_chat.py` and `adk/quern_agent/agent.py` (the package behind
 both `adk web` and `adk/google_adk_chat.py`, see below) read two
@@ -86,48 +115,38 @@ QUERN_BASE_URL=http://127.0.0.1:18100/v1 QUERN_MODEL=Qwen2.5-0.5B-Instruct pytho
   `lc/langchain_tool_call.py`, so tool calling can be tried interactively
   there too -- see "A second, different small-model quirk" below for
   what to actually expect from it.
-- **`lc/langchain_tool_call.py`**: tool calling (issue #56) via
-  `.bind_tools()` -- one request, one response, `resp.tool_calls` already
-  parsed. This is the one-hop case: quern detects the tool call and
-  reports it; LangChain does *not* execute it or send a follow-up request.
-- **`lc/langchain_tool_loop.py`**: the full loop (issue #60) -- the model
-  calls a tool, the script runs it locally, the result is fed back as a
-  new turn, and a *second* request asks the model to continue. Bounded to
-  exactly one tool call on purpose, not an open-ended agent loop -- see
-  below for why.
+- **`lc/langchain_tool_call.py`**: tool calling via `.bind_tools()` -- one
+  request, one response, `resp.tool_calls` already parsed. This is the
+  one-hop case: quern detects the tool call and reports it; LangChain does
+  *not* execute it or send a follow-up request.
+- **`lc/langchain_tool_loop.py`**: the full loop -- the model calls a tool,
+  the script runs it locally, the result is fed back as a new turn, and a
+  *second* request asks the model to continue. Bounded to exactly one tool
+  call on purpose, not an open-ended agent loop -- see below for why.
 
 ## A real limitation found while testing the full loop
 
-This was confirmed broken before #60, by actually running
+`POST /v1/chat/completions` accepts a full ordered `messages` array,
+including an `assistant` turn with a tool call (`content: null`) followed
+by a `tool`-role result turn -- confirmed by running
 `google.adk.agents.LlmAgent(tools=[...])` through `InMemoryRunner` (which
-attempts exactly this loop automatically): the first hop succeeded (quern
-correctly returned the tool call), but the framework's follow-up request
--- an `assistant` turn with a tool call (`content: null`) plus a
-`tool`-role result turn -- failed against quern's server with:
+attempts exactly this loop automatically): the tool call is correctly
+returned on the first hop, and the framework's follow-up request with the
+tool result also succeeds, every time.
 
-```
-litellm.BadRequestError: OpenAIException - ogni messaggio deve avere un campo 'content' stringa
-```
+**What's still a real limit**: letting ADK's own executor keep looping
+freely (rather than bounding it to one round, like
+`lc/langchain_tool_loop.py` does) can run forever against a small model
+(Qwen3-0.6B, Llama-3.2-1B) that never settles on a final answer instead of
+calling the tool again -- the request/response plumbing keeps working
+correctly on every single turn (always 200, always a correctly detected
+call), the model itself just doesn't stop. This is a model-quality limit
+of these small checkpoints, not something `quern serve` enforces or could
+fix by changing the server -- a larger or better agentic-tuned model
+would be expected to actually terminate the loop.
 
-Issue #60 fixed this: `POST /v1/chat/completions` now accepts a full
-ordered `messages` array (`chat::ChatTemplate::render` was extended to
-match), confirmed by re-running the exact same ADK script -- the request
-that used to 400 now returns 200 with the tool call correctly detected,
-every time.
-
-**What's still a real limit, though, confirmed the same way**: letting
-ADK's own executor keep looping freely (rather than bounding it to one
-round, like `lc/langchain_tool_loop.py` does) can run forever against a
-small model (Qwen3-0.6B, Llama-3.2-1B) that never settles on a final
-answer instead of calling the tool again -- the request/response plumbing
-keeps working correctly on every single turn (always 200, always a
-correctly detected call), the model itself just doesn't stop. This is a
-model-quality limit of these small checkpoints, not something `quern
-serve` enforces or could fix by changing the server -- a larger or better
-agentic-tuned model would be expected to actually terminate the loop.
-
-**A second, different small-model quirk, confirmed when `quern_agent`
-(issue #128) got its own `get_weather` tool**: a plain single-turn
+**A second, different small-model quirk**, visible once `quern_agent` has
+its own `get_weather` tool: a plain single-turn
 prompt that never mentions weather at all can still trigger very
 different, model-specific behavior. On `Llama-3.2-1B-Instruct`, the
 model sometimes emits a JSON-shaped *string* that merely looks like a
@@ -234,14 +253,14 @@ source ../../../.venv/bin/activate
 QUERN_MODEL=Qwen2.5-0.5B-Instruct GOOGLE_API_KEY=unused adk web
 # pick "quern_agent", ask e.g. "What's the weather in Rome?"
 
-# LangChain, one-hop (issue #56) -- against Qwen3-0.6B, no env vars needed
+# LangChain, one-hop -- against Qwen3-0.6B, no env vars needed
 cd /home/anton/VSProjects/quern
 source .venv/bin/activate
 python examples/agents/lc/langchain_tool_call.py
 # prints resp.tool_calls -- quern detects and reports the call; LangChain
 # does not execute it or send a follow-up request (see "What works today")
 
-# LangChain, full loop (issue #60) -- also against Qwen3-0.6B
+# LangChain, full loop -- also against Qwen3-0.6B
 python examples/agents/lc/langchain_tool_loop.py
 # runs the tool locally, feeds the result back, asks for a final answer --
 # bounded to exactly one tool call on purpose, see "What works today" for why
@@ -291,10 +310,10 @@ change what `agent_qualification_server.sh` downloads.
 
 **Run for real, 2026-12-28: PASSED, all four chat/tool paths, on both
 frameworks.** Everything earlier in this file uses a small ungated model
-on purpose, because issue #128's actual question is "does the network
-hop work," not "how does the agent behave against a production-sized
-model" -- this is that different, heavier question, asked and answered
-separately. Full write-up, timings, and the one real finding this
+on purpose, since the question the section below answers is "does the
+network hop work," not "how does the agent behave against a
+production-sized model" -- this is that different, heavier question,
+asked and answered separately. Full write-up, timings, and the one real finding this
 uncovered: `docs/benchmarks/agent-remote-qualification.md`'s "Follow-up:
 Qwen3-30B-A3B" section. Short version: it works, correctly, on every
 path tried (plain chat + real tool calls, LangChain + ADK) -- but **only
@@ -433,7 +452,7 @@ kill $(lsof -ti tcp:18100 -sTCP:LISTEN)
 cloud/runpod/teardown.sh
 ```
 
-## Coding-agent test battery (issue #141)
+## Coding-agent test battery
 
 Every example above checks plain chat or a single tool-call hop. Issue
 #141 asks a different question: before building a new architecture
@@ -476,7 +495,7 @@ the same way every other script here does.
 server's own `QUERN_LOG_FORMAT=json` stderr, captured by the caller --
 e.g. `QUERN_LOG_FORMAT=json quern serve ... 2>server.log`) and matches
 each `"generation complete"` line back to the request that produced it
-by order, the same technique `scripts/qualify.py` uses (issue #130) --
+by order, the same technique `scripts/qualify.py` uses --
 exact here because every request is this script's own explicit
 `llm.invoke()` call. The ADK script has no such option: `InMemoryRunner`
 loops requests internally with no documented 1:1 event-to-request
@@ -502,9 +521,9 @@ not local-machine timing, for anything that goes in that directory):
 **4/5 passed on both frameworks**, identical pattern, the one failure
 (`file_edit`) a real model-quality gap, not a wiring problem.
 
-## More complex agent examples (issue #140)
+## More complex agent examples
 
-Issue #140 names three gaps beyond #141's five scenarios above:
+Three more gaps beyond the five scenarios above:
 parallel/concurrent tool calls, sub-agent delegation, and a
 longer-horizon task. Its own issue body says it depends on #134
 (`gpt-oss-20b`) landing first, reasoning that a model purpose-built for
@@ -531,8 +550,8 @@ result when true. The LangChain script gets this directly from
 script gets it from each `Event`'s own `get_function_calls()` -- the raw
 list of calls the model requested in that turn, before execution --
 since `InMemoryRunner` doesn't expose round boundaries any other way.
-This is deliberately a measurement, not a pass/fail gate: issue #140
-itself frames parallel calls as "if the chosen model/framework
+This is deliberately a measurement, not a pass/fail gate: parallel
+calls are framed as "if the chosen model/framework
 combination supports it," not a requirement.
 
 ```sh
@@ -554,8 +573,7 @@ root has no `compute` tool of its own, so a correct final answer
 
 - **`lc/langchain_sub_agent_delegation.py`**: hand-rolled, since this
   project's LangChain examples have no multi-agent dependency
-  (LangGraph) installed -- issue #140's own body explicitly leaves that
-  choice open ("Doesn't commit to... whether LangGraph gets added as a
+  (LangGraph) installed -- that choice is deliberately left open ("Doesn't commit to... whether LangGraph gets added as a
   new dependency"). `delegate_to_specialist` is a tool whose
   implementation is itself a second, independent `ChatOpenAI` with its
   own `compute` tool and its own bounded loop, same shape as this file's
@@ -596,7 +614,7 @@ never actually issued together by either framework; ADK additionally
 hallucinated a wrong answer on that scenario instead of reading the file
 it needed), **delegation passed on both frameworks**.
 
-## Automated qualification: local vs. remote (issue #128)
+## Automated qualification: local vs. remote
 
 Every sample above, up to this issue, had only ever been run against a
 `quern serve` on `127.0.0.1` -- proving the HTTP/OpenAI-compatible wire

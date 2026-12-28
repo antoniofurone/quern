@@ -2,7 +2,7 @@
 //! plain RMSNorm + GQA + SwiGLU), loaded from a folder with `config.json`
 //! + `tokenizer.json` + `model.safetensors`, e.g. `meta-llama/
 //! Llama-3.2-1B` (gated on Hugging Face: the user must accept the license
-//! and provide a token -- see `scripts/fetch_hf_model.py`). See issue #36.
+//!   and provide a token -- see `scripts/fetch_hf_model.py`). See issue #36.
 //!
 //! Verified against Hugging Face transformers' own `modeling_llama.py`/
 //! `modeling_rope_utils.py` and against the real tensor names/shapes and
