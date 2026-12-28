@@ -185,6 +185,16 @@ impl LoadedModel {
         }
     }
 
+    /// Issue #161 diagnostic: only `Qwen3` (the only family with an MoE
+    /// path today) has anything to report -- a no-op for every other
+    /// variant, not an error, since `generate`'s own call site below
+    /// doesn't know or care which family it's holding.
+    fn log_expert_pick_diagnostic(&self) {
+        if let LoadedModel::Qwen3(m, _) = self {
+            m.log_expert_pick_diagnostic();
+        }
+    }
+
     fn new_cache(&self) -> Cache {
         match self {
             LoadedModel::Gpt2(m, _) => Cache::Gpt2(m.new_cache()),
@@ -1056,6 +1066,18 @@ pub(crate) fn complete(
         finish_reason,
         "generation complete"
     );
+
+    // Issue #161 diagnostic, opt-in via env var rather than always-on:
+    // this dumps *cumulative* counts (every decode step this process has
+    // run, not just this one generation), so logging it after every
+    // single generation under normal/production use would be noisy and
+    // redundant -- a caller that wants it (today, only
+    // `cloud/runpod/remote/qwen3_moe_expert_pick_diagnostic.sh`) opts in
+    // explicitly instead of this becoming default behavior for every
+    // `quern`/`quern serve` run.
+    if std::env::var_os("QUERN_LOG_EXPERT_PICKS").is_some() {
+        model.log_expert_pick_diagnostic();
+    }
 
     // Issue #56: only attempted when the caller actually passed tools
     // (CLI: --tools; server: a request's "tools" field), since without it
