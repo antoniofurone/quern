@@ -3,12 +3,18 @@
 **Status: RUN, on real hardware, 2026-12-28 — PASS.** Kernel
 correctness: **pass** (matches `ops::causal_gqa_attention` across
 plain MHA/GQA/MQA and across prefill + incremental decode). Decode
-throughput at a moderately long context: **prefill ~18.6x faster,
-decode ~4.5x faster, wall time ~6.3x faster** than `main`'s CPU
-attention path, both runs under `--gpu`. `--continuous-batching`
-concurrency smoke check on Qwen3 (the one call site that now launches
-this kernel concurrently across batched items): **pass**, two
-concurrent requests, no crash, no hang.
+throughput at a moderately long context on dense `Qwen3-0.6B`:
+**prefill ~18.6x faster, decode ~4.5x faster, wall time ~6.3x faster**
+than `main`'s CPU attention path, both runs under `--gpu`.
+`--continuous-batching` concurrency smoke check on Qwen3 (the one call
+site that now launches this kernel concurrently across batched items):
+**pass**, two concurrent requests, no crash, no hang. **Follow-up,
+2026-12-28**: repeated the same decode-throughput comparison on the
+much bigger MoE `Qwen3-30B-A3B` — still a real win, but far smaller
+(**~1.75x prefill, ~1.27x decode**), because per-expert routing/SwiGLU
+matmuls (already GPU-bound in both branches) dominate per-token cost
+at this scale far more than attention does. See "Follow-up:
+Qwen3-30B-A3B" below.
 
 ## Question being answered
 
@@ -142,6 +148,59 @@ remains open future work if it's ever needed.
   to isolate the `nvrtc`/`INFINITY` failure; one that completed the
   throughput + concurrency checks by hand) at $0.89/hr, each a few
   minutes — a few tens of cents total.
+
+## Follow-up: Qwen3-30B-A3B (MoE)
+
+**Status: RUN, on real hardware, 2026-12-28 — PASS, smaller win than
+the dense case.** The check above only ever covered dense
+`Qwen3-0.6B`; this repeats the same before/after decode-throughput
+comparison on `Qwen/Qwen3-30B-A3B` (the MoE checkpoint this project's
+own `gpu-wired-forward-pass.md` already used for a "does a bigger
+model change the CPU-vs-GPU crossover point" question) to see whether
+the attention kernel's win holds up once routing + per-expert SwiGLU
+matmuls — already running through `gpu::Matmul` in *both* branches,
+per issue #77's own qualification — dominate per-token cost far more
+than they do for a small dense model.
+
+- Pod: RTX 4090, Secure Cloud, 150GB container disk (model alone is
+  ~61GB)
+- Branches: `main` @ `ead15ba` vs. `issue-153-gpu-attention` @ `5fb17b4`
+- Prompt: the same "quick brown fox" sentence, 10 repeats (191 prefill
+  tokens — shorter than the dense check's 40 repeats, since this
+  model's own per-token cost is already large regardless of context
+  length; see `remote/attention_gpu_check_qwen3_moe.sh`'s own comment)
+- `--max-ram-pct 20` on both runs: the default 50% OOM-killed both
+  branches (exit 137) against this pod's ~80GB container memory
+  limit — issue #107 already documented this exact model needing a
+  lower `--max-ram-pct` on a memory-constrained pod; fixed by using
+  the same value that issue already found to work, not a new
+  discovery. The first automated run attempt also hit an unrelated
+  truncated download (one safetensors shard arrived short); both
+  problems and their fixes are logged in full in
+  `raw/attention-gpu-check-moe-runpod-20261228T120000Z-manual.txt`.
+
+| | prefill tok/s | decode tok/s |
+|---|---|---|
+| `main` (CPU attention even under `--gpu`) | 12.02 | 3.55 |
+| `issue-153-gpu-attention` (GPU kernel) | **21.05** | **4.52** |
+
+**~1.75x faster prefill, ~1.27x faster decode.** Output
+byte-identical between both branches (`diff`, greedy `--temp 0`).
+Much smaller than the dense `Qwen3-0.6B` result above — expected, not
+a regression: this model's per-token forward pass spends far more
+time in MoE routing and per-expert SwiGLU matmuls (dense, cuBLAS-GEMM
+work already on the GPU in `main` too) than in attention itself, so
+moving attention off the CPU closes a proportionally smaller share of
+the per-token wall clock. Kernel correctness and the
+`--continuous-batching` concurrency check were not re-run here: both
+already verified on real hardware against `Qwen3-0.6B` and don't
+depend on model size (the kernel itself is architecture-agnostic;
+only Qwen3's `forward_batch` launches it via `rayon`, unrelated to
+which checkpoint is loaded).
+
+- Raw logs: `raw/attention-gpu-check-moe-runpod-20261228T120000Z-manual.txt`
+- Cost: one pod session, ~1 hour wall time (mostly the ~61GB download
+  and two release builds) at $0.89/hr ≈ $0.89.
 
 ## What this doesn't cover
 

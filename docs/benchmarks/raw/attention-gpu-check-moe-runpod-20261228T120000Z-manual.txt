@@ -1,0 +1,94 @@
+Manual continuation log, issue #153 follow-up: Qwen3-30B-A3B decode
+comparison on RunPod (2026-12-28). The automated
+run_attention_gpu_moe_qualification.sh's first attempt aborted (see
+attention-gpu-check-moe-runpod-20261228T1*.txt from the same day) for
+two reasons found and fixed by hand on the already-provisioned pod,
+to avoid repeating the ~61GB download / two release builds:
+
+1. model-00013-of-00016.safetensors downloaded truncated: actual size
+   2025880638 bytes vs. the safetensors header's own declared data
+   section implying 3997353632 bytes. Confirmed by reading the file's
+   own header (struct.unpack the 8-byte length prefix + json.loads the
+   header) and comparing max(data_offsets) against the file's actual
+   size on disk -- the failing tensor
+   (model.layers.39.self_attn.q_proj.weight) needed an offset ending at
+   2490385408, past the truncated file's end. Re-downloaded just that
+   one shard directly (urllib.request.urlretrieve against
+   https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/model-00013-of-00016.safetensors)
+   -- came back as exactly 3997353632 bytes, matching the header.
+   Root cause not investigated further (one-off network truncation
+   during the original ~61GB sequential download, not reproduced on
+   retry) -- not a bug in quern or in fetch_hf_model.py specifically,
+   so no code change applied for this.
+
+2. Even with the shard fixed, both branches then got OOM-killed
+   (exit=137) at the default --max-ram-pct 50: the pod's cgroup memory
+   limit (cat /sys/fs/cgroup/memory.max) was 85999996928 bytes (~80.1
+   GiB), and RSS grew past it while lazily decoding this model's ~61GB
+   of BF16 weights into an f32 cache sized at 50% of available RAM
+   (~41GB budget) on top of the weight file's own mmap'd page-cache
+   footprint. This is exactly what issue #107 already documented for
+   this same model ("Qwen3-30B-A3B under --max-ram-pct 20 on a 62GB
+   pod", see src/hw.rs's own doc comment on
+   warn_if_ram_budget_thrashes) -- re-ran both branches with
+   --max-ram-pct 20 and both completed cleanly. Applied this as a
+   permanent fix to remote/attention_gpu_check_qwen3_moe.sh so a
+   future automated run doesn't hit the same OOM.
+
+Commands run by hand against the pod (quern-base/quern-new already
+built by the aborted automated run; model already downloaded except
+for the one truncated shard):
+
+$ rm ~/models/Qwen3-30B-A3B/model-00013-of-00016.safetensors
+$ python3 -c "urllib.request.urlretrieve(... model-00013-of-00016.safetensors)"
+size: 3997353632
+
+$ timeout 1800 env QUERN_LOG_FORMAT=json /root/quern-base/target/release/quern \
+    --model-dir /root/models/Qwen3-30B-A3B --seed 42 --temp 0 --max 16 --gpu \
+    --max-ram-pct 20 "<40-repeat 'quick brown fox' prompt>" >/tmp/base3.out 2>/tmp/base3.log
+exit=0
+{"message":"generation complete","prefill_tokens":191,"prefill_ms":15892.79,
+ "prefill_tokens_per_sec":12.02,"decode_tokens":16,"decode_ms":4512.49,
+ "decode_tokens_per_sec":3.55,"context_len":206,"finish_reason":"length"}
+
+$ timeout 1800 env QUERN_LOG_FORMAT=json /root/quern-new/target/release/quern \
+    --model-dir /root/models/Qwen3-30B-A3B --seed 42 --temp 0 --max 16 --gpu \
+    --max-ram-pct 20 "<same prompt>" >/tmp/new3.out 2>/tmp/new3.log
+exit=0
+{"message":"generation complete","prefill_tokens":191,"prefill_ms":9072.89,
+ "prefill_tokens_per_sec":21.05,"decode_tokens":16,"decode_ms":3539.05,
+ "decode_tokens_per_sec":4.52,"context_len":206,"finish_reason":"length"}
+
+$ diff /tmp/base3.out /tmp/new3.out
+(no output -- byte-identical)
+
+Full JSON logs for both runs (base3.log, new3.log) and both runs'
+stdout (base3.out, new3.out) are reproduced below in full.
+
+=== base3.log (main @ ead15ba, --max-ram-pct 20) ===
+{"timestamp":"2026-12-28T12:05:02.350687Z","level":"INFO","fields":{"message":"using thread(s) for matmul","threads":4},"target":"quern::generate"}
+{"timestamp":"2026-12-28T12:05:02.637271Z","level":"INFO","fields":{"message":"hardware","simd":"avx2+fma","gpu":"nvidia (gpu feature compiled in, device available -- not yet used by any forward pass)"},"target":"quern::generate"}
+{"timestamp":"2026-12-28T12:05:02.639186Z","level":"INFO","fields":{"message":"cgroup memory limit is tighter than the host's; using the cgroup limit","cgroup_available_mb":85969,"host_available_mb":695046},"target":"quern::hw"}
+{"timestamp":"2026-12-28T12:05:43.747956Z","level":"INFO","fields":{"message":"BF16 weights will be decoded lazily into a bounded f32 cache","budget_mb":17193},"target":"quern::weights::safetensors"}
+{"timestamp":"2026-12-28T12:06:25.669795Z","level":"INFO","fields":{"message":"GPU weight cache budget","free_mb":24825,"total_mb":25252,"budget_mb":19860},"target":"quern::gpu"}
+{"timestamp":"2026-12-28T12:06:25.773895Z","level":"INFO","fields":{"message":"GPU active for matmul (cuBLAS)"},"target":"quern::gpu"}
+{"timestamp":"2026-12-28T12:06:26.230217Z","level":"INFO","fields":{"message":"model weights loaded","load_ms":83592.87},"target":"quern::generate"}
+{"timestamp":"2026-12-28T12:06:26.230486Z","level":"INFO","fields":{"message":"model loaded","family":"qwen3","layers":48,"d":2048,"heads":32,"kv_heads":4,"vocab":151936,"ctx":40960},"target":"quern::generate"}
+{"timestamp":"2026-12-28T12:06:46.636497Z","level":"INFO","fields":{"message":"generation complete","prefill_tokens":191,"prefix_cache_hit_tokens":0,"prefill_ms":15892.79,"prefill_tokens_per_sec":12.02,"decode_tokens":16,"decode_ms":4512.49,"decode_tokens_per_sec":3.55,"context_len":206,"finish_reason":"length"},"target":"quern::generate"}
+
+=== new3.log (issue-153-gpu-attention @ 5fb17b4, --max-ram-pct 20) ===
+{"timestamp":"2026-12-28T12:07:07.236921Z","level":"INFO","fields":{"message":"using thread(s) for matmul","threads":4},"target":"quern::generate"}
+{"timestamp":"2026-12-28T12:07:07.536173Z","level":"INFO","fields":{"message":"hardware","simd":"avx2+fma","gpu":"nvidia (gpu feature compiled in, device available -- not yet used by any forward pass)"},"target":"quern::generate"}
+{"timestamp":"2026-12-28T12:07:07.537819Z","level":"INFO","fields":{"message":"cgroup memory limit is tighter than the host's; using the cgroup limit","cgroup_available_mb":78802,"host_available_mb":690414},"target":"quern::hw"}
+{"timestamp":"2026-12-28T12:07:52.485235Z","level":"INFO","fields":{"message":"BF16 weights will be decoded lazily into a bounded f32 cache","budget_mb":15760},"target":"quern::weights::safetensors"}
+{"timestamp":"2026-12-28T12:09:14.540219Z","level":"INFO","fields":{"message":"GPU weight cache budget","free_mb":24825,"total_mb":25252,"budget_mb":19860},"target":"quern::gpu"}
+{"timestamp":"2026-12-28T12:09:14.714232Z","level":"INFO","fields":{"message":"GPU active for matmul (cuBLAS)"},"target":"quern::gpu"}
+{"timestamp":"2026-12-28T12:09:15.202715Z","level":"INFO","fields":{"message":"model weights loaded","load_ms":127666.47},"target":"quern::generate"}
+{"timestamp":"2026-12-28T12:09:15.202889Z","level":"INFO","fields":{"message":"model loaded","family":"qwen3","layers":48,"d":2048,"heads":32,"kv_heads":4,"vocab":151936,"ctx":40960},"target":"quern::generate"}
+{"timestamp":"2026-12-28T12:09:27.815632Z","level":"INFO","fields":{"message":"generation complete","prefill_tokens":191,"prefix_cache_hit_tokens":0,"prefill_ms":9072.89,"prefill_tokens_per_sec":21.05,"decode_tokens":16,"decode_ms":3539.05,"decode_tokens_per_sec":4.52,"context_len":206,"finish_reason":"length"},"target":"quern::generate"}
+
+=== base3.out ===
+ The quick brown fox jumps over the lazy dog, and then runs away quickly into
+
+=== new3.out ===
+ The quick brown fox jumps over the lazy dog, and then runs away quickly into
