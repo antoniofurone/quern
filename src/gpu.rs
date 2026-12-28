@@ -229,6 +229,33 @@
 //! cache, issue #21): both are "the device and host might disagree now"
 //! situations the resync path already handles correctly with no extra
 //! code.
+//!
+//! Issue #163 (part 2 of N) ports the two units of work #153 itself left
+//! on the CPU -- RoPE ([`ops::apply_rope`](crate::ops::apply_rope)) and
+//! normalization ([`ops::rmsnorm`](crate::ops::rmsnorm)) -- to their own
+//! `nvrtc`-compiled kernels, same tolerate-`nvrtc`-failure posture as
+//! every kernel above. [`RMSNORM_KERNEL_SRC`] is one thread block per
+//! row, with a block-wide tree-reduction sum-of-squares (same pattern as
+//! [`CAUSAL_GQA_ATTENTION_KERNEL_SRC`]'s own dot-product reduction) and
+//! a grid-stride column loop so a `d` larger than the block's own thread
+//! count (capped at [`RMSNORM_BLOCK_DIM_MAX`]) still gets every column
+//! covered. [`APPLY_ROPE_KERNEL_SRC`] is pure elementwise work -- no
+//! reduction, no shared memory -- deliberately *not* given RoPE's own
+//! "llama3" frequency-rescaling formula (`ops::RopeScaling`'s private
+//! `adjust` method) to re-derive in CUDA: `ops::rope_freqs` (extracted
+//! from `apply_rope`'s own CPU
+//! loop, which previously recomputed it redundantly per position/head)
+//! computes the small `head_dim/2`-sized frequency table once on the
+//! host and uploads it, so the smoothing formula exists in exactly one
+//! place regardless of which path runs, and the kernel itself carries no
+//! risk of a second, subtly different translation of it. Both are
+//! wired into `llama.rs`/`qwen2.rs`/`qwen3.rs` only -- same exclusion as
+//! #153's own `causal_gqa_attention`: Gemma and GPT-2 hold no
+//! `gpu::Matmul` at all, so there's no `CudaContext` for either kernel
+//! to reuse there. Neither kernel is fused with #153's own attention
+//! kernel or with each other -- each still round-trips host<->device on
+//! every call, same "correctness first" posture #153's own attention
+//! kernel started with before any later fusion/tiling optimization.
 
 #[cfg(feature = "gpu")]
 use cudarc::cublas::sys::{cublasOperation_t, cublasSgemmBatched};
@@ -465,6 +492,130 @@ fn causal_gqa_attention_launch_config(heads: usize, t: usize, head_dim: usize) -
         shared_mem_bytes: (head_dim as u32 + block_dim) * std::mem::size_of::<f32>() as u32,
     }
 }
+
+/// Source for the RMSNorm device kernel compiled in [`GpuMatmul::new`]
+/// (issue #163, see this module's own doc comment). One thread block per
+/// row (`blockIdx.x`), `blockDim.x` threads each striding over `d`
+/// columns (`for (k = tid; k < d; k += blockDim.x)`) so a `d` larger than
+/// the block's own thread count (e.g. Llama-3.1-8B's `d=4096`, capped at
+/// [`RMSNORM_BLOCK_DIM_MAX`]) still gets every column covered, not just
+/// the first `blockDim.x` of them. Sum-of-squares is a block-wide tree
+/// reduction into shared memory (`red[tid]`), same pattern as
+/// [`CAUSAL_GQA_ATTENTION_KERNEL_SRC`]'s own dot-product reduction --
+/// every thread needs the same `mean_sq` before it can compute its own
+/// output columns, so the reduction has to finish (and broadcast via
+/// `red[0]`) before the second loop starts. `unit_offset` mirrors
+/// `ops::rmsnorm`'s own flag (Gemma's `1.0 + weight[k]` convention vs.
+/// every other family's plain `weight[k]`) -- passed through even though
+/// no GPU-wired family uses `unit_offset = true` today (Gemma has no
+/// `gpu::Matmul` at all, same exclusion #153 already made), since this
+/// is a faithful dispatcher for `ops::rmsnorm`'s exact contract, not a
+/// family-specific shortcut.
+#[cfg(feature = "gpu")]
+const RMSNORM_KERNEL_SRC: &str = r#"
+extern "C" __global__ void rmsnorm(
+    const float* x, float* out, const float* weight,
+    int d, float eps, int unit_offset)
+{
+    int row = blockIdx.x;
+    int tid = threadIdx.x;
+    extern __shared__ float red[];
+
+    const float* xr = x + (long)row * d;
+    float* outr = out + (long)row * d;
+
+    float local = 0.0f;
+    for (int k = tid; k < d; k += blockDim.x) {
+        float v = xr[k];
+        local += v * v;
+    }
+    red[tid] = local;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            red[tid] += red[tid + s];
+        }
+        __syncthreads();
+    }
+    float inv = rsqrtf(red[0] / (float)d + eps);
+    for (int k = tid; k < d; k += blockDim.x) {
+        float w = unit_offset ? (1.0f + weight[k]) : weight[k];
+        outr[k] = xr[k] * inv * w;
+    }
+}
+"#;
+
+/// Cap on [`RMSNORM_KERNEL_SRC`]'s own block size -- CUDA's own hard
+/// limit on threads per block on every compute capability this project
+/// targets, so [`rmsnorm_block_dim`] never asks for more than a device
+/// can actually launch regardless of how large `d` is.
+#[cfg(feature = "gpu")]
+const RMSNORM_BLOCK_DIM_MAX: u32 = 1024;
+
+/// Thread-block width for [`RMSNORM_KERNEL_SRC`]: the smallest power of
+/// two at least `d` (the reduction loop assumes a power-of-two block
+/// size, same as [`causal_gqa_attention_block_dim`]) and at least one
+/// warp (32), capped at [`RMSNORM_BLOCK_DIM_MAX`] -- past that cap the
+/// kernel's own grid-stride column loop covers the rest of `d`, so
+/// correctness never depends on the block fitting all of `d` at once.
+#[cfg(feature = "gpu")]
+fn rmsnorm_block_dim(d: usize) -> u32 {
+    (d.max(1).next_power_of_two() as u32).clamp(32, RMSNORM_BLOCK_DIM_MAX)
+}
+
+/// Builds the [`LaunchConfig`] [`RMSNORM_KERNEL_SRC`] needs: one block
+/// per row, dynamic shared memory sized for the block's own reduction
+/// scratch (`blockDim.x` floats).
+#[cfg(feature = "gpu")]
+fn rmsnorm_launch_config(t: usize, d: usize) -> LaunchConfig {
+    let block_dim = rmsnorm_block_dim(d);
+    LaunchConfig {
+        grid_dim: (t as u32, 1, 1),
+        block_dim: (block_dim, 1, 1),
+        shared_mem_bytes: block_dim * std::mem::size_of::<f32>() as u32,
+    }
+}
+
+/// Source for the RoPE device kernel compiled in [`GpuMatmul::new`]
+/// (issue #163, see this module's own doc comment). Deliberately *not*
+/// given `ops::RopeScaling`'s "llama3" smoothing formula to re-derive in
+/// CUDA: `freqs` arrives already computed (`ops::rope_freqs`, shared with
+/// the CPU path) and uploaded once per call, so this kernel is pure
+/// elementwise work -- one thread per `(position, head, dimension-pair)`
+/// triple, decoded from a flat index the same way
+/// [`INT8_BITS_TO_F32_KERNEL_SRC`]'s doc comment explains for its own
+/// row/column split, just one more level flat here instead of 2D grid
+/// axes (there's no 65535-sized-grid-axis risk to avoid this time: `t *
+/// n_heads * half` for any realistic head count/context length fits
+/// comfortably in `gridDim.x`'s much larger limit, unlike that kernel's
+/// own row count). Mutates `x` in place, exactly like
+/// `ops::apply_rope`'s own contract.
+#[cfg(feature = "gpu")]
+const APPLY_ROPE_KERNEL_SRC: &str = r#"
+extern "C" __global__ void apply_rope(
+    float* x, const float* freqs,
+    int n_heads, int head_dim, int half, int start_pos, long total)
+{
+    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) {
+        return;
+    }
+    int k = (int)(idx % half);
+    long tmp = idx / half;
+    int h = (int)(tmp % n_heads);
+    int i = (int)(tmp / n_heads);
+
+    float pos = (float)(start_pos + i);
+    float ang = pos * freqs[k];
+    float s, c;
+    sincosf(ang, &s, &c);
+    long base = ((long)i * n_heads + h) * head_dim;
+    float x1 = x[base + k];
+    float x2 = x[base + k + half];
+    x[base + k] = x1 * c - x2 * s;
+    x[base + k + half] = x2 * c + x1 * s;
+}
+"#;
 
 /// Minimum device-resident KV cache capacity, in positions, a
 /// [`GpuKvCache`] ever allocates (issue #153) -- avoids a pathologically
@@ -862,6 +1013,44 @@ impl Matmul {
         }
         crate::ops::causal_gqa_attention(q, k_all, v_all, tn, heads, kv_heads, head_dim, start_pos)
     }
+
+    /// GPU/CPU dispatcher for `ops::rmsnorm` (issue #163, see this
+    /// module's own doc comment) -- same "every arch module calls this
+    /// instead of `ops::rmsnorm` directly" shape as
+    /// [`Matmul::causal_gqa_attention`] above. A GPU call that fails
+    /// logs a warning and falls back to the CPU for that one call, same
+    /// "degrade, don't crash" posture as every other GPU call in this
+    /// file.
+    pub fn rmsnorm(&self, x: &[f32], t: usize, d: usize, weight: &[f32], eps: f32, unit_offset: bool) -> Vec<f32> {
+        #[cfg(feature = "gpu")]
+        if let Some(gpu) = &self.gpu {
+            match gpu.rmsnorm(x, t, d, weight, eps, unit_offset) {
+                Ok(y) => return y,
+                Err(e) => tracing::warn!(error = %e, "GPU RMSNorm failed for this call; falling back to the CPU"),
+            }
+        }
+        crate::ops::rmsnorm(x, t, d, weight, eps, unit_offset)
+    }
+
+    /// GPU/CPU dispatcher for `ops::apply_rope` (issue #163, see this
+    /// module's own doc comment) -- same shape and fallback posture as
+    /// [`Matmul::rmsnorm`] above. In-place, exactly like
+    /// `ops::apply_rope`'s own contract: on a GPU failure, `x` is left
+    /// untouched (the GPU path never partially mutates it -- see
+    /// [`GpuMatmul::apply_rope`]'s own doc comment) and the CPU path
+    /// then rotates it instead, so this never leaves `x` in a mixed
+    /// half-rotated state either way.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_rope(&self, x: &mut [f32], t: usize, n_heads: usize, head_dim: usize, start_pos: usize, theta: f32, scaling: Option<&crate::ops::RopeScaling>) {
+        #[cfg(feature = "gpu")]
+        if let Some(gpu) = &self.gpu {
+            match gpu.apply_rope(x, t, n_heads, head_dim, start_pos, theta, scaling) {
+                Ok(()) => return,
+                Err(e) => tracing::warn!(error = %e, "GPU RoPE failed for this call; falling back to the CPU"),
+            }
+        }
+        crate::ops::apply_rope(x, t, n_heads, head_dim, start_pos, theta, scaling)
+    }
 }
 
 #[cfg(feature = "gpu")]
@@ -967,6 +1156,19 @@ pub struct GpuMatmul {
     /// [`ops::causal_gqa_attention`](crate::ops::causal_gqa_attention) on
     /// the CPU for every call, same as a real launch/runtime error would.
     causal_gqa_attention: Option<CudaFunction>,
+    /// Same tolerate-`nvrtc`-failure contract as `causal_gqa_attention`
+    /// above, for [`RMSNORM_KERNEL_SRC`] (issue #163): `None` on the same
+    /// `nvrtc`-unavailable failure, in which case
+    /// [`Matmul::rmsnorm`] falls back to
+    /// [`ops::rmsnorm`](crate::ops::rmsnorm) on the CPU for every call.
+    rmsnorm: Option<CudaFunction>,
+    /// Same tolerate-`nvrtc`-failure contract as `rmsnorm` above, for
+    /// [`APPLY_ROPE_KERNEL_SRC`] (issue #163): `None` on the same
+    /// `nvrtc`-unavailable failure, in which case
+    /// [`Matmul::apply_rope`] falls back to
+    /// [`ops::apply_rope`](crate::ops::apply_rope) on the CPU for every
+    /// call.
+    apply_rope: Option<CudaFunction>,
 }
 
 /// A quantized weight's device-resident upload (issue #118): the raw
@@ -1065,6 +1267,30 @@ impl GpuMatmul {
                 None
             }
         };
+        // Same tolerate-and-degrade posture as `causal_gqa_attention`
+        // above (issue #163's own two kernels).
+        let rmsnorm = match cudarc::nvrtc::compile_ptx_with_opts(RMSNORM_KERNEL_SRC, Default::default())
+            .map_err(|e| format!("nvrtc compile failed: {e:?}"))
+            .and_then(|ptx| ctx.load_module(ptx).map_err(|e| format!("module load failed: {e:?}")))
+            .and_then(|module| module.load_function("rmsnorm").map_err(|e| format!("function lookup failed: {e:?}")))
+        {
+            Ok(f) => Some(f),
+            Err(e) => {
+                tracing::warn!(error = %e, "RMSNorm GPU kernel unavailable; normalization will fall back to the CPU");
+                None
+            }
+        };
+        let apply_rope = match cudarc::nvrtc::compile_ptx_with_opts(APPLY_ROPE_KERNEL_SRC, Default::default())
+            .map_err(|e| format!("nvrtc compile failed: {e:?}"))
+            .and_then(|ptx| ctx.load_module(ptx).map_err(|e| format!("module load failed: {e:?}")))
+            .and_then(|module| module.load_function("apply_rope").map_err(|e| format!("function lookup failed: {e:?}")))
+        {
+            Ok(f) => Some(f),
+            Err(e) => {
+                tracing::warn!(error = %e, "RoPE GPU kernel unavailable; RoPE will fall back to the CPU");
+                None
+            }
+        };
         Ok(Self {
             ctx,
             blas,
@@ -1089,6 +1315,8 @@ impl GpuMatmul {
             bf16_to_f32,
             int8_to_f32,
             causal_gqa_attention,
+            rmsnorm,
+            apply_rope,
         })
     }
 
@@ -1980,6 +2208,84 @@ impl GpuMatmul {
         .map_err(|e| format!("causal GQA attention kernel launch failed: {e:?}"))?;
         stream.clone_dtoh(&out_dev).map_err(|e| format!("device->host copy (attention output) failed: {e:?}"))
     }
+
+    /// GPU counterpart of `ops::rmsnorm` (issue #163): uploads `x` and
+    /// `weight`, launches [`RMSNORM_KERNEL_SRC`] (one block per row),
+    /// downloads the normalized result. `Err` on any failure -- including
+    /// `rmsnorm` (the compiled kernel) being `None`, i.e. `nvrtc`
+    /// unavailable on this machine -- for [`Matmul::rmsnorm`] to fall
+    /// back to the CPU for that call.
+    pub fn rmsnorm(&self, x: &[f32], t: usize, d: usize, weight: &[f32], eps: f32, unit_offset: bool) -> Result<Vec<f32>, String> {
+        let kernel = self.rmsnorm.as_ref().ok_or("RMSNorm GPU kernel unavailable (nvrtc)")?;
+        let stream = self.ctx.default_stream();
+        let x_dev = stream.clone_htod(x).map_err(|e| format!("host->device copy (rmsnorm x) failed: {e:?}"))?;
+        let w_dev = stream.clone_htod(weight).map_err(|e| format!("host->device copy (rmsnorm weight) failed: {e:?}"))?;
+        let mut out_dev = stream.alloc_zeros::<f32>(x.len()).map_err(|e| format!("device alloc (rmsnorm output) failed: {e:?}"))?;
+
+        let cfg = rmsnorm_launch_config(t, d);
+        let (d_i, unit_offset_i) = (d as i32, unit_offset as i32);
+        // Safety: `d_i` is this call's own `d`, matching how `x_dev`/
+        // `out_dev` (each `t*d` elements) and `w_dev` (`d` elements) were
+        // just sized/uploaded; `grid_dim.x == t` (see
+        // `rmsnorm_launch_config`), so every block's own `row =
+        // blockIdx.x` indexes a real row of `x_dev`/`out_dev`.
+        unsafe {
+            stream
+                .launch_builder(kernel)
+                .arg(&x_dev)
+                .arg(&mut out_dev)
+                .arg(&w_dev)
+                .arg(&d_i)
+                .arg(&eps)
+                .arg(&unit_offset_i)
+                .launch(cfg)
+        }
+        .map_err(|e| format!("RMSNorm kernel launch failed: {e:?}"))?;
+        stream.clone_dtoh(&out_dev).map_err(|e| format!("device->host copy (rmsnorm output) failed: {e:?}"))
+    }
+
+    /// GPU counterpart of `ops::apply_rope` (issue #163): computes the
+    /// frequency table on the host (`ops::rope_freqs`, shared with the
+    /// CPU path -- see [`APPLY_ROPE_KERNEL_SRC`]'s own doc comment for
+    /// why), uploads it alongside `x`, launches the kernel, and writes
+    /// the rotated result back into `x` -- same in-place contract as
+    /// `ops::apply_rope`. `Err` on any failure, including the kernel
+    /// being `None` (`nvrtc` unavailable), for [`Matmul::apply_rope`] to
+    /// fall back to the CPU for that call, leaving `x` untouched (the
+    /// CPU path then rotates it instead).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_rope(&self, x: &mut [f32], t: usize, n_heads: usize, head_dim: usize, start_pos: usize, theta: f32, scaling: Option<&crate::ops::RopeScaling>) -> Result<(), String> {
+        let kernel = self.apply_rope.as_ref().ok_or("RoPE GPU kernel unavailable (nvrtc)")?;
+        let half = head_dim / 2;
+        let freqs = crate::ops::rope_freqs(head_dim, theta, scaling);
+        let stream = self.ctx.default_stream();
+        let mut x_dev = stream.clone_htod(&*x).map_err(|e| format!("host->device copy (rope x) failed: {e:?}"))?;
+        let freqs_dev = stream.clone_htod(&freqs).map_err(|e| format!("host->device copy (rope freqs) failed: {e:?}"))?;
+        let total = (t * n_heads * half) as i64;
+        let cfg = LaunchConfig::for_num_elems(total.max(0) as u32);
+        let (n_heads_i, head_dim_i, half_i, start_pos_i) = (n_heads as i32, head_dim as i32, half as i32, start_pos as i32);
+        // Safety: `half_i`/`n_heads_i`/`head_dim_i` match how `x_dev`
+        // (`t*n_heads*head_dim` elements) and `freqs_dev` (`half`
+        // elements) were just sized/uploaded; the kernel's own `idx >=
+        // total` guard discards the padding threads `for_num_elems`'s
+        // rounding up to a full block can launch beyond the real work.
+        unsafe {
+            stream
+                .launch_builder(kernel)
+                .arg(&mut x_dev)
+                .arg(&freqs_dev)
+                .arg(&n_heads_i)
+                .arg(&head_dim_i)
+                .arg(&half_i)
+                .arg(&start_pos_i)
+                .arg(&total)
+                .launch(cfg)
+        }
+        .map_err(|e| format!("RoPE kernel launch failed: {e:?}"))?;
+        let out = stream.clone_dtoh(&x_dev).map_err(|e| format!("device->host copy (rope x) failed: {e:?}"))?;
+        x.copy_from_slice(&out);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -2140,6 +2446,72 @@ mod tests {
                     assert!((e - g).abs() < 1e-3, "heads={heads} kv_heads={kv_heads} head_dim={head_dim} start_pos={start_pos}: expected {e}, got {g}");
                 }
                 start_pos += tn;
+            }
+        }
+    }
+
+    /// `GpuMatmul::rmsnorm` (issue #163) must match `ops::rmsnorm` for a
+    /// multi-row batch (prefill-shaped, `t > 1`) and a single row
+    /// (decode-shaped, `t == 1`) -- the two distinct launch-grid sizes
+    /// ([`rmsnorm_launch_config`]'s `grid_dim.x == t`), both with `d`
+    /// well past [`RMSNORM_BLOCK_DIM_MAX`] (so the kernel's own
+    /// grid-stride column loop is actually exercised, not just its
+    /// reduction) and `d` well under it. `unit_offset` is exercised too
+    /// (Gemma's convention, even though no GPU-wired family uses it
+    /// today -- see the kernel's own doc comment on why this dispatcher
+    /// still supports it faithfully). Same skip/availability posture as
+    /// `causal_gqa_attention_matches_cpu_on_random_input` above.
+    #[test]
+    #[cfg(feature = "gpu")]
+    fn rmsnorm_matches_cpu_on_random_input() {
+        if !available() {
+            eprintln!("skipping: no CUDA device available");
+            return;
+        }
+        let gpu = GpuMatmul::new(DEFAULT_MAX_VRAM_PCT).expect("device available per the check above");
+        let mut rng = crate::rng::Rng::new(321);
+        for &(t, d, unit_offset) in &[(5usize, 4096usize, false), (1, 4096, false), (5, 16, true)] {
+            let x: Vec<f32> = (0..t * d).map(|_| rng.uniform() * 2.0 - 1.0).collect();
+            let weight: Vec<f32> = (0..d).map(|_| rng.uniform() * 2.0 - 1.0).collect();
+            let eps = 1e-5f32;
+            let expected = crate::ops::rmsnorm(&x, t, d, &weight, eps, unit_offset);
+            let actual = gpu.rmsnorm(&x, t, d, &weight, eps, unit_offset).expect("rmsnorm kernel should succeed on a real device");
+            for (e, g) in expected.iter().zip(actual.iter()) {
+                assert!((e - g).abs() < 1e-3, "t={t} d={d} unit_offset={unit_offset}: expected {e}, got {g}");
+            }
+        }
+    }
+
+    /// `GpuMatmul::apply_rope` (issue #163) must match `ops::apply_rope`
+    /// across a `start_pos > 0` decode step, plain RoPE (`scaling =
+    /// None`) and "llama3" frequency-rescaled RoPE (`scaling = Some`,
+    /// real `Llama-3.1-8B`-shaped parameters) -- the scaling case is the
+    /// one that matters: `RoPE`'s own smoothing formula lives only in
+    /// `ops::rope_freqs`, shared by both paths (see
+    /// `APPLY_ROPE_KERNEL_SRC`'s own doc comment), so this is what would
+    /// catch a mismatch between that shared computation and the
+    /// kernel's much simpler elementwise use of it. Same skip/
+    /// availability posture as `causal_gqa_attention_matches_cpu_on_random_input`
+    /// above.
+    #[test]
+    #[cfg(feature = "gpu")]
+    fn apply_rope_matches_cpu_on_random_input() {
+        if !available() {
+            eprintln!("skipping: no CUDA device available");
+            return;
+        }
+        let gpu = GpuMatmul::new(DEFAULT_MAX_VRAM_PCT).expect("device available per the check above");
+        let mut rng = crate::rng::Rng::new(456);
+        let (t, n_heads, head_dim, start_pos, theta) = (3usize, 4usize, 8usize, 17usize, 10000.0f32);
+        let llama3_scaling = crate::ops::RopeScaling { factor: 8.0, low_freq_factor: 1.0, high_freq_factor: 4.0, original_max_position_embeddings: 8192.0 };
+        for (label, scaling) in [("none", None), ("llama3", Some(&llama3_scaling))] {
+            let x: Vec<f32> = (0..t * n_heads * head_dim).map(|_| rng.uniform() * 2.0 - 1.0).collect();
+            let mut expected = x.clone();
+            crate::ops::apply_rope(&mut expected, t, n_heads, head_dim, start_pos, theta, scaling);
+            let mut actual = x.clone();
+            gpu.apply_rope(&mut actual, t, n_heads, head_dim, start_pos, theta, scaling).expect("rope kernel should succeed on a real device");
+            for (e, g) in expected.iter().zip(actual.iter()) {
+                assert!((e - g).abs() < 1e-3, "scaling={label}: expected {e}, got {g}");
             }
         }
     }

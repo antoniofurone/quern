@@ -91,7 +91,7 @@ use crate::text::bpe::Bpe;
 use crate::gpu;
 use crate::hw;
 use crate::json;
-use crate::ops::{add_in_place, apply_rope, moe_topk, rmsnorm, silu};
+use crate::ops::{add_in_place, moe_topk, silu};
 use crate::weights::safetensors::{ModelWeights, TensorView};
 use rayon::prelude::*;
 use std::fs;
@@ -797,7 +797,7 @@ impl Qwen3Model {
             // q/k/v projections run once, over every item's rows
             // concatenated -- see this method's doc comment.
             let ln1_w = self.tensor(&layer.ln1_w);
-            let h = rmsnorm(&x, total_tn, d, &ln1_w, self.cfg.eps, false);
+            let h = self.matmul.rmsnorm(&x, total_tn, d, &ln1_w, self.cfg.eps, false);
 
             let mut q = self.matmul.matmul_wt_cached_bf16_or_f32(&h, &layer.q_w, &|| self.tensor_int8_quantized(&layer.q_w), &|| self.tensor_bf16_bits(&layer.q_w), &|| self.tensor(&layer.q_w), total_tn, d, q_dim);
             let mut k_new = self.matmul.matmul_wt_cached_bf16_or_f32(&h, &layer.k_w, &|| self.tensor_int8_quantized(&layer.k_w), &|| self.tensor_bf16_bits(&layer.k_w), &|| self.tensor(&layer.k_w), total_tn, d, kv_dim);
@@ -808,10 +808,10 @@ impl Qwen3Model {
             // over the whole concatenated batch (treating it as
             // (total_tn*heads) / (total_tn*kv_heads) rows of `hd`).
             let q_norm_w = self.tensor(&layer.q_norm_w);
-            q = rmsnorm(&q, total_tn * heads, hd, &q_norm_w, self.cfg.eps, false);
+            q = self.matmul.rmsnorm(&q, total_tn * heads, hd, &q_norm_w, self.cfg.eps, false);
             drop(q_norm_w);
             let k_norm_w = self.tensor(&layer.k_norm_w);
-            k_new = rmsnorm(&k_new, total_tn * kv_heads, hd, &k_norm_w, self.cfg.eps, false);
+            k_new = self.matmul.rmsnorm(&k_new, total_tn * kv_heads, hd, &k_norm_w, self.cfg.eps, false);
             drop(k_norm_w);
 
             // RoPE and attention are per-item (see this method's doc
@@ -855,8 +855,12 @@ impl Qwen3Model {
                 .zip(&offsets)
                 .map(|(((item, q_item), k_item), &off)| {
                     let tn = item.new_toks.len();
-                    apply_rope(q_item, tn, heads, hd, item.start_pos, self.cfg.rope_theta, None);
-                    apply_rope(k_item, tn, kv_heads, hd, item.start_pos, self.cfg.rope_theta, None);
+                    // Issue #163: same concurrent-kernel-launch exposure
+                    // as the `causal_gqa_attention` call below -- each
+                    // call allocates its own device buffers, no shared
+                    // mutable state across items, same reasoning applies.
+                    self.matmul.apply_rope(q_item, tn, heads, hd, item.start_pos, self.cfg.rope_theta, None);
+                    self.matmul.apply_rope(k_item, tn, kv_heads, hd, item.start_pos, self.cfg.rope_theta, None);
 
                     let lc = &mut item.cache.layers[layer_idx];
                     lc.k.extend_from_slice(k_item);
@@ -912,7 +916,7 @@ impl Qwen3Model {
             // published numbers).
             let (mlp_norm_gm0, mlp_norm_gb0, mlp_norm_rm0, mlp_norm_rb0) = cache_snapshot(&self.matmul, &self.tensors);
             let ln2_w = self.tensor(&layer.ln2_w);
-            let h = rmsnorm(&x, total_tn, d, &ln2_w, self.cfg.eps, false);
+            let h = self.matmul.rmsnorm(&x, total_tn, d, &ln2_w, self.cfg.eps, false);
             let (mlp_norm_gm1, mlp_norm_gb1, mlp_norm_rm1, mlp_norm_rb1) = cache_snapshot(&self.matmul, &self.tensors);
             mlp_norm_gpu_miss += mlp_norm_gm1 - mlp_norm_gm0;
             mlp_norm_gpu_miss_bytes += mlp_norm_gb1 - mlp_norm_gb0;
@@ -965,7 +969,7 @@ impl Qwen3Model {
         let lm_head_start = Instant::now();
         let (lm_head_gm0, lm_head_gb0, lm_head_rm0, lm_head_rb0) = cache_snapshot(&self.matmul, &self.tensors);
         let norm_w = self.tensor("model.norm.weight");
-        let x = rmsnorm(&x, total_tn, d, &norm_w, self.cfg.eps, false);
+        let x = self.matmul.rmsnorm(&x, total_tn, d, &norm_w, self.cfg.eps, false);
 
         // Only each item's *last* row ever needs its logits (same
         // contract as `forward`) -- concatenate just those (one per
