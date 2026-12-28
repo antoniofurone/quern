@@ -13,8 +13,10 @@ site that now launches this kernel concurrently across batched items):
 much bigger MoE `Qwen3-30B-A3B` — still a real win, but far smaller
 (**~1.75x prefill, ~1.27x decode**), because per-expert routing/SwiGLU
 matmuls (already GPU-bound in both branches) dominate per-token cost
-at this scale far more than attention does. See "Follow-up:
-Qwen3-30B-A3B" below.
+at this scale far more than attention does. Also repeated on dense
+`Llama-3.1-8B` — a large win again (**~11.1x prefill, ~2.0x decode,
+~5.5x wall time**), between the small-dense and MoE results. See
+"Follow-up: Qwen3-30B-A3B" and "Follow-up: Llama-3.1-8B" below.
 
 ## Question being answered
 
@@ -201,6 +203,51 @@ which checkpoint is loaded).
 - Raw logs: `raw/attention-gpu-check-moe-runpod-20261228T120000Z-manual.txt`
 - Cost: one pod session, ~1 hour wall time (mostly the ~61GB download
   and two release builds) at $0.89/hr ≈ $0.89.
+
+## Follow-up: Llama-3.1-8B (dense, production-realistic size)
+
+**Status: RUN, on real hardware, 2026-12-28 — PASS.** Repeats the
+exact same comparison as the `Qwen3-0.6B` check above (same 40-repeat
+prompt, same `--seed 42 --temp 0 --max 64 --gpu`), on
+`meta-llama/Llama-3.1-8B` instead — the size flagged as the one that
+actually matters for real use, and already used elsewhere in this
+project (issue #132's lm_head remeasurement) as a production-realistic
+dense checkpoint. Exercises `src/arch/llama.rs`'s own
+`self.matmul.causal_gqa_attention` wiring directly, not just Qwen3's.
+
+- Pod: RTX 4090, Secure Cloud, 60GB container disk
+- Branches: `main` @ `ead15ba` vs. `issue-153-gpu-attention` @ `69efa8c`
+- Checkpoint: `meta-llama/Llama-3.1-8B` (gated, 32 layers, `d=4096`,
+  32 heads / 8 kv_heads GQA, 128256 vocab)
+- Prompt: same "quick brown fox" sentence, 40 repeats (762 prefill
+  tokens), 64 decode tokens — identical to the `Qwen3-0.6B` run above
+- Ran clean on the first attempt: no OOM (this model's ~16GB of BF16
+  weights fit comfortably within this pod's memory limit even at the
+  default `--max-ram-pct 50`, unlike the much bigger MoE checkpoint
+  above), no truncated download.
+
+| | prefill tok/s | decode tok/s | wall time |
+|---|---|---|---|
+| `main` (CPU attention even under `--gpu`) | 13.26 | 3.86 | 74.0s |
+| `issue-153-gpu-attention` (GPU kernel) | **146.87** | **7.79** | **13.4s** |
+
+**~11.1x faster prefill, ~2.0x faster decode, ~5.5x faster wall
+time.** Output byte-identical between both branches (`diff`, greedy
+`--temp 0`). A real, substantial win — between the small dense
+`Qwen3-0.6B` result (~18.6x/~4.5x) and the MoE `Qwen3-30B-A3B` result
+(~1.75x/~1.27x) above. Decode's smaller multiplier than
+`Qwen3-0.6B`'s own is plausible given Llama-3.1-8B's much larger
+per-token matmul cost (`d=4096` vs. `Qwen3-0.6B`'s far smaller hidden
+size) competing with attention for a share of each decode step's
+total time, the same dynamic (just less extreme) as the MoE case
+above. Kernel correctness and the `--continuous-batching` concurrency
+check were not re-run here, for the same reason as the MoE follow-up:
+both already verified on real hardware and don't depend on which
+dense family or checkpoint size is loaded.
+
+- Raw log: `raw/attention-gpu-check-llama8b-runpod-20261228T121237Z.txt`
+- Cost: one pod session, a few minutes (download + two release builds
+  + two generations) at $0.89/hr — well under $0.10.
 
 ## What this doesn't cover
 

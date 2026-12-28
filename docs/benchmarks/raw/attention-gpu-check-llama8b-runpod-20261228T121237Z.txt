@@ -1,0 +1,116 @@
+== 2026-12-28T12:12:51Z ==
+== nvidia-smi ==
+Mon Dec 28 12:12:51 2026       
++-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 595.112.13             Driver Version: 595.112.13     CUDA Version: 13.2     |
++-----------------------------------------+------------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|                                         |                        |               MIG M. |
+|=========================================+========================+======================|
+|   0  NVIDIA GeForce RTX 4090        On  |   00000000:01:00.0 Off |                  Off |
+| 30%   34C    P8             25W /  450W |       1MiB /  24564MiB |      0%      Default |
+|                                         |                        |                  N/A |
++-----------------------------------------+------------------------+----------------------+
+
++-----------------------------------------------------------------------------------------+
+| Processes:                                                                              |
+|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |
+|        ID   ID                                                               Usage      |
+|=========================================================================================|
+|  No running processes found                                                             |
++-----------------------------------------------------------------------------------------+
+== free -h ==
+               total        used        free      shared  buff/cache   available
+Mem:           124Gi        18Gi        67Gi       120Mi        35Gi       106Gi
+Swap:             0B          0B          0B
+== Checking for cuBLAS runtime (matches quern's pinned cuda-12000 feature) ==
+libcublas.so already present -- skipping install
+== Installing Rust (rustup, stable) ==
+rustc 1.101.0 (4fe83d837 2026-12-22)
+== Cloning quern @ issue-153-gpu-attention ==
+69efa8c7863a0ad493351930c90c22c081c54f3a
+== Downloading meta-llama/Llama-3.1-8B (gated, using ~/.hf_token; shared by both branches below) ==
+scarico https://huggingface.co/meta-llama/Llama-3.1-8B/resolve/main/config.json -> /root/models/Llama-3.1-8B/config.json
+scarico https://huggingface.co/meta-llama/Llama-3.1-8B/resolve/main/tokenizer.json -> /root/models/Llama-3.1-8B/tokenizer.json
+scarico https://huggingface.co/meta-llama/Llama-3.1-8B/resolve/main/tokenizer_config.json -> /root/models/Llama-3.1-8B/tokenizer_config.json
+scarico https://huggingface.co/meta-llama/Llama-3.1-8B/resolve/main/model.safetensors.index.json -> /root/models/Llama-3.1-8B/model.safetensors.index.json
+scarico https://huggingface.co/meta-llama/Llama-3.1-8B/resolve/main/model-00001-of-00004.safetensors -> /root/models/Llama-3.1-8B/model-00001-of-00004.safetensors
+scarico https://huggingface.co/meta-llama/Llama-3.1-8B/resolve/main/model-00002-of-00004.safetensors -> /root/models/Llama-3.1-8B/model-00002-of-00004.safetensors
+scarico https://huggingface.co/meta-llama/Llama-3.1-8B/resolve/main/model-00003-of-00004.safetensors -> /root/models/Llama-3.1-8B/model-00003-of-00004.safetensors
+scarico https://huggingface.co/meta-llama/Llama-3.1-8B/resolve/main/model-00004-of-00004.safetensors -> /root/models/Llama-3.1-8B/model-00004-of-00004.safetensors
+fatto: modello pronto in /root/models/Llama-3.1-8B
+== cargo build --release --features gpu ($NEW_BRANCH) ==
+   Compiling cudarc v0.19.10
+   Compiling once_cell v1.21.4
+   Compiling lazy_static v1.5.1
+   Compiling pin-project-lite v0.2.19
+   Compiling itoa v1.0.19
+   Compiling sharded-slab v0.1.7
+   Compiling thread_local v1.1.10
+   Compiling libloading v0.9.1
+   Compiling smallvec v1.16.7
+   Compiling tracing-log v0.2.0
+   Compiling nu-ansi-term v0.50.3
+   Compiling chunked_transfer v1.5.0
+   Compiling minijinja v3.1.0
+   Compiling either v1.19.0
+   Compiling httpdate v1.0.4
+   Compiling ascii v1.1.0
+   Compiling syn v3.0.10
+   Compiling tiny_http v0.12.0
+   Compiling memmap2 v0.9.12
+   Compiling sysinfo v0.40.5
+   Compiling regex-automata v0.4.19
+   Compiling rayon v1.12.0
+   Compiling tracing-serde v0.2.1
+   Compiling matchers v0.2.0
+   Compiling tracing-attributes v0.1.32
+   Compiling minijinja-contrib v3.1.0
+   Compiling tracing v0.1.45
+   Compiling tracing-subscriber v0.3.24
+   Compiling quern v0.1.0 (/root/quern-new)
+    Finished `release` profile [optimized] target(s) in 7.68s
+== Cloning quern @ main (for the before/after decode throughput comparison) ==
+ead15ba0c523b3e4cc2f89df4c65cfcb0dd65103
+== cargo build --release --features gpu ($BASE_BRANCH) ==
+   Compiling pin-project-lite v0.2.19
+   Compiling cudarc v0.19.10
+   Compiling once_cell v1.21.4
+   Compiling itoa v1.0.19
+   Compiling lazy_static v1.5.1
+   Compiling sharded-slab v0.1.7
+   Compiling thread_local v1.1.10
+   Compiling libloading v0.9.1
+   Compiling smallvec v1.16.7
+   Compiling tracing-log v0.2.0
+   Compiling minijinja v3.1.0
+   Compiling either v1.19.0
+   Compiling httpdate v1.0.4
+   Compiling ascii v1.1.0
+   Compiling nu-ansi-term v0.50.3
+   Compiling syn v3.0.10
+   Compiling chunked_transfer v1.5.0
+   Compiling tiny_http v0.12.0
+   Compiling memmap2 v0.9.12
+   Compiling sysinfo v0.40.5
+   Compiling regex-automata v0.4.19
+   Compiling rayon v1.12.0
+   Compiling tracing-serde v0.2.1
+   Compiling matchers v0.2.0
+   Compiling tracing-attributes v0.1.32
+   Compiling minijinja-contrib v3.1.0
+   Compiling tracing v0.1.45
+   Compiling tracing-subscriber v0.3.24
+   Compiling quern v0.1.0 (/root/quern-base)
+    Finished `release` profile [optimized] target(s) in 6.86s
+== Building a long prompt (40 repeats) so decode starts from a large context ==
+prompt chars: 3560
+== Decode run: main (CPU attention even under --gpu) ==
+exit=0
+{"timestamp":"2026-12-28T12:15:26.046681Z","level":"INFO","fields":{"message":"generation complete","prefill_tokens":762,"prefix_cache_hit_tokens":0,"prefill_ms":57447.06,"prefill_tokens_per_sec":13.26,"decode_tokens":64,"decode_ms":16599.94,"decode_tokens_per_sec":3.86,"context_len":825,"finish_reason":"length"},"target":"quern::generate"}
+== Decode run: issue-153-gpu-attention (GPU attention kernel) ==
+exit=0
+{"timestamp":"2026-12-28T12:15:57.278969Z","level":"INFO","fields":{"message":"generation complete","prefill_tokens":762,"prefix_cache_hit_tokens":0,"prefill_ms":5188.25,"prefill_tokens_per_sec":146.87,"decode_tokens":64,"decode_ms":8219.14,"decode_tokens_per_sec":7.79,"context_len":825,"finish_reason":"length"},"target":"quern::generate"}
+== Output token diff (sanity: both branches should produce the same greedy continuation) ==
+== RESULT_MARKER exit=0 (build_new=0 build_base=0 base_decode=0 new_decode=0) ==
