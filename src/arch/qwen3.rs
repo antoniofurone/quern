@@ -94,7 +94,9 @@ use crate::json;
 use crate::ops::{add_in_place, moe_topk, silu};
 use crate::weights::safetensors::{ModelWeights, TensorView};
 use rayon::prelude::*;
+use std::collections::HashMap;
 use std::fs;
+use std::sync::Mutex;
 use std::time::Instant;
 
 pub struct Qwen3Config {
@@ -166,6 +168,19 @@ pub struct Qwen3Model {
     /// comment. Every `ops::matmul_wt` call in this file goes through
     /// this instead, dense and MoE paths alike.
     matmul: gpu::Matmul,
+    /// Issue #161 diagnostic: cumulative `(layer_idx, expert_idx) -> times
+    /// selected` counts, recorded by [`Qwen3Model::moe_single_token`]
+    /// (the single-token decode path only -- `moe_dispatch_grouped_by_expert`'s
+    /// own batched/prefill path isn't instrumented here, since the
+    /// question this exists to answer is specifically about steady-state
+    /// decode under `quern serve`/the CLI's own decode loop, not prefill).
+    /// Always collected (a handful of `HashMap` inserts per layer per
+    /// token, negligible next to a GEMM), but only ever read by
+    /// [`Qwen3Model::log_expert_pick_diagnostic`], itself only called when
+    /// `QUERN_LOG_EXPERT_PICKS` is set (see `generate.rs`) -- #161 needs
+    /// real per-expert selection-frequency data before any eviction-policy
+    /// change is worth writing, see that issue's own text.
+    expert_picks: Mutex<HashMap<(usize, usize), u64>>,
 }
 
 /// Accumulated K/V for one layer: each entry is one position,
@@ -438,7 +453,7 @@ impl Qwen3Model {
         }
 
         let cfg = Qwen3Config { vocab, ctx, d, heads, kv_heads, head_dim, layers: layers_n, ff, eps, rope_theta, eos_token_id, moe: moe_cfg };
-        let model = Qwen3Model { cfg, tensors, layers, lm_head_name, matmul: gpu::Matmul::new(use_gpu, max_vram_pct) };
+        let model = Qwen3Model { cfg, tensors, layers, lm_head_name, matmul: gpu::Matmul::new(use_gpu, max_vram_pct), expert_picks: Mutex::new(HashMap::new()) };
 
         let bpe = Bpe::load_qwen2(&join(dir, "vocab.json"), &join(dir, "merges.txt"), &join(dir, "tokenizer.json"))?;
         Ok((model, bpe))
@@ -450,6 +465,29 @@ impl Qwen3Model {
     /// `forward` ever passes here.
     fn tensor(&self, name: &str) -> TensorView<'_> {
         self.tensors.get_f32_view(name).unwrap_or_else(|e| panic!("tensore '{name}' risolto a load() ma non a forward(): {e}"))
+    }
+
+    /// Issue #161 diagnostic: emits one `tracing::info!` line summarizing
+    /// `expert_picks`' cumulative counts for this whole process's
+    /// lifetime (every decode step so far across every request, not just
+    /// one generation) -- called from `generate.rs` only when
+    /// `QUERN_LOG_EXPERT_PICKS` is set, see that call site's own comment.
+    /// Encodes the full `(layer, expert) -> count` map as one compact
+    /// `"layer:expert=count"` CSV-ish string field rather than a nested
+    /// structure, since `tracing`'s field values are flat
+    /// strings/numbers/bools -- `cloud/runpod/remote/analyze_expert_picks.py`
+    /// parses it back out. Also logs a few immediately-readable summary
+    /// numbers (distinct (layer,expert) pairs actually touched, total
+    /// picks) so a human skimming the log doesn't have to parse the CSV
+    /// field just to sanity-check the run.
+    pub(crate) fn log_expert_pick_diagnostic(&self) {
+        let counts = self.expert_picks.lock().unwrap_or_else(|e| e.into_inner());
+        let total_picks: u64 = counts.values().sum();
+        let distinct_pairs = counts.len();
+        let mut entries: Vec<String> = counts.iter().map(|(&(layer, expert), &n)| format!("{layer}:{expert}={n}")).collect();
+        entries.sort_unstable();
+        let csv = entries.join(",");
+        tracing::info!(total_picks, distinct_pairs, expert_pick_counts = csv, "expert pick diagnostic (issue #161)");
     }
 
     /// Resolves just one `row_len`-wide row of a weight tensor (issue
@@ -517,8 +555,19 @@ impl Qwen3Model {
     /// itself failed; see `moe_single_token_batched_gpu`'s own doc
     /// comment for why recomputing the whole token from scratch is
     /// simpler than threading a partial result into the fallback.
-    fn moe_single_token(&self, h_row: &[f32], d: usize, router_logits: &[f32], moe: &MoeConfig, experts: &[SwiGluWeights]) -> Vec<f32> {
+    fn moe_single_token(&self, layer_idx: usize, h_row: &[f32], d: usize, router_logits: &[f32], moe: &MoeConfig, experts: &[SwiGluWeights]) -> Vec<f32> {
         let picks = moe_topk(router_logits, moe.num_experts_per_tok, moe.norm_topk_prob);
+
+        // Issue #161 diagnostic -- see `expert_picks`'s own doc comment.
+        // A poisoned lock (a prior panic while holding it) is treated the
+        // same as "diagnostics unavailable this call", not propagated:
+        // losing one call's worth of counts is harmless, but a real
+        // decode step panicking over a stats mutex would not be.
+        if let Ok(mut counts) = self.expert_picks.lock() {
+            for &(expert_idx, _) in &picks {
+                *counts.entry((layer_idx, expert_idx)).or_insert(0) += 1;
+            }
+        }
 
         let down = match self.moe_single_token_batched_gpu(h_row, d, moe.moe_ff, &picks, experts) {
             Some(down) => down,
@@ -948,7 +997,7 @@ impl Qwen3Model {
                     // sharing an expert is already #99's own territory.
                     let (experts_gm0, experts_gb0, experts_rm0, experts_rb0) = cache_snapshot(&self.matmul, &self.tensors);
                     let out = if total_tn == 1 {
-                        self.moe_single_token(&h, d, &router_logits, moe, experts)
+                        self.moe_single_token(layer_idx, &h, d, &router_logits, moe, experts)
                     } else {
                         moe_dispatch_grouped_by_expert(&h, total_tn, d, &router_logits, experts.len(), moe.num_experts_per_tok, moe.norm_topk_prob, |expert_idx, gathered, rows| {
                             self.swiglu(gathered, rows, d, moe.moe_ff, &experts[expert_idx])
@@ -1261,7 +1310,19 @@ mod tests {
         let h_row: Vec<f32> = (0..d).map(|i| ((i % 17) as f32) * 0.21 - 1.5).collect();
         let router_logits: Vec<f32> = (0..num_experts).map(|i| ((i * 5 % 7) as f32) * 0.9 - 2.0).collect();
 
-        let single = model.moe_single_token(&h_row, d, &router_logits, &moe, &experts);
+        let single = model.moe_single_token(0, &h_row, d, &router_logits, &moe, &experts);
+
+        // Issue #161 diagnostic: this call must have recorded exactly
+        // this token's own top-k picks under layer_idx=0, each counted
+        // once -- the same picks `moe_topk` itself would compute from
+        // the same router logits.
+        let expected_picks = moe_topk(&router_logits, moe.num_experts_per_tok, moe.norm_topk_prob);
+        let recorded = model.expert_picks.lock().unwrap();
+        assert_eq!(recorded.len(), expected_picks.len(), "one (layer, expert) entry per pick, no double-counting");
+        for &(expert_idx, _) in &expected_picks {
+            assert_eq!(recorded.get(&(0, expert_idx)), Some(&1), "expert {expert_idx} should be recorded once under layer 0");
+        }
+        drop(recorded);
 
         let grouped = moe_dispatch_grouped_by_expert(&h_row, 1, d, &router_logits, num_experts, moe.num_experts_per_tok, moe.norm_topk_prob, |expert_idx, gathered, rows| {
             model.swiglu(gathered, rows, d, moe.moe_ff, &experts[expert_idx])
