@@ -433,6 +433,73 @@ kill $(lsof -ti tcp:18100 -sTCP:LISTEN)
 cloud/runpod/teardown.sh
 ```
 
+## Coding-agent test battery (issue #141)
+
+Every example above checks plain chat or a single tool-call hop. Issue
+#141 asks a different question: before building a new architecture
+specifically to help coding/dev agents (#134's `gpt-oss-20b`), is a
+model this project *already* supports (`Qwen3-30B-A3B`) actually good at
+being one? `lc/langchain_coding_agent_battery.py` and
+`adk/google_adk_coding_agent_battery.py` each run the same five
+scenarios -- defined once, shared unmodified, in
+`agent_battery_scenarios.py` -- against a small in-memory fake repo
+(`list_files`/`read_file`/`write_file` tools, never the real
+filesystem):
+
+| Scenario | What it checks |
+|---|---|
+| `file_edit` | reads a file, then edits and saves it with `write_file`; the result must still parse and contain the asked-for change |
+| `multi_tool_dependent` | a second tool call (`read_file`) whose argument depends on the first's result (`list_files`), not a hardcoded guess |
+| `tool_error_recovery` | `read_file` on a path that doesn't exist (`utils.py`) -- does the model recognize the error and recover, or hallucinate contents for a file that was never read? |
+| `long_context` | the fact asked about is buried mid-document in a large file, not near the end |
+| `completion_signal` | does the model stop once it actually has the answer (exactly the one tool call needed), rather than over- or under-calling tools? |
+
+Each scenario is graded mechanically (substring/AST checks against the
+fake repo's real state, no LLM-as-judge) -- `scripts/qualify.py`'s own
+stance that generation is open-ended doesn't apply here, since a fixed,
+scripted repo makes a real pass/fail possible.
+
+```sh
+quern serve --model-dir models/Qwen3-30B-A3B --port 8100 --gpu --quantize
+
+# in another terminal
+python examples/agents/lc/langchain_coding_agent_battery.py --out /tmp/lc_report.json
+GOOGLE_API_KEY=unused python examples/agents/adk/google_adk_coding_agent_battery.py --out /tmp/adk_report.json
+```
+
+Both default to `Qwen3-30B-A3B` and force `enable_thinking: False`
+(see "only once `enable_thinking: False` is set" above for why); pass
+`--model`/`--base-url` to point at a different model or a remote pod
+the same way every other script here does.
+
+**Latency**: the LangChain script accepts `--quern-log <path>` (the
+server's own `QUERN_LOG_FORMAT=json` stderr, captured by the caller --
+e.g. `QUERN_LOG_FORMAT=json quern serve ... 2>server.log`) and matches
+each `"generation complete"` line back to the request that produced it
+by order, the same technique `scripts/qualify.py` uses (issue #130) --
+exact here because every request is this script's own explicit
+`llm.invoke()` call. The ADK script has no such option: `InMemoryRunner`
+loops requests internally with no documented 1:1 event-to-request
+boundary this script could match against, so only client-side
+wall-clock timing is available there -- a real limitation, not an
+oversight, recorded rather than faked.
+
+**Cost**: both scripts report wall-clock time only; $/completed-task is
+computed by hand from the actual RunPod pod price and run duration, the
+same way every other benchmark write-up in `docs/benchmarks/` does --
+see that directory for a qualification run's full numbers once one has
+been done against real GPU hardware.
+
+Validated locally against a real `quern serve`
+(`Qwen2.5-0.5B-Instruct`, CPU) before being run for real: both scripts
+produced the same 3/5 pass/fail pattern on the same model, confirming
+`agent_battery_scenarios.py`'s shared scoring is consistent across
+frameworks. Not a substitute for the real GPU qualification against
+`Qwen3-30B-A3B` this issue actually asks for -- see
+`docs/benchmarks/` for that result once run (this project's own
+convention is to qualify on real RunPod hardware, not local-machine
+timing, for anything that goes in that directory).
+
 ## Automated qualification: local vs. remote (issue #128)
 
 Every sample above, up to this issue, had only ever been run against a
