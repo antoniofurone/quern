@@ -701,8 +701,12 @@ clear error.
   into the template renders fine but makes the model echo the wrapper back
   instead of calling the tool). Response: `choices[0].message` (`content`,
   or `null` content + a `tool_calls` array if a tool call was detected),
-  `finish_reason` (`stop`/`length`/`tool_calls`), and
-  `usage.{prompt,completion,total}_tokens`.
+  `finish_reason` (`stop`/`length`/`tool_calls`),
+  `usage.{prompt,completion,total}_tokens`, and `context_truncated` (not an
+  OpenAI field: `true` if the context window filled up mid-generation and
+  the oldest half of it — possibly including the system prompt, which
+  starts there via the chat template — had to be dropped to keep going;
+  see issue #150).
 
 Deliberately minimal, matching this project's own pace (see "Known
 limitations and roadmap" below). Up to `--max-concurrent` requests (default

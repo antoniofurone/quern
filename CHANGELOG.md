@@ -23,6 +23,14 @@ own heading.
   real Hugging Face `transformers` library — issue #159's numeric-parity
   gap. `scripts/reference_logits.py` regenerates the hardcoded reference
   values if a family's prompt ever changes. (#159)
+- `CompletionResult::context_truncated` / the HTTP API's own
+  `context_truncated` response field: `true` once the sliding context
+  window has filled up during a generation and the decode loop has had to
+  drop the oldest half of it (possibly including the system prompt, which
+  starts there via the chat template) to keep going — previously silent,
+  with no signal to the caller that it happened. The CLI logs a stderr
+  warning for the same event instead, having no response object of its
+  own to attach a field to. (#150)
 
 ## [0.1.0] - 2026-12-28
 
