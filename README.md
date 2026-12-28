@@ -954,7 +954,30 @@ prompt starts with one of those only pays for a forward pass on the
 tokens past that point — verified byte-identical to a cold cache on a
 real model (see
 `generate::tests::prefix_cache_hit_matches_a_cold_cache_generation`,
-distilgpt2). What's still genuinely ahead: a scripted
+distilgpt2). The GPU offload path (#61/#77) only ever covered matmul,
+leaving attention, RoPE and RMSNorm running on the CPU even under
+`--gpu` — a gap closed in two separately verifiable steps. Issue #153
+(closed) added a real custom CUDA kernel for causal GQA/MQA attention
+plus a device-resident KV cache (so the growing cache isn't
+re-uploaded wholesale every decode step), wired into `llama.rs`,
+`qwen2.rs` and `qwen3.rs` (Gemma and GPT-2 stay CPU-only here too —
+neither holds a `gpu::Matmul` at all); measured on real hardware
+across three checkpoints: ~18.6x/~4.5x faster prefill/decode on dense
+`Qwen3-0.6B`, ~11.1x/~2.0x on `Llama-3.1-8B`, ~1.75x/~1.27x on the MoE
+`Qwen3-30B-A3B` (the smaller win there is expected — per-expert
+routing/SwiGLU matmuls, already GPU-bound in both cases, dominate
+per-token cost far more at that scale) — see
+`docs/benchmarks/gpu-attention-kernel.md`. Issue #163 (closed)
+followed up with RoPE and RMSNorm kernels, completing the set the
+original profiling had flagged; measured ~1.23x faster prefill on
+`Qwen3-0.6B`, with decode essentially flat within noise (expected:
+each decode step is a tiny per-token elementwise kernel launch, where
+host↔device transfer overhead competes with the compute win at this
+model size) — see `docs/benchmarks/gpu-rope-rmsnorm-kernel.md`. Both
+kernels still do their own independent host↔device round trip, not
+fused with the attention kernel or with each other; fusing them is
+left as possible future work if a bigger model's profile ever shows
+it matters. What's still genuinely ahead: a scripted
 correctness/behavior test battery for qualifying any of this on real
 checkpoints and rented/company hardware, not just one-off manual runs, is
 tracked separately (issue #66; distinct from issue #42's throughput-only
