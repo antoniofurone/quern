@@ -854,11 +854,17 @@ pub fn run(mut args: impl Iterator<Item = String>) {
 
     let stdout = std::io::stdout();
     let req = CompletionRequest { toks, stop_id, tool_stop_id, seed, max_new, sampling: &sampling, detect_tools: tools.is_some() };
-    complete(&model, req, None, None, |chunk| {
+    let result = complete(&model, req, None, None, |chunk| {
         print!("{chunk}");
         stdout.lock().flush().ok();
     });
     println!();
+    // Issue #150: the CLI has no response object to attach
+    // `context_truncated` to (unlike the server, see `completion_response`),
+    // so a visible stderr warning is this path's only way to surface it.
+    if result.context_truncated {
+        eprintln!("warning: context window filled up during generation; the oldest context (possibly including the system prompt) was dropped to keep generating");
+    }
 }
 
 /// The result of one autoregressive run: `text` is the full decoded
@@ -868,12 +874,19 @@ pub fn run(mut args: impl Iterator<Item = String>) {
 /// stop token, see `tool_stop_id` below) so the HTTP server (issue #6) can
 /// report it without a translation layer, and `tool_call` is whatever
 /// `chat::detect_tool_call` found in `text`, if `detect_tools` was set.
+/// `context_truncated` is issue #150's fix for a silent failure mode: once
+/// the sliding context window filled up during decoding, `complete` had to
+/// drop the oldest half of it (possibly including the system prompt, which
+/// starts there) to keep generating -- `true` here is the caller's only
+/// signal that happened, since the generated text itself still reads as a
+/// perfectly coherent response.
 pub(crate) struct CompletionResult {
     pub(crate) text: String,
     pub(crate) finish_reason: &'static str,
     pub(crate) tool_call: Option<chat::ToolCall>,
     pub(crate) prompt_tokens: usize,
     pub(crate) completion_tokens: usize,
+    pub(crate) context_truncated: bool,
 }
 
 /// Everything `complete` needs besides the model itself and the streaming
@@ -1010,6 +1023,11 @@ pub(crate) fn complete(
     let mut pending_bytes = Vec::new();
     let mut generated_text = String::new();
     let mut finish_reason = "length";
+    // Issue #150: set the first time the sliding window below has to drop
+    // the oldest half of context to keep decoding -- surfaced in
+    // `CompletionResult` so a caller finds out, instead of silently
+    // continuing under context the model can no longer see.
+    let mut context_truncated = false;
     let decode_start = Instant::now();
     for i in 0..max_new {
         let next = sample(&logits, sampling, &counts, &mut rng);
@@ -1032,6 +1050,21 @@ pub(crate) fn complete(
 
         if window.len() >= model.ctx() {
             let drop_n = (window.len() / 2).max(1);
+            // Issue #150: this unconditionally drops the oldest half,
+            // including the system prompt if it's still in `window` (it
+            // starts there, via the chat template) -- surfaced below
+            // rather than left silent, but not otherwise special-cased:
+            // see the issue for why preserving it specifically was left
+            // for a follow-up instead of done here.
+            if !context_truncated {
+                tracing::warn!(
+                    window_len = window.len(),
+                    ctx = model.ctx(),
+                    dropped_tokens = drop_n,
+                    "context window full: dropping the oldest half of context (may include the system prompt) and rebuilding the KV cache"
+                );
+            }
+            context_truncated = true;
             window.drain(0..drop_n);
             cache = Some(model.new_cache());
             forward_step(model, batcher, &window, 0, &mut cache);
@@ -1064,6 +1097,7 @@ pub(crate) fn complete(
         decode_tokens_per_sec = ((decode_tokens as f64 / (decode_ms / 1000.0).max(1e-6)) * 100.0).round() / 100.0,
         context_len = window.len(),
         finish_reason,
+        context_truncated,
         "generation complete"
     );
 
@@ -1091,7 +1125,7 @@ pub(crate) fn complete(
         tracing::info!(tool_name = %call.name, tool_arguments = %json::to_string(&call.arguments), "tool call rilevata nella risposta del modello");
     }
 
-    CompletionResult { text: generated_text, finish_reason, tool_call, prompt_tokens: start, completion_tokens: decode_tokens }
+    CompletionResult { text: generated_text, finish_reason, tool_call, prompt_tokens: start, completion_tokens: decode_tokens, context_truncated }
 }
 
 #[cfg(test)]
@@ -1368,4 +1402,42 @@ mod tests {
         assert_eq!(warm.text, cold.text);
         assert_eq!(warm.finish_reason, cold.finish_reason);
     }
+
+    /// Issue #150: once the sliding window fills `model.ctx()` and the
+    /// decode loop has to drop the oldest half of it, `complete` must say
+    /// so (`context_truncated: true`) instead of continuing silently.
+    ///
+    /// Pads the prompt to just under `distilgpt2`'s `ctx` (1024) with a
+    /// repeated valid token id, rather than generating ~1000 real tokens
+    /// one at a time to reach that length: this test cares only about the
+    /// eviction bookkeeping around the real forward pass, not about
+    /// realistic content, so a single padded prefill (one forward call)
+    /// reaching the same `window.len()` is the same test at a fraction of
+    /// the wall-clock cost. `stop_id: u32::MAX` (no real token can ever
+    /// match it) forces every one of `max_new`'s steps to actually run,
+    /// since a real model given a degenerate repeated-token prompt tends
+    /// to predict its own real `eos`/stop token almost immediately
+    /// otherwise, which would end the generation before the window ever
+    /// fills.
+    ///
+    /// `#[ignore]`d for the same reason as the test above.
+    #[test]
+    #[ignore = "loads a full real model -- run via `cargo test -- --ignored --test-threads=1`, see README's Testing section"]
+    fn complete_reports_context_truncated_once_the_window_fills() {
+        let model = LoadedModel::load("models/distilgpt2", 100, false, false, gpu::DEFAULT_MAX_VRAM_PCT).unwrap();
+        let mut toks = model.encode("The quick brown fox");
+        let pad_id = toks[0];
+        while toks.len() < model.ctx() - 6 {
+            toks.push(pad_id);
+        }
+
+        let params = default_params(0.0);
+        let req = CompletionRequest { toks, stop_id: u32::MAX, tool_stop_id: None, seed: 1, max_new: 12, sampling: &params, detect_tools: false };
+        let result = complete(&model, req, None, None, |_| {});
+
+        assert!(result.context_truncated, "window should have filled and triggered an eviction within these 12 steps");
+        assert_eq!(result.finish_reason, "length");
+    }
 }
+
+

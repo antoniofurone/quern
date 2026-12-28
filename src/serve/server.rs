@@ -564,6 +564,13 @@ fn completion_response(model_name: &str, result: &generate::CompletionResult) ->
     root.insert("model".to_string(), json::Value::Str(model_name.to_string()));
     root.insert("choices".to_string(), json::Value::Arr(vec![json::Value::Obj(choice)]));
     root.insert("usage".to_string(), json::Value::Obj(usage));
+    // Issue #150: a quern-specific extension field, not part of OpenAI's
+    // own shape -- `true` here is a caller's only way to find out the
+    // context window filled up mid-generation and the oldest half of it
+    // (possibly including the system prompt) had to be dropped to keep
+    // going, since the response text itself still reads as a perfectly
+    // coherent answer either way.
+    root.insert("context_truncated".to_string(), json::Value::Bool(result.context_truncated));
     json::Value::Obj(root)
 }
 
@@ -789,7 +796,14 @@ mod tests {
 
     #[test]
     fn completion_response_has_the_openai_chat_completion_shape() {
-        let result = generate::CompletionResult { text: "hello there".to_string(), finish_reason: "stop", tool_call: None, prompt_tokens: 5, completion_tokens: 2 };
+        let result = generate::CompletionResult {
+            text: "hello there".to_string(),
+            finish_reason: "stop",
+            tool_call: None,
+            prompt_tokens: 5,
+            completion_tokens: 2,
+            context_truncated: false,
+        };
         let resp = completion_response("my-model", &result);
         assert_eq!(resp.get("object").and_then(json::Value::as_str), Some("chat.completion"));
         assert_eq!(resp.get("model").and_then(json::Value::as_str), Some("my-model"));
@@ -803,6 +817,24 @@ mod tests {
         assert_eq!(usage.get("prompt_tokens").and_then(json::Value::as_usize), Some(5));
         assert_eq!(usage.get("completion_tokens").and_then(json::Value::as_usize), Some(2));
         assert_eq!(usage.get("total_tokens").and_then(json::Value::as_usize), Some(7));
+        assert_eq!(resp.get("context_truncated"), Some(&json::Value::Bool(false)));
+    }
+
+    /// Issue #150: the field a caller's only way to find out the context
+    /// window filled up mid-generation and the oldest half (possibly
+    /// including the system prompt) was silently dropped to keep going.
+    #[test]
+    fn completion_response_surfaces_context_truncated() {
+        let result = generate::CompletionResult {
+            text: "hello there".to_string(),
+            finish_reason: "length",
+            tool_call: None,
+            prompt_tokens: 500,
+            completion_tokens: 1000,
+            context_truncated: true,
+        };
+        let resp = completion_response("my-model", &result);
+        assert_eq!(resp.get("context_truncated"), Some(&json::Value::Bool(true)));
     }
 
     #[test]
@@ -813,6 +845,7 @@ mod tests {
             tool_call: Some(ToolCall { name: "get_weather".to_string(), arguments: json::parse(r#"{"city": "Paris"}"#).unwrap() }),
             prompt_tokens: 20,
             completion_tokens: 15,
+            context_truncated: false,
         };
         let resp = completion_response("my-model", &result);
         let choice = &resp.get("choices").and_then(json::Value::as_arr).unwrap()[0];
