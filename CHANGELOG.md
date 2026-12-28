@@ -13,7 +13,10 @@ PR, so this doesn't become a release bottleneck) — see (#158). The tag
 turns that run's `## [Unreleased]` section below into the new version's
 own heading.
 
-## [Unreleased]
+## [0.1.0] - 2026-12-28
+
+First tagged release — see `git log`/closed issues for everything that
+came before it; this changelog doesn't backfill that history.
 
 ### Added
 
