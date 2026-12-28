@@ -403,7 +403,14 @@ extern "C" __global__ void causal_gqa_attention(
     }
     __syncthreads();
 
-    float m = -INFINITY;
+    // -FLT_MAX, not -INFINITY: `nvrtc`'s default (headerless) compile has
+    // no `<cfloat>`/`<math_constants.h>` include path, so the `INFINITY`
+    // macro is undefined (confirmed on real hardware, RunPod, 2026-12-28
+    // -- NVRTC_ERROR_COMPILATION, "identifier \"INFINITY\" is
+    // undefined"). Every real score below is a finite dot product times
+    // `scale`, always `> -FLT_MAX`, so this sentinel is exactly
+    // equivalent to `-INFINITY` for this loop's first iteration.
+    float m = -3.402823466e38f;
     float l = 0.0f;
     float acc = 0.0f;
 
