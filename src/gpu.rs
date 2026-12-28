@@ -189,6 +189,46 @@
 //! time the way #111's own fix chain found three real bugs in a row --
 //! every risk this adds is confined to the widening kernel launch
 //! itself, already hardware-verified by #111's own single-call path.
+//!
+//! Issue #153 (part 1 of N -- RoPE and RMSNorm are left on the CPU for
+//! now, each its own separately verifiable follow-up) ports
+//! [`ops::causal_gqa_attention`](crate::ops::causal_gqa_attention) itself
+//! to the GPU. Unlike every GEMM above, attention isn't one cuBLAS call
+//! (causal masking and softmax sit between two matmul-shaped ops), so
+//! this needs a genuine custom kernel -- [`CAUSAL_GQA_ATTENTION_KERNEL_SRC`]
+//! below, `nvrtc`-compiled once in [`GpuMatmul::new`] exactly like
+//! [`BF16_BITS_TO_F32_KERNEL_SRC`]/[`INT8_BITS_TO_F32_KERNEL_SRC`] above
+//! (same tolerate-`nvrtc`-failure, degrade-to-CPU posture). One thread
+//! block per `(query head, query row)`, one thread per `head_dim`
+//! element, using the standard single-pass "online softmax" rescaling
+//! trick (running max/sum, rescaled on every update) instead of
+//! materializing a score row in shared memory -- a context-length-sized
+//! buffer wouldn't fit once the context gets long. Deliberately the
+//! simple, unfused version, not tiled/warp-optimized for throughput: every
+//! GEMM path above started this way too (#61's first cuBLAS call) and was
+//! optimized in later, separate issues (#101, #111, #116, #124) once a
+//! correct version existed to measure against.
+//!
+//! The other half of #153's scope -- "keep the KV cache on-device instead
+//! of round-tripping it every step" -- is [`GpuKvCache`]: a per-sequence
+//! (not per-model, unlike the weight caches above) device-resident mirror
+//! of a `LayerCache`'s `k`/`v`. The host `Vec<f32>` stays the source of
+//! truth and the CPU fallback's input, completely unchanged, at its
+//! existing negligible `extend_from_slice` cost; the device mirror is
+//! reconciled against it on every call by [`GpuMatmul::sync_kv_cache`]:
+//! the common case only uploads the *new* tokens into existing spare
+//! capacity (`CudaSlice::slice_mut`/`memcpy_htod`, no reallocation -- this
+//! is what avoids the O(context length) per-step transfer #153 flags as
+//! the real cost of a naive port); capacity doubles (full fresh upload
+//! from the host, amortized O(1) per token overall, same as `Vec`'s own
+//! growth) only on the first call for a sequence or when it's exceeded.
+//! No device-to-device copy anywhere -- deliberately, to avoid needing an
+//! API this codebase had never exercised before. `gpu_cache` is reset to
+//! `None` (triggering a fresh resync next time) on any GPU error for that
+//! call, and whenever a `LayerCache` is `Clone`d (the server's prefix
+//! cache, issue #21): both are "the device and host might disagree now"
+//! situations the resync path already handles correctly with no extra
+//! code.
 
 #[cfg(feature = "gpu")]
 use cudarc::cublas::sys::{cublasOperation_t, cublasSgemmBatched};
@@ -303,6 +343,155 @@ fn int8_widen_launch_config(row_width: usize, rows: usize) -> LaunchConfig {
         shared_mem_bytes: 0,
     }
 }
+
+/// Source for the causal GQA/MQA attention kernel compiled in
+/// [`GpuMatmul::new`] (issue #153, see this module's own doc comment for
+/// the algorithm and why it's a custom kernel rather than cuBLAS). One
+/// block per `(query head, query row)` -- `blockIdx.x`/`blockIdx.y` --
+/// one thread per `head_dim` element (`threadIdx.x`, padded up to the
+/// block's own size when `head_dim` isn't a power of two: those extra
+/// threads contribute `0` to the reduction and never write `out`).
+/// `q`/`k`/`v`/`out` are laid out exactly as
+/// [`ops::causal_gqa_attention`](crate::ops::causal_gqa_attention)'s own
+/// doc comment specifies (`q`/`out`: `t x heads*head_dim`; `k`/`v`:
+/// `position x kv_heads*head_dim`) -- same GQA head grouping
+/// (`kvh = qh / (heads/kv_heads)`), same causal bound
+/// (`j` from `0` to `start_pos+i` inclusive), same `1/sqrt(head_dim)`
+/// scale, so the two are numerically comparable modulo float
+/// accumulation-order ULPs (verified against it directly in
+/// `causal_gqa_attention_matches_cpu_on_random_input` below).
+///
+/// Dynamic shared memory holds two arrays back to back: `head_dim`
+/// floats for this block's own query vector (loaded once, reused across
+/// every `j`), then `blockDim.x` floats as tree-reduction scratch for the
+/// dot product -- see [`causal_gqa_attention_launch_config`] for how
+/// their combined byte size is computed for the launch. The dot product
+/// is recomputed once per block (not once per thread) and broadcast via
+/// that same shared scratch (`red[0]` after the reduction) rather than
+/// redundantly recomputed per output element, the way a naive
+/// per-thread-independent-dot-product version would.
+///
+/// Softmax itself uses the standard single-pass "online"/"streaming"
+/// rescaling trick (running max/sum, rescaled on every update -- see this
+/// module's own doc comment) instead of the two-pass max-then-exp-sum
+/// `ops::softmax` uses on a materialized score row: there is no
+/// `O(context length)` buffer here to materialize one into in the first
+/// place, by design.
+#[cfg(feature = "gpu")]
+const CAUSAL_GQA_ATTENTION_KERNEL_SRC: &str = r#"
+extern "C" __global__ void causal_gqa_attention(
+    const float* q, const float* k, const float* v, float* out,
+    int t, int heads, int kv_heads, int head_dim, int start_pos, float scale)
+{
+    int qh = blockIdx.x;
+    int i  = blockIdx.y;
+    int e  = threadIdx.x;
+    int queries_per_kv = heads / kv_heads;
+    int kvh = qh / queries_per_kv;
+    int q_dim = heads * head_dim;
+    int kv_dim = kv_heads * head_dim;
+    int pos_i = start_pos + i;
+
+    extern __shared__ float shmem[];
+    float* q_sh = shmem;
+    float* red = shmem + head_dim;
+
+    float qv = 0.0f;
+    if (e < head_dim) {
+        qv = q[i * q_dim + qh * head_dim + e];
+        q_sh[e] = qv;
+    }
+    __syncthreads();
+
+    float m = -INFINITY;
+    float l = 0.0f;
+    float acc = 0.0f;
+
+    for (int j = 0; j <= pos_i; ++j) {
+        red[e] = (e < head_dim) ? q_sh[e] * k[j * kv_dim + kvh * head_dim + e] : 0.0f;
+        __syncthreads();
+        for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+            if (e < s) {
+                red[e] += red[e + s];
+            }
+            __syncthreads();
+        }
+        float score = red[0] * scale;
+        __syncthreads();
+
+        float new_m = fmaxf(m, score);
+        float corr = expf(m - new_m);
+        float p = expf(score - new_m);
+        l = l * corr + p;
+        float vv = (e < head_dim) ? v[j * kv_dim + kvh * head_dim + e] : 0.0f;
+        acc = acc * corr + p * vv;
+        m = new_m;
+    }
+
+    if (e < head_dim) {
+        out[i * q_dim + qh * head_dim + e] = acc / l;
+    }
+}
+"#;
+
+/// Thread-block width for [`CAUSAL_GQA_ATTENTION_KERNEL_SRC`]: the
+/// smallest power of two at least `head_dim` (the reduction loop in the
+/// kernel assumes a power-of-two block size) and at least one warp (32),
+/// so a tiny `head_dim` still fills a whole warp instead of launching a
+/// pathologically small block.
+#[cfg(feature = "gpu")]
+fn causal_gqa_attention_block_dim(head_dim: usize) -> u32 {
+    (head_dim.max(1).next_power_of_two()).max(32) as u32
+}
+
+/// Builds the [`LaunchConfig`] [`CAUSAL_GQA_ATTENTION_KERNEL_SRC`] needs:
+/// one block per `(query head, query row)`, and dynamic shared memory
+/// sized for the kernel's own two back-to-back arrays (see its doc
+/// comment): `head_dim` floats for the query vector plus `block_dim`
+/// floats of reduction scratch.
+#[cfg(feature = "gpu")]
+fn causal_gqa_attention_launch_config(heads: usize, t: usize, head_dim: usize) -> LaunchConfig {
+    let block_dim = causal_gqa_attention_block_dim(head_dim);
+    LaunchConfig {
+        grid_dim: (heads as u32, t as u32, 1),
+        block_dim: (block_dim, 1, 1),
+        shared_mem_bytes: (head_dim as u32 + block_dim) * std::mem::size_of::<f32>() as u32,
+    }
+}
+
+/// Minimum device-resident KV cache capacity, in positions, a
+/// [`GpuKvCache`] ever allocates (issue #153) -- avoids a pathologically
+/// small first allocation (and the immediate doubling-reallocation that
+/// would follow) for a sequence that starts with just one or two tokens.
+/// Arbitrary beyond "large enough that most short requests never need to
+/// grow it at all"; unlike the weight caches above, there's no VRAM
+/// budget concern here worth tuning against -- one sequence's KV cache at
+/// this size is a few hundred KB at most, negligible next to a model's
+/// own weights.
+#[cfg(feature = "gpu")]
+const MIN_GPU_KV_CACHE_CAPACITY: usize = 128;
+
+/// A device-resident mirror of one `LayerCache`'s `k`/`v` (issue #153,
+/// see this module's own doc comment) -- one per layer, per sequence
+/// (owned by each arch module's own `LayerCache`, *not* shared the way
+/// `GpuMatmul`'s weight caches are shared across every sequence a model
+/// serves). `len` is how many positions are actually valid right now;
+/// `cap` is how many the current allocation holds (`cap >= len` always).
+/// Reconciled against the host `k`/`v` `Vec<f32>` truth by
+/// [`GpuMatmul::sync_kv_cache`] on every call, never mutated any other
+/// way. The `cfg(not(feature = "gpu"))` variant is never constructed --
+/// it exists purely so every arch module's `LayerCache` can hold an
+/// `Option<GpuKvCache>` field unconditionally, with no
+/// `cfg(feature = "gpu")` needed at that call site at all.
+#[cfg(feature = "gpu")]
+pub struct GpuKvCache {
+    k: CudaSlice<f32>,
+    v: CudaSlice<f32>,
+    len: usize,
+    cap: usize,
+}
+#[cfg(not(feature = "gpu"))]
+pub struct GpuKvCache;
 
 /// Whether a CUDA device is actually available and could be initialized --
 /// not just "some NVIDIA driver file exists" the way `hw::gpu_summary`'s
@@ -629,6 +818,43 @@ impl Matmul {
             None
         }
     }
+
+    /// GPU/CPU dispatcher for `ops::causal_gqa_attention` (issue #153,
+    /// see this module's own doc comment) -- every arch module's
+    /// `forward`/`forward_batch` calls this instead of
+    /// `ops::causal_gqa_attention` directly, the same way they already
+    /// call this struct's other methods instead of `ops::matmul_wt`
+    /// directly. `k_all`/`v_all` are the caller's *already-appended*
+    /// host `Vec<f32>` KV cache (same contract as
+    /// `ops::causal_gqa_attention` itself); `gpu_cache` is that same
+    /// caller's own `LayerCache`'s device-mirror field, reconciled
+    /// against `k_all`/`v_all` on the GPU path and left untouched
+    /// (always `None`) on the CPU path. A GPU call that fails resets
+    /// `gpu_cache` to `None` (so the next call resyncs cleanly, exactly
+    /// the same "device and host might disagree now" case a `LayerCache`
+    /// `Clone` already has to handle) and falls back to the CPU for that
+    /// one call -- same "degrade, don't crash" posture as every other GPU
+    /// call in this file.
+    #[allow(clippy::too_many_arguments)]
+    pub fn causal_gqa_attention(&self, q: &[f32], k_all: &[f32], v_all: &[f32], gpu_cache: &mut Option<GpuKvCache>, tn: usize, heads: usize, kv_heads: usize, head_dim: usize, start_pos: usize) -> Vec<f32> {
+        #[cfg(feature = "gpu")]
+        {
+            if let Some(gpu) = &self.gpu {
+                match gpu.causal_gqa_attention(q, k_all, v_all, gpu_cache, tn, heads, kv_heads, head_dim, start_pos) {
+                    Ok(att) => return att,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "GPU causal attention failed for this call; falling back to the CPU");
+                        *gpu_cache = None;
+                    }
+                }
+            }
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            let _ = gpu_cache;
+        }
+        crate::ops::causal_gqa_attention(q, k_all, v_all, tn, heads, kv_heads, head_dim, start_pos)
+    }
 }
 
 #[cfg(feature = "gpu")]
@@ -727,6 +953,13 @@ pub struct GpuMatmul {
     /// degrades to [`GpuMatmul::matmul_wt_cached`]'s own `f32` path
     /// (today's behavior) instead of this one.
     int8_to_f32: Option<CudaFunction>,
+    /// Same tolerate-`nvrtc`-failure contract as `bf16_to_f32`/
+    /// `int8_to_f32` above, for [`CAUSAL_GQA_ATTENTION_KERNEL_SRC`]
+    /// (issue #153): `None` on the same `nvrtc`-unavailable failure, in
+    /// which case [`Matmul::causal_gqa_attention`] falls back to
+    /// [`ops::causal_gqa_attention`](crate::ops::causal_gqa_attention) on
+    /// the CPU for every call, same as a real launch/runtime error would.
+    causal_gqa_attention: Option<CudaFunction>,
 }
 
 /// A quantized weight's device-resident upload (issue #118): the raw
@@ -809,6 +1042,22 @@ impl GpuMatmul {
                 None
             }
         };
+        // Same tolerate-and-degrade posture as `bf16_to_f32`/`int8_to_f32`
+        // above (issue #153): a working CUDA driver with no `nvrtc`
+        // toolkit degrades attention straight to `ops::causal_gqa_attention`
+        // on the CPU instead of losing GPU offload entirely over this one
+        // kernel.
+        let causal_gqa_attention = match cudarc::nvrtc::compile_ptx_with_opts(CAUSAL_GQA_ATTENTION_KERNEL_SRC, Default::default())
+            .map_err(|e| format!("nvrtc compile failed: {e:?}"))
+            .and_then(|ptx| ctx.load_module(ptx).map_err(|e| format!("module load failed: {e:?}")))
+            .and_then(|module| module.load_function("causal_gqa_attention").map_err(|e| format!("function lookup failed: {e:?}")))
+        {
+            Ok(f) => Some(f),
+            Err(e) => {
+                tracing::warn!(error = %e, "causal GQA attention GPU kernel unavailable; attention will fall back to the CPU");
+                None
+            }
+        };
         Ok(Self {
             ctx,
             blas,
@@ -832,6 +1081,7 @@ impl GpuMatmul {
             convert_ns: std::sync::atomic::AtomicU64::new(0),
             bf16_to_f32,
             int8_to_f32,
+            causal_gqa_attention,
         })
     }
 
@@ -1628,6 +1878,101 @@ impl GpuMatmul {
         self.dtoh_ns.fetch_add(dtoh_start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(out)
     }
+
+    /// Reconciles `gpu_cache` against the host `k_all`/`v_all` truth
+    /// (issue #153, see this module's own doc comment on [`GpuKvCache`]):
+    /// `k_all`/`v_all` must already include the new `tn` positions (same
+    /// "caller appends first" contract as
+    /// `ops::causal_gqa_attention`'s own doc comment), so
+    /// `k_all.len() / kv_dim - tn` is how many positions the device
+    /// mirror *should* already hold if it's still in sync.
+    ///
+    /// Common case (in sync, spare capacity): uploads only the new `tn`
+    /// rows into the existing allocation's unused tail via
+    /// `CudaSlice::slice_mut`/`stream.memcpy_htod` -- no reallocation, no
+    /// re-upload of anything already resident. Resync case (first call
+    /// for this cache, capacity exceeded, or `gpu_cache` was `None` --
+    /// after a prior GPU error or a `LayerCache` `Clone`): allocates a
+    /// fresh buffer sized `max(total_len, old_cap * 2)` and uploads the
+    /// *entire* current `k_all`/`v_all`. See the module doc comment for
+    /// why this is amortized O(1) per token overall despite looking like
+    /// a full re-upload here.
+    fn sync_kv_cache(&self, stream: &Arc<CudaStream>, gpu_cache: &mut Option<GpuKvCache>, k_all: &[f32], v_all: &[f32], kv_dim: usize, tn: usize) -> Result<(), String> {
+        let total_len = k_all.len() / kv_dim;
+        let prev_len = total_len - tn;
+        let in_sync_with_room = matches!(gpu_cache, Some(c) if c.len == prev_len && total_len <= c.cap);
+        if in_sync_with_room {
+            let c = gpu_cache.as_mut().expect("in_sync_with_room implies Some");
+            stream
+                .memcpy_htod(&k_all[prev_len * kv_dim..total_len * kv_dim], &mut c.k.slice_mut(prev_len * kv_dim..total_len * kv_dim))
+                .map_err(|e| format!("KV cache host->device append (k) failed: {e:?}"))?;
+            stream
+                .memcpy_htod(&v_all[prev_len * kv_dim..total_len * kv_dim], &mut c.v.slice_mut(prev_len * kv_dim..total_len * kv_dim))
+                .map_err(|e| format!("KV cache host->device append (v) failed: {e:?}"))?;
+            c.len = total_len;
+            return Ok(());
+        }
+        let new_cap = match gpu_cache {
+            Some(c) => total_len.max(c.cap * 2),
+            None => total_len.max(MIN_GPU_KV_CACHE_CAPACITY),
+        };
+        let mut k_dev = stream.alloc_zeros::<f32>(new_cap * kv_dim).map_err(|e| format!("KV cache device alloc (k) failed: {e:?}"))?;
+        let mut v_dev = stream.alloc_zeros::<f32>(new_cap * kv_dim).map_err(|e| format!("KV cache device alloc (v) failed: {e:?}"))?;
+        stream.memcpy_htod(k_all, &mut k_dev.slice_mut(0..total_len * kv_dim)).map_err(|e| format!("KV cache host->device copy (k) failed: {e:?}"))?;
+        stream.memcpy_htod(v_all, &mut v_dev.slice_mut(0..total_len * kv_dim)).map_err(|e| format!("KV cache host->device copy (v) failed: {e:?}"))?;
+        *gpu_cache = Some(GpuKvCache { k: k_dev, v: v_dev, len: total_len, cap: new_cap });
+        Ok(())
+    }
+
+    /// GPU counterpart of `ops::causal_gqa_attention` (issue #153): syncs
+    /// `gpu_cache` (see [`GpuMatmul::sync_kv_cache`]), uploads `q`,
+    /// launches [`CAUSAL_GQA_ATTENTION_KERNEL_SRC`], and downloads the
+    /// attention output. `Err` on any failure -- including
+    /// `causal_gqa_attention` (the compiled kernel) being `None`, i.e.
+    /// `nvrtc` unavailable on this machine -- for [`Matmul::causal_gqa_attention`]
+    /// to fall back to the CPU for that call.
+    #[allow(clippy::too_many_arguments)]
+    pub fn causal_gqa_attention(&self, q: &[f32], k_all: &[f32], v_all: &[f32], gpu_cache: &mut Option<GpuKvCache>, tn: usize, heads: usize, kv_heads: usize, head_dim: usize, start_pos: usize) -> Result<Vec<f32>, String> {
+        let kernel = self.causal_gqa_attention.as_ref().ok_or("causal GQA attention GPU kernel unavailable (nvrtc)")?;
+        let stream = self.ctx.default_stream();
+        let kv_dim = kv_heads * head_dim;
+        self.sync_kv_cache(&stream, gpu_cache, k_all, v_all, kv_dim, tn)?;
+        let cache = gpu_cache.as_ref().expect("sync_kv_cache always leaves gpu_cache populated on success");
+
+        let q_dim = heads * head_dim;
+        let q_dev = stream.clone_htod(q).map_err(|e| format!("host->device copy (q) failed: {e:?}"))?;
+        let mut out_dev = stream.alloc_zeros::<f32>(tn * q_dim).map_err(|e| format!("device alloc (attention output) failed: {e:?}"))?;
+
+        let cfg = causal_gqa_attention_launch_config(heads, tn, head_dim);
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let (t_i, heads_i, kv_heads_i, head_dim_i, start_pos_i) = (tn as i32, heads as i32, kv_heads as i32, head_dim as i32, start_pos as i32);
+        // Safety: the kernel trusts these claimed dimensions match the
+        // real buffers -- `t_i`/`heads_i`/`kv_heads_i`/`head_dim_i`/
+        // `start_pos_i` are derived entirely from this call's own
+        // `tn`/`heads`/`kv_heads`/`head_dim`/`start_pos` (not untrusted
+        // input); `q_dev` was just uploaded to exactly `tn*q_dim`
+        // elements; `cache.k`/`cache.v` hold at least
+        // `(start_pos+tn)*kv_dim` valid elements per `sync_kv_cache`'s
+        // own contract (`cache.len == total_len == start_pos+tn` after
+        // syncing); `out_dev` was just allocated to exactly `tn*q_dim`.
+        unsafe {
+            stream
+                .launch_builder(kernel)
+                .arg(&q_dev)
+                .arg(&cache.k)
+                .arg(&cache.v)
+                .arg(&mut out_dev)
+                .arg(&t_i)
+                .arg(&heads_i)
+                .arg(&kv_heads_i)
+                .arg(&head_dim_i)
+                .arg(&start_pos_i)
+                .arg(&scale)
+                .launch(cfg)
+        }
+        .map_err(|e| format!("causal GQA attention kernel launch failed: {e:?}"))?;
+        stream.clone_dtoh(&out_dev).map_err(|e| format!("device->host copy (attention output) failed: {e:?}"))
+    }
 }
 
 #[cfg(test)]
@@ -1743,6 +2088,52 @@ mod tests {
 
         for (e, g) in expected.iter().zip(actual.iter()) {
             assert!((e - g).abs() < 1e-3, "expected {e}, got {g}");
+        }
+    }
+
+    /// `GpuMatmul::causal_gqa_attention` (issue #153) must match
+    /// `ops::causal_gqa_attention` across plain multi-head (`kv_heads ==
+    /// heads`), GQA (`kv_heads < heads`), and MQA (`kv_heads == 1`)
+    /// grouping, and across a sequence of calls simulating a real
+    /// decode: a multi-token prefill (exercises `sync_kv_cache`'s resync
+    /// path, the device cache's first allocation) followed by two
+    /// single-token decode steps (exercises its common, in-sync-with-room
+    /// append path). Same skip/availability posture as
+    /// `matmul_wt_matches_cpu_on_random_input` above.
+    #[test]
+    #[cfg(feature = "gpu")]
+    fn causal_gqa_attention_matches_cpu_on_random_input() {
+        if !available() {
+            eprintln!("skipping: no CUDA device available");
+            return;
+        }
+        for &(heads, kv_heads, head_dim) in &[(4usize, 4usize, 8usize), (4, 2, 8), (4, 1, 8)] {
+            let gpu = GpuMatmul::new(DEFAULT_MAX_VRAM_PCT).expect("device available per the check above");
+            let mut rng = crate::rng::Rng::new(123);
+            let mut gpu_cache: Option<GpuKvCache> = None;
+            let mut host_k: Vec<f32> = Vec::new();
+            let mut host_v: Vec<f32> = Vec::new();
+            let q_dim = heads * head_dim;
+            let kv_dim = kv_heads * head_dim;
+            let mut start_pos = 0usize;
+
+            for &tn in &[3usize, 1, 1] {
+                let q: Vec<f32> = (0..tn * q_dim).map(|_| rng.uniform() * 2.0 - 1.0).collect();
+                let k_new: Vec<f32> = (0..tn * kv_dim).map(|_| rng.uniform() * 2.0 - 1.0).collect();
+                let v_new: Vec<f32> = (0..tn * kv_dim).map(|_| rng.uniform() * 2.0 - 1.0).collect();
+                host_k.extend_from_slice(&k_new);
+                host_v.extend_from_slice(&v_new);
+
+                let expected = crate::ops::causal_gqa_attention(&q, &host_k, &host_v, tn, heads, kv_heads, head_dim, start_pos);
+                let actual = gpu
+                    .causal_gqa_attention(&q, &host_k, &host_v, &mut gpu_cache, tn, heads, kv_heads, head_dim, start_pos)
+                    .expect("attention kernel should succeed on a real device");
+
+                for (e, g) in expected.iter().zip(actual.iter()) {
+                    assert!((e - g).abs() < 1e-3, "heads={heads} kv_heads={kv_heads} head_dim={head_dim} start_pos={start_pos}: expected {e}, got {g}");
+                }
+                start_pos += tn;
+            }
         }
     }
 
