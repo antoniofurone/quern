@@ -1,9 +1,10 @@
-# Coding-agent test battery (issue #141) via Google ADK, against a model
-# this project already supports (default: Qwen3-30B-A3B) instead of
-# building a new architecture (#134) just to find out whether one is
-# needed. Same five scenarios as lc/langchain_coding_agent_battery.py,
-# defined once in ../agent_battery_scenarios.py and shared unmodified so
-# both frameworks are graded on exactly the same tasks.
+# Coding-agent test battery (issues #141 and #140) via Google ADK,
+# against a model this project already supports (default: Qwen3-30B-A3B)
+# instead of building a new architecture (#134) just to find out whether
+# one is needed. Same seven scenarios as
+# lc/langchain_coding_agent_battery.py, defined once in
+# ../agent_battery_scenarios.py and shared unmodified so both frameworks
+# are graded on exactly the same tasks.
 #
 # Unlike the LangChain script, this one does not drive the tool loop
 # itself -- ADK's own `InMemoryRunner` already loops tool calls
@@ -57,6 +58,13 @@ from google.genai import types
 SCENARIO_TIMEOUT_S = 180.0
 
 
+# issue #140's parallel_tool_calls scenario wants to know whether the
+# model issued more than one tool call in a single turn. Unlike the
+# LangChain script, this one doesn't drive the request loop itself, but
+# each `Event` ADK yields still exposes `get_function_calls()` -- the raw
+# list of calls the model actually requested in that turn, before
+# execution -- so round sizes are measured directly from the event
+# stream, not inferred from `call_log`'s side effects.
 def logging_tools(call_log: list[tuple[str, dict]]):
     wrapped = []
     for fn in TOOLS:
@@ -78,10 +86,14 @@ async def run_scenario(model: LiteLlm, prompt: str) -> dict:
 
     started = time.monotonic()
     texts = []
+    call_rounds: list[int] = []
     timed_out = False
     try:
         async def drive():
             async for event in runner.run_async(user_id="local-user", session_id=session.id, new_message=message):
+                function_calls = event.get_function_calls()
+                if function_calls:
+                    call_rounds.append(len(function_calls))
                 if event.content and event.content.parts:
                     for part in event.content.parts:
                         if part.text:
@@ -91,7 +103,8 @@ async def run_scenario(model: LiteLlm, prompt: str) -> dict:
         timed_out = True
     elapsed = round(time.monotonic() - started, 2)
     final_text = ("(timed out after {}s without a final answer)".format(SCENARIO_TIMEOUT_S) if timed_out else "\n".join(texts))
-    return {"final_text": final_text, "calls": call_log, "elapsed_s": elapsed, "timed_out": timed_out}
+    parallel_calls_observed = any(n >= 2 for n in call_rounds)
+    return {"final_text": final_text, "calls": call_log, "call_rounds": call_rounds, "parallel_calls_observed": parallel_calls_observed, "elapsed_s": elapsed, "timed_out": timed_out}
 
 
 async def main_async(args) -> dict:
@@ -107,7 +120,8 @@ async def main_async(args) -> dict:
         r.update(verdict)
         r["name"] = scenario["name"]
         results.append(r)
-        print(f"{'PASS' if verdict['correct'] else 'FAIL'} ({r['elapsed_s']}s, {len(r['calls'])} tool calls) -- {verdict['reason']}")
+        parallel_note = " [parallel tool calls observed]" if r["parallel_calls_observed"] else ""
+        print(f"{'PASS' if verdict['correct'] else 'FAIL'} ({r['elapsed_s']}s, {len(r['calls'])} tool calls) -- {verdict['reason']}{parallel_note}")
 
     return {"framework": "adk", "model": args.model, "base_url": args.base_url, "no_think": args.no_think, "results": results, "passed": sum(r["correct"] for r in results), "total": len(results)}
 
