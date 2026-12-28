@@ -321,6 +321,19 @@ are each one question's full story.
   output on all four base-vs-PR pairs; VRAM delta (+640 to +1408 MiB,
   caching the embedding table on GPU for the first time) stays well
   within budget at these model sizes.
+- [`moe-expert-selection-skew.md`](moe-expert-selection-skew.md) — issue #161's
+  "measure before you build" step for #113's frequency-aware-eviction
+  idea: is real MoE expert selection skewed enough for a GDSF-style
+  policy to beat plain LRU, or close enough to uniform that it
+  wouldn't help? New opt-in instrumentation
+  (`QUERN_LOG_EXPERT_PICKS=1`, `qwen3.rs`'s `expert_picks`) plus a
+  diagnostic across **eight different-topic prompts** (not #116's
+  single Mars prompt, which can't separate topic-locality from real
+  frequency skew). **Run, on RunPod, H100 80GB** — selection is close
+  to uniform (merged per-layer top3_share: 6.6-14.8%, median 11.2%;
+  every layer touches 101-124 of 128 experts across just 8 prompts).
+  **Recommendation: close #161 as "measured, not worth it"** rather
+  than writing the eviction-policy code.
 - [`raw/`](raw/) — the unedited log output `run_gpu_qualification.sh` downloads
   from each run, one file per run, timestamped and tagged by provider in
   the name (`-runpod-`, or `-gcp-`/untagged for the two kept for future
