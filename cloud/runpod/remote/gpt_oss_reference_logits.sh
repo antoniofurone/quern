@@ -70,15 +70,31 @@ echo "== Step 1: extract quern's own token ids for 'The quick brown fox' ==" | t
 # was, since it doesn't depend on any stream the harness might touch.
 TOKEN_IDS_FILE="$HOME/quern-gpt-oss-token-ids.txt"
 rm -f "$TOKEN_IDS_FILE"
+# The marker line (`let toks: Vec<usize> = bpe.encode(...)`) isn't
+# unique by itself -- confirmed the hard way: this project's own
+# incremental_forward_matches_single_pass_forward test (above this one
+# in the file) has the exact same line, and a plain first-occurrence
+# str.replace() patched *that* test instead, silently -- it still
+# passed (its own assertions are unrelated to the file write), so
+# nothing looked wrong until the expected file never appeared. Anchors
+# on this test's own unique #[ignore] placeholder text first, then
+# only looks for the marker *after* that point in the file.
 python3 <<PYEOF
 path = "src/arch/gpt_oss.rs"
 with open(path) as f:
     src = f.read()
 
+anchor = "loads a full real model and needs reference_logits.py's real output filled in -- see this test's own doc comment"
+anchor_idx = src.find(anchor)
+assert anchor_idx != -1, "expected logits_match_real_transformers_reference's own #[ignore] placeholder text not found -- has it already been filled in?"
+
 marker = 'let toks: Vec<usize> = bpe.encode("The quick brown fox").into_iter().map(|t| t as usize).collect();'
-assert marker in src, "expected marker line not found in logits_match_real_transformers_reference"
+marker_idx = src.find(marker, anchor_idx)
+assert marker_idx != -1, "expected marker line not found after logits_match_real_transformers_reference's own anchor"
+
 write_call = 'std::fs::write("$TOKEN_IDS_FILE", format!("{:?}", toks)).expect("write token ids");'
-patched = src.replace(marker, marker + '\n        ' + write_call, 1)
+insert_at = marker_idx + len(marker)
+patched = src[:insert_at] + '\n        ' + write_call + src[insert_at:]
 with open(path, "w") as f:
     f.write(patched)
 PYEOF
