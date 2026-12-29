@@ -55,14 +55,6 @@ CUMULATIVE_FIELDS = [
     # real disk I/O (major) from in-memory BF16->F32 conversion that
     # merely touched an already-resident page (minor).
     "cpu_moe_decode_minflt", "cpu_moe_decode_majflt",
-    # Issue #134's CPU-only expert-row cache (GptOssModel::expert_row_cache):
-    # byte-weighted hit/miss counts, split gate_up ("_gu")/down ("_down")
-    # since the two differ enough in size (63.3MiB vs 31.6MiB F32 rows)
-    # that a combined count would hide which one dominates bytes saved
-    # vs. still paid for. Always-on, like cpu_moe_decode_ns above; all
-    # eight stay 0 for the lifetime of a --gpu run.
-    "expert_cache_hits_gu", "expert_cache_hit_bytes_gu", "expert_cache_misses_gu", "expert_cache_miss_bytes_gu",
-    "expert_cache_hits_down", "expert_cache_hit_bytes_down", "expert_cache_misses_down", "expert_cache_miss_bytes_down",
     # Snapshot, not additive (GpuMatmul::weight_cache_bf16_budget_bytes
     # -- see its own doc comment): read the last record's own value as
     # an absolute figure, never subtract between records.
@@ -206,7 +198,7 @@ if "cpu_moe_decode_ns" in decode[-1] and "cpu_moe_decode_ns" in prefill:
     cpu_matmul_ns = decode[-1]["cpu_moe_matmul_ns"] - steady_prev["cpu_moe_matmul_ns"]
     cpu_total_ns = cpu_decode_ns + cpu_matmul_ns
     print("")
-    print(f"expert_mlp's CPU-only-path time split over the {m} steady-state steps (0/0 on a --gpu run -- this branch is never reached then; decode_ns is tensor_row's own BF16->F32 widen of this expert's whole row on an expert-row-cache *miss* only -- issue #134's follow-up cache below shows how often that still happens -- matmul_ns is ops::matmul itself):")
+    print(f"expert_mlp's CPU-only-path time split over the {m} steady-state steps (0/0 on a --gpu run -- this branch is never reached then; decode_ns is tensor_row's own uncached BF16->F32 widen of this expert's whole row, matmul_ns is ops::matmul itself):")
     print(f"  decode={cpu_decode_ns/1e6:.2f}ms  matmul={cpu_matmul_ns/1e6:.2f}ms  (sum={cpu_total_ns/1e6:.2f}ms)")
     if cpu_total_ns > 0:
         print(f"  share: decode={100*cpu_decode_ns/cpu_total_ns:.1f}%  matmul={100*cpu_matmul_ns/cpu_total_ns:.1f}%")
@@ -232,18 +224,6 @@ if "ram_cache_hits" in decode[-1] and "ram_cache_hits" in prefill:
     total = hits + misses
     hit_rate = 100 * hits / total if total else float("nan")
     print(f"Host-RAM weight cache over all {n} decode steps (cumulative): hits={hits} misses={misses} hit_rate={hit_rate:.1f}% miss_bytes={miss_bytes} ({miss_bytes / 1e6:.1f} MB decoded on misses)")
-
-if "expert_cache_hits_gu" in decode[-1] and "expert_cache_hits_gu" in prefill:
-    print("")
-    print(f"CPU-only-path expert-row cache over all {n} decode steps (cumulative; issue #134's follow-up to the decode/matmul split above -- always 0/0 on a --gpu run):")
-    for label, suffix in (("gate_up", "gu"), ("down", "down")):
-        hits = decode[-1][f"expert_cache_hits_{suffix}"] - prefill[f"expert_cache_hits_{suffix}"]
-        hit_bytes = decode[-1][f"expert_cache_hit_bytes_{suffix}"] - prefill[f"expert_cache_hit_bytes_{suffix}"]
-        misses = decode[-1][f"expert_cache_misses_{suffix}"] - prefill[f"expert_cache_misses_{suffix}"]
-        miss_bytes = decode[-1][f"expert_cache_miss_bytes_{suffix}"] - prefill[f"expert_cache_miss_bytes_{suffix}"]
-        total = hits + misses
-        hit_rate = 100 * hits / total if total else float("nan")
-        print(f"  {label}: hits={hits} ({hit_bytes/1e6:.1f} MB saved)  misses={misses} ({miss_bytes/1e6:.1f} MB decoded)  hit_rate={hit_rate:.1f}%")
 
 if "moe_cold_misses" in decode[-1] and "moe_cold_misses" in prefill:
     cold = decode[-1]["moe_cold_misses"] - prefill["moe_cold_misses"]

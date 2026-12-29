@@ -296,50 +296,6 @@ mod tests {
         assert_eq!(cache.len(), 1);
     }
 
-    /// Not a test of `BoundedCache` itself (the test just above already
-    /// confirms it inserts an oversized entry anyway, overshooting its
-    /// own budget) -- this documents the guard a caller needs to add at
-    /// its own call site to *avoid* that overshoot, exactly the idiom
-    /// `gpt_oss.rs`'s `cached_expert_row_f32` uses (issue #134, a
-    /// Copilot review point on that cache's first version): check
-    /// `bytes <= cache.budget_bytes()` before calling `insert`, skipping
-    /// it (not erroring) when it wouldn't fit, and still returning the
-    /// freshly-decoded value to the caller either way -- the whole
-    /// point of a cache that's allowed a budget of exactly 0 (a real
-    /// case here, see `GptOssModel::load`'s own `moe_cache_budget`) is
-    /// graceful degradation to "no caching", never a crash or a
-    /// budget violation.
-    #[test]
-    fn a_caller_that_checks_budget_bytes_before_inserting_skips_an_oversized_entry_instead_of_overshooting() {
-        let mut cache: BoundedCache<&str, u32> = BoundedCache::new(10);
-        let bytes = 1_000;
-        if bytes <= cache.budget_bytes() {
-            cache.insert("huge", 1, bytes);
-        }
-        assert_eq!(cache.get(&"huge"), None, "the guard should have skipped this insert entirely");
-        assert_eq!(cache.used_bytes(), 0, "no partial/overshot accounting left behind");
-
-        // A budget of exactly 0 (the real `moe_cache_budget` case when
-        // `--max-ram-pct` leaves nothing over for this cache) must skip
-        // every insert, not just oversized ones.
-        let mut zero_budget_cache: BoundedCache<&str, u32> = BoundedCache::new(0);
-        let small = 1;
-        if small <= zero_budget_cache.budget_bytes() {
-            zero_budget_cache.insert("tiny", 1, small);
-        }
-        assert_eq!(zero_budget_cache.get(&"tiny"), None);
-        assert_eq!(zero_budget_cache.used_bytes(), 0);
-
-        // An item that genuinely fits is still cached normally -- the
-        // guard only ever skips, never degrades the ordinary case.
-        let mut cache2: BoundedCache<&str, u32> = BoundedCache::new(10);
-        let fits = 5;
-        if fits <= cache2.budget_bytes() {
-            cache2.insert("fits", 7, fits);
-        }
-        assert_eq!(cache2.get(&"fits"), Some(7));
-    }
-
     #[test]
     fn an_oversized_entry_is_evicted_by_the_next_insert() {
         let mut cache: BoundedCache<&str, u32> = BoundedCache::new(10);
