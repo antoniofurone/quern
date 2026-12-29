@@ -25,10 +25,26 @@ Usage:
     python3 scripts/fetch_hf_model.py --repo google/gemma-2b --out models/gemma-2b
 """
 import argparse
+import http.client
 import json
 import os
+import time
 import urllib.error
 import urllib.request
+
+# HTTP status codes worth retrying (transient server-side trouble), as
+# opposed to 404 (this repo's family genuinely doesn't have this file)
+# or 401/403 (a real access problem no retry would fix) -- both handled
+# separately in `fetch` below.
+RETRYABLE_HTTP_CODES = (500, 502, 503, 504)
+
+# Network-level exceptions worth retrying: a connection that dropped or
+# timed out partway through a transfer, not a problem with the request
+# itself. `urllib.error.URLError` also covers `HTTPError` (its own
+# subclass) -- `fetch` always catches `HTTPError` first, so by the time
+# this tuple's `URLError` branch runs, it's already a non-HTTP failure
+# (DNS, TCP reset, etc).
+RETRYABLE_NETWORK_ERRORS = (TimeoutError, ConnectionResetError, ConnectionAbortedError, BrokenPipeError, http.client.IncompleteRead, urllib.error.URLError)
 
 # Every file that some supported family might need. Tried in this order;
 # a 404 just means "this repo's family doesn't use this file".
@@ -63,35 +79,84 @@ def read_token(token_file: str) -> str | None:
     return None
 
 
-def fetch(repo: str, filename: str, out_dir: str, token: str | None) -> bool:
-    """Downloads `filename` to `out_dir`. Returns False (and leaves no
-    file behind) if the repo doesn't have it (404) -- that's expected for
-    the files outside this repo's own family, not an error."""
-    url = f"https://huggingface.co/{repo}/resolve/main/{filename}"
-    dest = os.path.join(out_dir, filename)
-    req = urllib.request.Request(url)
+def remote_size(url: str, token: str | None) -> int | None:
+    """The file's size per a HEAD request, or `None` on any failure
+    (404, a repo/CDN that doesn't support HEAD cleanly, a network
+    hiccup) -- deliberately not distinguishing *why*, since every
+    failure case here has the same safe fallback: `fetch` just downloads
+    normally, exactly as if this check didn't exist."""
+    req = urllib.request.Request(url, method="HEAD")
     if token:
         req.add_header("Authorization", f"Bearer {token}")
     try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            print(f"scarico {url} -> {dest}")
-            with open(dest, "wb") as f:
-                while True:
-                    chunk = resp.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    f.write(chunk)
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            length = resp.headers.get("Content-Length")
+            return int(length) if length is not None else None
+    except Exception:
+        return None
+
+
+def fetch(repo: str, filename: str, out_dir: str, token: str | None, max_retries: int = 5) -> bool:
+    """Downloads `filename` to `out_dir`. Returns False (and leaves no
+    file behind) if the repo doesn't have it (404) -- that's expected for
+    the files outside this repo's own family, not an error.
+
+    Skips the download entirely if `dest` already exists with exactly the
+    byte size the server reports (a cheap HEAD request) -- so re-running
+    this script after a crash partway through a large, many-shard model
+    doesn't re-fetch every shard already complete on disk, only the one
+    that was interrupted (and whatever came after it). Retries up to
+    `max_retries` times, with exponential backoff, on a transient
+    connection/read failure or a 5xx server error (issue #134: a 38GB,
+    9-shard download died on shard 6/9 from a single read timeout, with
+    no retry and -- before the skip-if-complete check above existed --
+    no way to resume without re-fetching shards 1-5 too). Each retry
+    restarts *this* file's download from scratch, not a byte-range
+    resume: HF's CDN redirects make that meaningfully harder to get
+    right, and this function's own worst case for one retry (one
+    safetensors shard) is a few GB, not the whole model."""
+    url = f"https://huggingface.co/{repo}/resolve/main/{filename}"
+    dest = os.path.join(out_dir, filename)
+
+    expected_size = remote_size(url, token)
+    if expected_size is not None and os.path.isfile(dest) and os.path.getsize(dest) == expected_size:
+        print(f"gia' presente, salto: {dest} ({expected_size} byte)")
         return True
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            return False
-        if e.code in (401, 403):
-            raise SystemExit(
-                f"{url}: accesso negato (HTTP {e.code}). Se e' un repo con licenza da accettare "
-                "(es. google/gemma-2b), accettala su huggingface.co, genera un token di lettura su "
-                "huggingface.co/settings/tokens, e passalo con --token-file o la variabile HF_TOKEN."
-            )
-        raise
+
+    req = urllib.request.Request(url)
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+
+    for attempt in range(1, max_retries + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                print(f"scarico {url} -> {dest}" + (f" (tentativo {attempt}/{max_retries})" if attempt > 1 else ""))
+                with open(dest, "wb") as f:
+                    while True:
+                        chunk = resp.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+            return True
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return False
+            if e.code in (401, 403):
+                raise SystemExit(
+                    f"{url}: accesso negato (HTTP {e.code}). Se e' un repo con licenza da accettare "
+                    "(es. google/gemma-2b), accettala su huggingface.co, genera un token di lettura su "
+                    "huggingface.co/settings/tokens, e passalo con --token-file o la variabile HF_TOKEN."
+                )
+            if e.code not in RETRYABLE_HTTP_CODES or attempt == max_retries:
+                raise
+            last_err = e
+        except RETRYABLE_NETWORK_ERRORS as e:
+            if attempt == max_retries:
+                raise
+            last_err = e
+        wait = 2**attempt
+        print(f"{url}: errore transitorio ({last_err!r}), nuovo tentativo tra {wait}s ({attempt}/{max_retries})")
+        time.sleep(wait)
 
 
 def main() -> None:
