@@ -420,3 +420,72 @@ and the measured upload/gemm/convert/dtoh split skews heavily toward
 caught during review of this round's own results, now fixed in both
 `analyze_gpt_oss_breakdown.py` and `analyze_breakdown.py`'s printed
 output).
+
+## Per-category profiling, rounds 2-4 (2026-12-29, same model, RTX 4090 24GB)
+
+Three further RunPod passes, each a single targeted re-run after one
+scoped fix, following this project's own "one test, stop if the result
+isn't significant" pacing:
+
+**Round 2 confirmed `prep_ns` fully.** Steady-state `experts_ms` was
+1494.0ms/step; the five measured GPU timers summed to 1479.9ms/step
+(99% of it, up from 21% in round 1), with `prep_ns` alone at
+1201.9ms/step -- 81.2% of that sum and 80.4% of `experts_ms` itself.
+Confirmed the round-1 hypothesis exactly: gpt-oss's own CPU-side
+expert-weight transpose, not the upload or the GEMM call, was the real
+bottleneck on `--gpu` decode.
+
+**Round 3: eliminated the transpose entirely via a native-layout
+cuBLAS GEMM.** gpt-oss's fused expert tensors are stored on disk as
+`[in_features, out_features]` row-major -- bit-identical to an
+`(out_features, in_features)` *column-major* matrix with
+`lda=out_features`, the exact shape `CUBLAS_OP_N` expects directly,
+with zero transpose. `GpuMatmul::run_batched_sgemm` and
+`matmul_wt_batched_cached_bf16_or_f32` gained a `native_layout: bool`
+threaded through to the GEMM call's own `transa`/`lda` choice; every
+pre-existing caller (every other family, plus gpt-oss's own
+`expert_mlp` prefill path) passes `false`, unchanged.
+`moe_single_token_batched_gpu`'s two batched decode calls pass `true`,
+with their closures now handing back raw, untransposed bytes directly.
+Cache keys get a `.native` suffix so prefill (still transposed, via
+`expert_mlp`) and the decode calls that follow it in the same
+generation can never collide under the same key with incompatible
+byte layouts. Result: decode went from 1.16 to **2.74 tok/s** on the
+same RTX 4090 class (2.36x), `experts_ms`/step from 1494.0 to 305.9ms
+(4.9x), `prep_ns`/step from 1201.9 to 185.3ms (-85%, the residual being
+the still-necessary `Cow`-to-`Vec` copy addressed next).
+
+**Round 4: skipped the remaining `Cow`-to-`Vec` copy.**
+`tensor_bf16_bits_row` already returns `Cow::Borrowed` -- a zero-copy
+slice straight into the backing mmap/bytes -- on the common
+little-endian-aligned path; round 3's own closures still forced this
+into an owned `Vec<u16>` via `.map(Cow::into_owned)` before handing it
+to the batched dispatcher, paying a real ~33MiB/~16MiB memcpy on every
+cache miss for nothing (`Cow<[u16]>` already satisfies the dispatcher's
+own `Wb: Deref<Target = [u16]>` bound directly). Caught by a Copilot
+review of round 3's own numbers. Result: decode went from 2.74 to
+**5.4 tok/s** (1.97x further), `experts_ms`/step from 305.9 to
+149.25ms (2.05x), `prep_ns`/step from 185.3ms down to essentially zero
+(0.07ms, 0.0% share). **Session total: 0.37 -> 5.4 tok/s, ~14.6x, on
+the same RTX 4090 class.** GPU `experts` time is now dominated by
+`upload` (74.4% of the five measured timers) -- the same 73.7%
+GPU-cache hit rate as before (1064 misses/16 steady-state steps, 26.5GB
+of miss bytes), unchanged by either round-3 or round-4's fix: a genuine
+VRAM-budget question, not a dispatch-overhead one.
+
+**Open question, not yet measured:** the aggregate 73.7% hit rate
+doesn't distinguish a cold miss (this expert's first touch ever in the
+run, unavoidable regardless of cache policy) from a cross-layout miss
+(this expert was already loaded, just under the *other* layout's own
+key -- `expert_mlp`'s prefill-time transposed key vs
+`moe_single_token_batched_gpu`'s own `.native` decode-time key, the
+"two copies of the same expert" cost a future layout-unification fix
+would address) from a genuine eviction (this exact key was loaded
+before and has since been pushed out of the cache's own budget). Added
+`MoeKeyDiag` (`gpt_oss.rs`), an opt-in (env var
+`QUERN_GPT_OSS_MOE_KEY_DIAG`, off by default -- an extra GPU-cache-lock
+peek per expert lookup, real enough overhead that it isn't left
+always-on like this module's other timing counters) classifier that
+tells the three apart, logged as three new cumulative fields on the
+existing `forward_batch` debug line. Measuring with it is the next
+profiling pass, not yet run on real hardware as of this writing.

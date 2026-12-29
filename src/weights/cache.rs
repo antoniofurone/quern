@@ -115,6 +115,20 @@ impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
         })
     }
 
+    /// Read-only membership check, with no side effect on recency or the
+    /// access clock -- unlike [`BoundedCache::get`], deliberately does
+    /// *not* count as a use for LRU purposes. For an optional
+    /// diagnostic peek (issue #134's `MoeKeyDiag`, in `gpt_oss.rs`)
+    /// that must not itself perturb which entry gets evicted next, the
+    /// way even a cache-miss-free `get` would.
+    pub fn contains_key<Q>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.entries.contains_key(key)
+    }
+
     /// Inserts `value` under `key`, counting `bytes` against the budget,
     /// evicting least-recently-used entries first as needed to make
     /// room -- equivalent to [`BoundedCache::insert_if_idle`] with every

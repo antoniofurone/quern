@@ -174,6 +174,156 @@ pub struct GptOssModel {
     /// Every `ops::matmul_wt` call in this file goes through this instead,
     /// including the per-expert projections (see `expert_mlp`).
     matmul: gpu::Matmul,
+    /// `Some` only when `QUERN_GPT_OSS_MOE_KEY_DIAG` is set at `load()`
+    /// time -- see [`MoeKeyDiag`]'s own doc comment. `None` (the
+    /// default) costs this struct nothing beyond the one `Option` tag;
+    /// every call site below checks it with `if let Some(diag) =
+    /// &self.moe_key_diag` before doing any of its own, otherwise-
+    /// skipped extra cache-lock work.
+    moe_key_diag: Option<MoeKeyDiag>,
+}
+
+/// Opt-in (env var `QUERN_GPT_OSS_MOE_KEY_DIAG`, checked once at
+/// `load()`), classifies every GPU weight-cache miss the MoE dispatch
+/// sees into one of three disjoint causes the aggregate `hit_rate`
+/// this module already logs can't tell apart on its own (issue #134,
+/// from a Copilot review of a 73.7% figure measured on a real RunPod
+/// run): a `cold` miss (this *logical* expert -- the same `(layer_idx,
+/// is_down, expert_idx)`, regardless of which cache key format asked
+/// for it) has never been loaded at all yet in this run; a
+/// `cross_layout` miss (this logical expert *was* already loaded, just
+/// under the *other* layout's own key -- `expert_mlp`'s prefill-time
+/// transposed key vs `moe_single_token_batched_gpu`'s own `.native`
+/// decode-time key for the same expert -- specifically the "two
+/// copies of the same expert" cost a future layout-unification fix
+/// would eliminate); or a real `eviction` miss (this *exact* key was
+/// already loaded once under this same layout, and has since been
+/// pushed out of the GPU cache's own budget to make room for
+/// something else, the one cause a bigger cache budget or a smarter
+/// eviction policy could actually help with).
+///
+/// Deliberately gated behind an explicit opt-in, not left always-on
+/// like this module's existing per-category timing counters: every
+/// classification needs its own extra GPU-cache-lock peek
+/// ([`gpu::Matmul::gpu_cache_contains_bf16`]) on top of the real
+/// dispatch call for that same key, plus two more `Mutex`-guarded
+/// `HashSet` lookups -- real, measurable overhead a production (or
+/// even an ordinary benchmarking) run shouldn't pay by default.
+/// `Mutex`, not `RefCell`: `forward_batch` can run on a shared
+/// `GptOssModel` from multiple threads at once under `quern serve
+/// --max-concurrent`, and this diagnostic has to be safe there too,
+/// even though nobody has yet measured whether its own lock
+/// contention is acceptable under real concurrency -- it's meant for
+/// a single-sequence, single-shot profiling run like every other
+/// `RUST_LOG=debug` breakdown in this module, not left on in a
+/// deployed server.
+#[derive(Default)]
+struct MoeKeyDiag {
+    seen_physical_keys: std::sync::Mutex<std::collections::HashSet<String>>,
+    seen_logical_experts: std::sync::Mutex<std::collections::HashSet<(usize, bool, usize)>>,
+    cold_misses: std::sync::atomic::AtomicU64,
+    cold_miss_bytes: std::sync::atomic::AtomicU64,
+    cross_layout_misses: std::sync::atomic::AtomicU64,
+    cross_layout_miss_bytes: std::sync::atomic::AtomicU64,
+    eviction_misses: std::sync::atomic::AtomicU64,
+    eviction_miss_bytes: std::sync::atomic::AtomicU64,
+}
+
+impl MoeKeyDiag {
+    /// Pure classification logic, independent of any real GPU cache --
+    /// `resident` is the caller's own already-resolved "is `key`
+    /// currently in the GPU BF16 cache" answer (a real
+    /// `gpu_cache_contains_bf16`-backed check in production, a fixed
+    /// `bool` in this method's own unit tests below), kept as a plain
+    /// parameter instead of this method reaching into the GPU cache
+    /// itself so the three-way classification is unit-testable without
+    /// `--features gpu` or a real device at all. Call *before* the
+    /// real dispatch call for this same `key` -- calling it after would
+    /// see the cache already updated by that call and misclassify
+    /// every miss as a hit.
+    fn record(&self, key: &str, logical: (usize, bool, usize), byte_len: u64, resident: bool) {
+        if resident {
+            return;
+        }
+        let key_seen_before = {
+            let mut keys = self.seen_physical_keys.lock().unwrap();
+            !keys.insert(key.to_string())
+        };
+        let expert_seen_before = {
+            let mut experts = self.seen_logical_experts.lock().unwrap();
+            !experts.insert(logical)
+        };
+        use std::sync::atomic::Ordering::Relaxed;
+        if key_seen_before {
+            // This exact key was resolved before (by definition, that
+            // earlier resolution must have landed it in the cache) and
+            // is missing now -- it was evicted since.
+            self.eviction_misses.fetch_add(1, Relaxed);
+            self.eviction_miss_bytes.fetch_add(byte_len, Relaxed);
+        } else if expert_seen_before {
+            // First time *this* key was asked for, but this logical
+            // expert was already loaded under its other layout's key.
+            self.cross_layout_misses.fetch_add(1, Relaxed);
+            self.cross_layout_miss_bytes.fetch_add(byte_len, Relaxed);
+        } else {
+            // Neither this key nor this logical expert, under any
+            // layout, has ever been asked for before in this run.
+            self.cold_misses.fetch_add(1, Relaxed);
+            self.cold_miss_bytes.fetch_add(byte_len, Relaxed);
+        }
+    }
+
+    /// `(cold_misses, cold_miss_bytes, cross_layout_misses,
+    /// cross_layout_miss_bytes, eviction_misses, eviction_miss_bytes)`,
+    /// cumulative since this struct was created.
+    fn snapshot(&self) -> (u64, u64, u64, u64, u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.cold_misses.load(Relaxed),
+            self.cold_miss_bytes.load(Relaxed),
+            self.cross_layout_misses.load(Relaxed),
+            self.cross_layout_miss_bytes.load(Relaxed),
+            self.eviction_misses.load(Relaxed),
+            self.eviction_miss_bytes.load(Relaxed),
+        )
+    }
+}
+
+#[cfg(test)]
+mod moe_key_diag_tests {
+    use super::MoeKeyDiag;
+
+    /// The three categories are mutually exclusive and exhaustive over
+    /// a hand-picked sequence of calls that deliberately exercises all
+    /// three, plus the `resident` (not-a-miss-at-all) short circuit --
+    /// no GPU or real cache involved, just `record`'s own `resident`
+    /// parameter standing in for one.
+    #[test]
+    fn record_classifies_cold_cross_layout_eviction_and_resident_correctly() {
+        let diag = MoeKeyDiag::default();
+        // 1. First-ever touch of this logical expert, under its
+        //    native key: cold.
+        diag.record("0.gate_up#5.native", (0, false, 5), 100, false);
+        // 2. Same logical expert, now asked for under the *other*
+        //    layout's key (never requested before): cross-layout.
+        diag.record("0.gate_up#5", (0, false, 5), 100, false);
+        // 3. A cache hit for some unrelated key: not a miss at all,
+        //    must not be classified or counted as anything.
+        diag.record("1.down#2.native", (1, true, 2), 50, true);
+        // 4. The *same* key as step 1, asked for again and missing
+        //    this time: genuine eviction (that key was seen before).
+        diag.record("0.gate_up#5.native", (0, false, 5), 100, false);
+        // 5. A brand new key/expert never seen before: cold again.
+        diag.record("2.down#7.native", (2, true, 7), 75, false);
+
+        let (cold, cold_bytes, cross, cross_bytes, evict, evict_bytes) = diag.snapshot();
+        assert_eq!(cold, 2, "steps 1 and 5");
+        assert_eq!(cold_bytes, 175);
+        assert_eq!(cross, 1, "step 2");
+        assert_eq!(cross_bytes, 100);
+        assert_eq!(evict, 1, "step 4");
+        assert_eq!(evict_bytes, 100);
+    }
 }
 
 /// Accumulated K/V for one layer: each entry is one position, (t_seen x
@@ -378,7 +528,8 @@ impl GptOssModel {
         }
 
         let cfg = GptOssConfig { vocab, ctx, d, heads, kv_heads, head_dim, layers: layers_n, ff, eps, rope_theta, eos_token_id, num_local_experts, num_experts_per_tok, swiglu_limit, swiglu_alpha, rope_scaling };
-        let model = GptOssModel { cfg, tensors, layers, matmul: gpu::Matmul::new(use_gpu, max_vram_pct) };
+        let moe_key_diag = std::env::var_os("QUERN_GPT_OSS_MOE_KEY_DIAG").map(|_| MoeKeyDiag::default());
+        let model = GptOssModel { cfg, tensors, layers, matmul: gpu::Matmul::new(use_gpu, max_vram_pct), moe_key_diag };
 
         let bpe = Bpe::load_gpt_oss(&join(dir, "tokenizer.json"))?;
         Ok((model, bpe))
@@ -554,6 +705,9 @@ impl GptOssModel {
         }
 
         let key_gu = format!("{layer_idx}.mlp.experts.gate_up_proj#{expert_idx}");
+        if let Some(diag) = &self.moe_key_diag {
+            diag.record(&key_gu, (layer_idx, false, expert_idx), (d * 2 * ff * 2) as u64, self.matmul.gpu_cache_contains_bf16(&key_gu));
+        }
         let mut gate_up = self.matmul.matmul_wt_cached_bf16_or_f32(
             gathered,
             &key_gu,
@@ -572,6 +726,9 @@ impl GptOssModel {
         let fused = Self::clamped_swiglu(&gate_up, rows, ff, self.cfg.swiglu_limit, self.cfg.swiglu_alpha);
 
         let key_down = format!("{layer_idx}.mlp.experts.down_proj#{expert_idx}");
+        if let Some(diag) = &self.moe_key_diag {
+            diag.record(&key_down, (layer_idx, true, expert_idx), (ff * d * 2) as u64, self.matmul.gpu_cache_contains_bf16(&key_down));
+        }
         let mut down = self.matmul.matmul_wt_cached_bf16_or_f32(
             &fused,
             &key_down,
@@ -653,6 +810,11 @@ impl GptOssModel {
             .map(|&(e, _)| Box::new(move || self.tensor_bf16_bits_row(&layer.gate_up_w, e, d * 2 * ff)) as Bf16Closure<'s>)
             .collect();
         let gu_f32: Vec<F32Closure<'s>> = picks.iter().map(|&(e, _)| Box::new(move || self.tensor_row(&layer.gate_up_w, e, d * 2 * ff).to_vec()) as F32Closure<'s>).collect();
+        if let Some(diag) = &self.moe_key_diag {
+            for (key, &(e, _)) in gu_key_refs.iter().zip(picks.iter()) {
+                diag.record(key, (layer_idx, false, e), (d * 2 * ff * 2) as u64, self.matmul.gpu_cache_contains_bf16(key));
+            }
+        }
         let mut gate_up = self.matmul.try_matmul_wt_batched_cached_bf16_or_f32(&a_batch, &gu_key_refs, &gu_int8, &gu_bf16, &gu_f32, 1, d, 2 * ff, true)?;
 
         let limit = self.cfg.swiglu_limit;
@@ -681,6 +843,11 @@ impl GptOssModel {
             .map(|&(e, _)| Box::new(move || self.tensor_bf16_bits_row(&layer.down_w, e, ff * d)) as Bf16Closure<'s>)
             .collect();
         let down_f32: Vec<F32Closure<'s>> = picks.iter().map(|&(e, _)| Box::new(move || self.tensor_row(&layer.down_w, e, ff * d).to_vec()) as F32Closure<'s>).collect();
+        if let Some(diag) = &self.moe_key_diag {
+            for (key, &(e, _)) in down_key_refs.iter().zip(picks.iter()) {
+                diag.record(key, (layer_idx, true, e), (ff * d * 2) as u64, self.matmul.gpu_cache_contains_bf16(key));
+            }
+        }
         let fused_slices: Vec<&[f32]> = fused.iter().map(|v| v.as_slice()).collect();
         let mut down = self.matmul.try_matmul_wt_batched_cached_bf16_or_f32(&fused_slices, &down_key_refs, &down_int8, &down_bf16, &down_f32, 1, ff, d, true)?;
 
@@ -941,6 +1108,11 @@ impl GptOssModel {
         let (rh, rm, rb) = self.tensors.ram_cache_stats().unwrap_or((0, 0, 0));
         let (upload_ns, gemm_ns, dtoh_ns, convert_ns, prep_ns) = self.matmul.gpu_timing_stats().unwrap_or((0, 0, 0, 0, 0));
         let (decode_ns, lock_ns) = self.tensors.ram_timing_stats().unwrap_or((0, 0));
+        // `(0, 0, 0, 0, 0, 0)` when `moe_key_diag` is off (the default)
+        // -- see `MoeKeyDiag`'s own doc comment on why this is opt-in,
+        // not always-on like every other field logged here.
+        let (moe_cold_misses, moe_cold_miss_bytes, moe_cross_layout_misses, moe_cross_layout_miss_bytes, moe_eviction_misses, moe_eviction_miss_bytes) =
+            self.moe_key_diag.as_ref().map_or((0, 0, 0, 0, 0, 0), MoeKeyDiag::snapshot);
         tracing::debug!(
             total_tn, batch_items = items.len(), fwd_ms,
             embed_ms, attn_ms, mlp_norm_ms, router_ms, experts_ms, lm_head_ms,
@@ -954,6 +1126,7 @@ impl GptOssModel {
             router_gpu_miss, router_gpu_miss_bytes, router_ram_miss, router_ram_miss_bytes,
             experts_gpu_miss, experts_gpu_miss_bytes, experts_ram_miss, experts_ram_miss_bytes,
             lm_head_gpu_miss, lm_head_gpu_miss_bytes, lm_head_ram_miss, lm_head_ram_miss_bytes,
+            moe_cold_misses, moe_cold_miss_bytes, moe_cross_layout_misses, moe_cross_layout_miss_bytes, moe_eviction_misses, moe_eviction_miss_bytes,
             "gpt-oss forward_batch breakdown"
         );
 

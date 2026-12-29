@@ -26,6 +26,16 @@ CUMULATIVE_FIELDS = [
     "ram_cache_hits", "ram_cache_misses", "ram_cache_miss_bytes",
     "gpu_upload_ns", "gpu_gemm_ns", "gpu_dtoh_ns", "gpu_convert_ns", "gpu_prep_ns",
     "ram_decode_ns", "ram_lock_ns",
+    # Only nonzero when QUERN_GPT_OSS_MOE_KEY_DIAG was set for this run
+    # (issue #134's own MoeKeyDiag) -- classifies each GPU-cache miss
+    # the MoE dispatch sees into cold (first touch of this logical
+    # expert ever), cross_layout (this expert was already loaded, just
+    # under the other layout's own key -- the prefill/decode double-
+    # copy a future layout-unification fix would address) or eviction
+    # (this exact key was loaded before and has since been pushed out).
+    "moe_cold_misses", "moe_cold_miss_bytes",
+    "moe_cross_layout_misses", "moe_cross_layout_miss_bytes",
+    "moe_eviction_misses", "moe_eviction_miss_bytes",
 ]
 FIELD_RE = {name: re.compile(rf'"{name}":(-?[\d.]+)') for name in PER_CALL_FIELDS + CUMULATIVE_FIELDS}
 WINDOW = 1600
@@ -166,3 +176,18 @@ if "ram_cache_hits" in decode[-1] and "ram_cache_hits" in prefill:
     total = hits + misses
     hit_rate = 100 * hits / total if total else float("nan")
     print(f"Host-RAM weight cache over all {n} decode steps (cumulative): hits={hits} misses={misses} hit_rate={hit_rate:.1f}% miss_bytes={miss_bytes} ({miss_bytes / 1e6:.1f} MB decoded on misses)")
+
+if "moe_cold_misses" in decode[-1] and "moe_cold_misses" in prefill:
+    cold = decode[-1]["moe_cold_misses"] - prefill["moe_cold_misses"]
+    cold_bytes = decode[-1]["moe_cold_miss_bytes"] - prefill["moe_cold_miss_bytes"]
+    cross = decode[-1]["moe_cross_layout_misses"] - prefill["moe_cross_layout_misses"]
+    cross_bytes = decode[-1]["moe_cross_layout_miss_bytes"] - prefill["moe_cross_layout_miss_bytes"]
+    evict = decode[-1]["moe_eviction_misses"] - prefill["moe_eviction_misses"]
+    evict_bytes = decode[-1]["moe_eviction_miss_bytes"] - prefill["moe_eviction_miss_bytes"]
+    total = cold + cross + evict
+    print("")
+    print(f"MoE GPU-cache-miss classification over all {n} decode steps (cumulative; all zero if QUERN_GPT_OSS_MOE_KEY_DIAG wasn't set for this run -- off by default):")
+    if total:
+        print(f"  cold={cold} ({100*cold/total:.1f}%, {cold_bytes/1e6:.1f} MB) -- first-ever touch of this expert, any layout")
+        print(f"  cross_layout={cross} ({100*cross/total:.1f}%, {cross_bytes/1e6:.1f} MB) -- expert already loaded under the other layout's key")
+        print(f"  eviction={evict} ({100*evict/total:.1f}%, {evict_bytes/1e6:.1f} MB) -- this exact key was loaded before, pushed out since")

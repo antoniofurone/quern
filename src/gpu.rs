@@ -1010,6 +1010,26 @@ impl Matmul {
         None
     }
 
+    /// Diagnostic-only, read-only peek at whether `key` is currently
+    /// resident in the GPU BF16 weight cache -- issue #134's own
+    /// `MoeKeyDiag` (`gpt_oss.rs`), gated behind an explicit opt-in env
+    /// var precisely because this is an *extra* lock acquisition on
+    /// top of whatever the real dispatch call for this same key is
+    /// about to take, not something to pay by default. Never counts as
+    /// a hit and never touches recency -- see
+    /// [`GpuMatmul::contains_bf16`]'s own doc comment.
+    pub fn gpu_cache_contains_bf16(&self, key: &str) -> bool {
+        #[cfg(feature = "gpu")]
+        {
+            self.gpu.as_deref().is_some_and(|g| g.contains_bf16(key))
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            let _ = key;
+            false
+        }
+    }
+
     /// Cumulative `(hits, misses, miss_bytes)` on the GPU weight cache
     /// since this `Matmul` was constructed, or `None` on the CPU path
     /// (no GPU feature, no device, or `use_gpu = false`) -- issue #103's
@@ -1680,6 +1700,17 @@ impl GpuMatmul {
         let cached = self.weight_cache_bf16.lock().unwrap().get(key)?;
         self.cache_hits.fetch_add(1, Relaxed);
         Some(cached)
+    }
+
+    /// Diagnostic-only sibling of [`GpuMatmul::peek_bf16`]: unlike that
+    /// method, does *not* count as a cache hit and does not touch LRU
+    /// recency -- a pure "is `key` resident right now" read, for issue
+    /// #134's own `MoeKeyDiag` (`gpt_oss.rs`) to classify a miss it's
+    /// about to see without first corrupting the real
+    /// [`GpuMatmul::cache_stats`] hit/miss counters every other part of
+    /// this project's profiling already relies on.
+    fn contains_bf16(&self, key: &str) -> bool {
+        self.weight_cache_bf16.lock().unwrap().contains_key(key)
     }
 
     fn cached_upload_bf16<W: std::ops::Deref<Target = [u16]>>(&self, stream: &Arc<CudaStream>, key: &str, w: &dyn Fn() -> W) -> Result<Arc<CudaSlice<u16>>, String> {

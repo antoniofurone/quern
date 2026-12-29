@@ -115,7 +115,12 @@ for RUN_MODE in "${MODES_TO_RUN[@]}"; do
 
   echo "== Generation ($MAX_TOKENS tokens, mode=$RUN_MODE, RUST_LOG=debug) ==" | tee -a "$RESULT_FILE"
   set +e
-  QUERN_LOG_FORMAT=json RUST_LOG=debug "$HOME/quern/target/release/quern" --model-dir "$MODEL_DIR" --seed 42 --temp 0 --max "$MAX_TOKENS" $GPU_FLAG "$PROMPT" \
+  # QUERN_GPT_OSS_MOE_KEY_DIAG (issue #134's own MoeKeyDiag): harmless
+  # on the CPU-only path (expert_mlp's early-return branch there never
+  # reaches the diagnostic code at all), and only an extra GPU-cache
+  # lock peek per expert lookup on the --gpu path -- acceptable for a
+  # single diagnostic run like this one, not left on by default.
+  QUERN_LOG_FORMAT=json RUST_LOG=debug QUERN_GPT_OSS_MOE_KEY_DIAG=1 "$HOME/quern/target/release/quern" --model-dir "$MODEL_DIR" --seed 42 --temp 0 --max "$MAX_TOKENS" $GPU_FLAG "$PROMPT" \
     </dev/null >"$LOG_FILE" 2>&1
   RUN_EXIT=$?
   set -e
