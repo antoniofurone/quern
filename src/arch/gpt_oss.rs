@@ -489,9 +489,54 @@ impl GptOssModel {
     /// `self.tensor` -- always `tensor_row`, since `gate_up_w`/`down_w`
     /// name the whole fused, all-experts tensor (see this module's doc
     /// comment's "MoE" section).
+    /// Even/odd interleave + clamp + clamped-SwiGLU (see this module's
+    /// doc comment's "Clamped SwiGLU" bullet) -- shared by `expert_mlp`'s
+    /// CPU-only and GPU branches, and by `moe_single_token_batched_gpu`'s
+    /// own identical inline version (kept separate there, not switched
+    /// to call this, to avoid touching that already-hardware-verified
+    /// batched path for the sake of removing a dozen duplicated lines).
+    fn clamped_swiglu(gate_up: &[f32], rows: usize, ff: usize, limit: f32, alpha: f32) -> Vec<f32> {
+        let mut fused = vec![0f32; rows * ff];
+        for r in 0..rows {
+            for i in 0..ff {
+                let gate = gate_up[r * 2 * ff + 2 * i].min(limit);
+                let up = gate_up[r * 2 * ff + 2 * i + 1].clamp(-limit, limit);
+                let glu = gate * (1.0 / (1.0 + (-(gate * alpha)).exp()));
+                fused[r * ff + i] = (up + 1.0) * glu;
+            }
+        }
+        fused
+    }
+
     fn expert_mlp(&self, layer_idx: usize, expert_idx: usize, gathered: &[f32], rows: usize, layer: &Layer) -> Vec<f32> {
         let d = self.cfg.d;
         let ff = self.cfg.ff;
+
+        // CPU-only fast path: gpt-oss's fused per-expert tensors are
+        // stored *un*-transposed on disk (`[in_features, out_features]`
+        // -- `ops::matmul`'s own weight layout, not `ops::matmul_wt`'s,
+        // see this module's doc comment's "MoE" section), so
+        // `ops::matmul` can run directly against `tensor_row`'s raw
+        // result with no transpose at all. The GPU path below still
+        // needs `transpose_expert_slice`'s transposed-layout output
+        // (cuBLAS's own GEMM configuration here is `matmul_wt`-shaped,
+        // matching every other weight this project caches on the GPU),
+        // but there, that transpose's cost amortizes against the GPU
+        // weight cache across repeated calls on the same expert. With
+        // no such cache on the CPU-only path, every call paid that cost
+        // for nothing -- for this model's real `d`/`ff` (2880 each),
+        // ~31.6MiB (gate_up) / ~15.8MiB (down) of needless transposing
+        // per call, every decode step, every layer.
+        if !self.matmul.is_gpu_active() {
+            let gate_up_fused = self.tensor_row(&layer.gate_up_w, expert_idx, d * 2 * ff);
+            let mut gate_up = crate::ops::matmul(gathered, &gate_up_fused, rows, d, 2 * ff);
+            add_bias(&mut gate_up, &self.tensor_row(&layer.gate_up_b, expert_idx, 2 * ff), rows, 2 * ff);
+            let fused = Self::clamped_swiglu(&gate_up, rows, ff, self.cfg.swiglu_limit, self.cfg.swiglu_alpha);
+            let down_fused = self.tensor_row(&layer.down_w, expert_idx, ff * d);
+            let mut down = crate::ops::matmul(&fused, &down_fused, rows, ff, d);
+            add_bias(&mut down, &self.tensor_row(&layer.down_b, expert_idx, d), rows, d);
+            return down;
+        }
 
         let key_gu = format!("{layer_idx}.mlp.experts.gate_up_proj#{expert_idx}");
         let mut gate_up = self.matmul.matmul_wt_cached_bf16_or_f32(
@@ -509,19 +554,7 @@ impl GptOssModel {
         );
         add_bias(&mut gate_up, &self.tensor_row(&layer.gate_up_b, expert_idx, 2 * ff), rows, 2 * ff);
 
-        // Even/odd interleave + clamp + clamped-SwiGLU (see this module's
-        // doc comment's "Clamped SwiGLU" bullet).
-        let limit = self.cfg.swiglu_limit;
-        let alpha = self.cfg.swiglu_alpha;
-        let mut fused = vec![0f32; rows * ff];
-        for r in 0..rows {
-            for i in 0..ff {
-                let gate = gate_up[r * 2 * ff + 2 * i].min(limit);
-                let up = gate_up[r * 2 * ff + 2 * i + 1].clamp(-limit, limit);
-                let glu = gate * (1.0 / (1.0 + (-(gate * alpha)).exp()));
-                fused[r * ff + i] = (up + 1.0) * glu;
-            }
-        }
+        let fused = Self::clamped_swiglu(&gate_up, rows, ff, self.cfg.swiglu_limit, self.cfg.swiglu_alpha);
 
         let key_down = format!("{layer_idx}.mlp.experts.down_proj#{expert_idx}");
         let mut down = self.matmul.matmul_wt_cached_bf16_or_f32(
@@ -828,6 +861,37 @@ mod tests {
         let fused: Vec<u16> = (0..12).collect();
         let out = GptOssModel::transpose_expert_slice_bf16(&fused, 3, 4);
         assert_eq!(out, vec![0, 4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11]);
+    }
+
+    /// `expert_mlp`'s CPU-only fast path (issue #134's own follow-up)
+    /// calls `ops::matmul` directly against the raw, un-transposed
+    /// fused-tensor row -- skipping `transpose_expert_slice` and
+    /// `ops::matmul_wt` entirely. This confirms that shortcut produces
+    /// exactly the same numbers as the (slower) transpose-then-
+    /// `matmul_wt` path the GPU branch still uses, on synthetic data
+    /// (no real checkpoint needed): the two are mathematically
+    /// equivalent ways of computing the same `a @ w` product, just
+    /// against `w` stored in opposite layouts.
+    #[test]
+    fn matmul_on_the_raw_untransposed_layout_matches_transpose_then_matmul_wt() {
+        let (rows, in_dim, out_dim) = (3, 5, 4);
+        let mut rng = crate::rng::Rng::new(201);
+        let a: Vec<f32> = (0..rows * in_dim).map(|_| rng.uniform() * 2.0 - 1.0).collect();
+        // Raw on-disk layout: [in_dim, out_dim], row k = input feature
+        // k's own out_dim-length weight vector -- exactly `ops::matmul`'s
+        // own `w` layout, and exactly what `tensor_row` hands back for
+        // gpt-oss's fused expert tensors.
+        let w_raw: Vec<f32> = (0..in_dim * out_dim).map(|_| rng.uniform() * 2.0 - 1.0).collect();
+
+        let direct = crate::ops::matmul(&a, &w_raw, rows, in_dim, out_dim);
+
+        let w_transposed = GptOssModel::transpose_expert_slice(&w_raw, in_dim, out_dim);
+        let via_transpose = crate::ops::matmul_wt(&a, &w_transposed, rows, in_dim, out_dim);
+
+        assert_eq!(direct.len(), via_transpose.len());
+        for (d, t) in direct.iter().zip(via_transpose.iter()) {
+            assert!((d - t).abs() < 1e-5, "direct (no transpose) {d} vs transpose-then-matmul_wt {t}");
+        }
     }
 
     /// Requires a BF16 mirror of `openai/gpt-oss-20b` at

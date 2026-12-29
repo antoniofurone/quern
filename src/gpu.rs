@@ -779,6 +779,24 @@ impl Matmul {
         }
     }
 
+    /// True when this dispatcher actually has a GPU to offload to
+    /// (`use_gpu = true` *and* a device initialized at construction) --
+    /// lets a caller pick a genuinely different CPU-only strategy (not
+    /// just "call this and let it fall back"), such as gpt-oss's own
+    /// `expert_mlp` (issue #134) skipping its CPU-only weight transpose
+    /// entirely when there's no GPU-side cache for that transpose's
+    /// result to ever pay for itself against.
+    pub fn is_gpu_active(&self) -> bool {
+        #[cfg(feature = "gpu")]
+        {
+            self.gpu.is_some()
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            false
+        }
+    }
+
     /// Same contract as `ops::matmul_wt`, dispatched to the GPU when one
     /// was initialized at construction, else to the CPU. A GPU call that
     /// fails at runtime (e.g. a transient device error) logs a warning
@@ -882,7 +900,12 @@ impl Matmul {
                     Err(e) => tracing::warn!(error = %e, "GPU int8 matmul failed for this call; falling back to the GPU f32 path"),
                 }
             }
-            if let Some(bits) = bf16_w() {
+            if let Some(result) = gpu.matmul_wt_bf16_cached_if_resident(a, key, t, n, m) {
+                match result {
+                    Ok(y) => return y,
+                    Err(e) => tracing::warn!(error = %e, "GPU bf16 matmul failed for this call; falling back to the GPU f32 path"),
+                }
+            } else if let Some(bits) = bf16_w() {
                 match gpu.matmul_wt_bf16_cached(a, key, &|| &*bits, t, n, m) {
                     Ok(y) => return y,
                     Err(e) => tracing::warn!(error = %e, "GPU bf16 matmul failed for this call; falling back to the GPU f32 path"),
@@ -1585,10 +1608,41 @@ impl GpuMatmul {
     /// of `weight_cache`, and with no host-side decode of any kind on
     /// either a hit or a miss (not even to `f32`): `w()`'s result here
     /// is already the exact bytes this uploads, raw.
+    /// Returns `key`'s already-resident BF16 device upload, if any,
+    /// *without* invoking any weight-materializing closure -- the hit
+    /// path [`GpuMatmul::cached_upload_bf16`] itself uses, and also
+    /// exposed here for [`GpuMatmul::matmul_wt_bf16_cached_if_resident`]
+    /// and the batched per-index loop in
+    /// [`GpuMatmul::matmul_wt_batched_cached_bf16_or_f32`] to call
+    /// *before* their own caller's `bf16_w` closure, not after.
+    ///
+    /// Those two exist because [`Matmul::matmul_wt_cached_bf16_or_f32`]'s
+    /// own dispatch (and the batched sibling's per-index loop) used to
+    /// call `bf16_w()` unconditionally, on every call, to learn whether
+    /// this tensor has a BF16 representation at all -- a question with a
+    /// definite, already-known answer once `key` is resident in this
+    /// cache. For every family before gpt-oss (issue #134), that `()`
+    /// call was always cheap regardless of hit or miss (a zero-copy
+    /// slice view into an already-loaded tensor -- see
+    /// `GpuMatmul::matmul_wt_int8_cached`'s own doc comment on why
+    /// `cached_upload_int8`'s `data`/`scales` never needed this same
+    /// treatment), so nobody noticed the dispatcher was re-deriving an
+    /// answer its own cache already had. gpt-oss's fused per-expert
+    /// tensor layout breaks that assumption: its `bf16_w` closure does a
+    /// real CPU-side transpose (~47.5MiB per expert per layer, measured
+    /// against this model's real `hidden_size`/`intermediate_size`), so
+    /// calling it on every decode step even when the GPU cache was
+    /// already warm cost ~4.45GiB of needless CPU work per token.
+    fn peek_bf16(&self, key: &str) -> Option<Arc<CudaSlice<u16>>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let cached = self.weight_cache_bf16.lock().unwrap().get(key)?;
+        self.cache_hits.fetch_add(1, Relaxed);
+        Some(cached)
+    }
+
     fn cached_upload_bf16<W: std::ops::Deref<Target = [u16]>>(&self, stream: &Arc<CudaStream>, key: &str, w: &dyn Fn() -> W) -> Result<Arc<CudaSlice<u16>>, String> {
         use std::sync::atomic::Ordering::Relaxed;
-        if let Some(cached) = self.weight_cache_bf16.lock().unwrap().get(key) {
-            self.cache_hits.fetch_add(1, Relaxed);
+        if let Some(cached) = self.peek_bf16(key) {
             return Ok(cached);
         }
         let w_val = w();
@@ -1691,11 +1745,41 @@ impl GpuMatmul {
     /// ([`Matmul::matmul_wt_cached_bf16_or_f32`]) then retries via the
     /// ordinary `f32` path instead.
     pub fn matmul_wt_bf16_cached<W: std::ops::Deref<Target = [u16]>>(&self, a: &[f32], key: &str, w: &dyn Fn() -> W, t: usize, n: usize, m: usize) -> Result<Vec<f32>, String> {
-        let Some(bf16_to_f32) = &self.bf16_to_f32 else {
+        if self.bf16_to_f32.is_none() {
             return Err("BF16->F32 GPU conversion kernel unavailable (nvrtc)".to_string());
-        };
+        }
         let stream = self.ctx.default_stream();
         let w_dev = self.cached_upload_bf16(&stream, key, w)?;
+        self.bf16_widen_and_gemm(&stream, a, &w_dev, t, n, m)
+    }
+
+    /// Fast path for [`Matmul::matmul_wt_cached_bf16_or_f32`]'s own
+    /// dispatch (see [`GpuMatmul::peek_bf16`]'s doc comment for why this
+    /// exists): if `key` is already resident in the BF16 weight cache,
+    /// runs the widen+GEMM directly against it and returns `Some(..)`,
+    /// so the caller never has to invoke its own `bf16_w` closure at
+    /// all. Returns `None` (not an error) when `key` isn't cached yet,
+    /// so the caller falls through to its existing first-touch path,
+    /// which still has to call `bf16_w` once to even learn whether this
+    /// tensor has a BF16 representation -- unavoidable on a genuine
+    /// miss, since nothing is cached yet to answer that question from.
+    pub fn matmul_wt_bf16_cached_if_resident(&self, a: &[f32], key: &str, t: usize, n: usize, m: usize) -> Option<Result<Vec<f32>, String>> {
+        let w_dev = self.peek_bf16(key)?;
+        if self.bf16_to_f32.is_none() {
+            return Some(Err("BF16->F32 GPU conversion kernel unavailable (nvrtc)".to_string()));
+        }
+        let stream = self.ctx.default_stream();
+        Some(self.bf16_widen_and_gemm(&stream, a, &w_dev, t, n, m))
+    }
+
+    /// The widen-to-`f32`-then-GEMM tail shared by
+    /// [`GpuMatmul::matmul_wt_bf16_cached`] (miss path, `w_dev` freshly
+    /// uploaded by [`GpuMatmul::cached_upload_bf16`]) and
+    /// [`GpuMatmul::matmul_wt_bf16_cached_if_resident`] (hit path,
+    /// `w_dev` already resident, no upload) -- both already know
+    /// `self.bf16_to_f32` is `Some` by the time they call this.
+    fn bf16_widen_and_gemm(&self, stream: &Arc<CudaStream>, a: &[f32], w_dev: &Arc<CudaSlice<u16>>, t: usize, n: usize, m: usize) -> Result<Vec<f32>, String> {
+        let bf16_to_f32 = self.bf16_to_f32.as_ref().expect("caller already checked Some");
         let numel = m * n;
         let mut w_f32 = stream.alloc_zeros::<f32>(numel).map_err(|e| format!("device alloc (bf16->f32 scratch) failed: {e:?}"))?;
         let convert_start = std::time::Instant::now();
@@ -1709,7 +1793,7 @@ impl GpuMatmul {
             stream
                 .launch_builder(bf16_to_f32)
                 .arg(&mut w_f32)
-                .arg(&*w_dev)
+                .arg(&**w_dev)
                 .arg(&numel)
                 .launch(LaunchConfig::for_num_elems(numel as u32))
         }
@@ -1932,6 +2016,29 @@ impl GpuMatmul {
         let row_width = n;
         let mut w_dev: Vec<Arc<CudaSlice<f32>>> = Vec::with_capacity(batch_size);
         for i in 0..batch_size {
+            // Cache-hit fast path (see `GpuMatmul::peek_bf16`'s own doc
+            // comment): if this index's `key` is already resident in the
+            // BF16 cache, widen it directly, without ever calling
+            // `bf16_w_batch[i]()` -- for a family whose closure does a
+            // real CPU-side transpose (gpt-oss's fused per-expert
+            // tensors, issue #134), that call is not free just because
+            // this is a cache hit, unlike every other family's own
+            // zero-copy closures.
+            if let Some(bf16_dev) = self.peek_bf16(keys[i]) {
+                let widened = match &self.bf16_to_f32 {
+                    Some(bf16_to_f32) => self.widen_bf16_arc(&stream, bf16_to_f32, &bf16_dev, numel),
+                    None => Err("BF16->F32 GPU conversion kernel unavailable (nvrtc)".to_string()),
+                };
+                let dev = match widened {
+                    Ok(w) => w,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "GPU batched bf16 widen failed for an already-cached item; falling back to the f32 cache for it");
+                        self.cached_upload(&stream, keys[i], f32_w_batch[i].as_ref())?
+                    }
+                };
+                w_dev.push(dev);
+                continue;
+            }
             let int8_widened = self.int8_to_f32.as_ref().and_then(|int8_to_f32| int8_w_batch[i]().map(|(data, scales)| self.upload_and_widen_int8(&stream, int8_to_f32, keys[i], &data, &scales, row_width, m, numel)));
             let bf16_widened = || self.bf16_to_f32.as_ref().and_then(|bf16_to_f32| bf16_w_batch[i]().map(|bits| self.upload_and_widen_bf16(&stream, bf16_to_f32, keys[i], &|| &*bits, numel)));
             let dev = match int8_widened.or_else(bf16_widened) {
@@ -1960,13 +2067,25 @@ impl GpuMatmul {
     /// lines of duplication.
     fn upload_and_widen_bf16<W: std::ops::Deref<Target = [u16]>>(&self, stream: &Arc<CudaStream>, bf16_to_f32: &CudaFunction, key: &str, w: &dyn Fn() -> W, numel: usize) -> Result<Arc<CudaSlice<f32>>, String> {
         let w_dev = self.cached_upload_bf16(stream, key, w)?;
+        self.widen_bf16_arc(stream, bf16_to_f32, &w_dev, numel)
+    }
+
+    /// The device-side widen-only step [`GpuMatmul::upload_and_widen_bf16`]
+    /// (miss path, `w_dev` freshly uploaded) and the batched per-index
+    /// loop in [`GpuMatmul::matmul_wt_batched_cached_bf16_or_f32`] (hit
+    /// path, `w_dev` already resident via [`GpuMatmul::peek_bf16`], no
+    /// upload and no `bf16_w_batch[i]()` call at all) both need --
+    /// pulled out so the hit path never has to go through
+    /// `cached_upload_bf16` (and therefore never has to pass it a
+    /// closure) just to re-confirm something it already knows.
+    fn widen_bf16_arc(&self, stream: &Arc<CudaStream>, bf16_to_f32: &CudaFunction, w_dev: &Arc<CudaSlice<u16>>, numel: usize) -> Result<Arc<CudaSlice<f32>>, String> {
         let mut w_f32 = stream.alloc_zeros::<f32>(numel).map_err(|e| format!("device alloc (bf16->f32 scratch) failed: {e:?}"))?;
         let convert_start = std::time::Instant::now();
         // Safety: same reasoning as `matmul_wt_bf16_cached`'s own
         // identical kernel launch -- `numel` is exactly `w_dev`'s own
         // element count and `w_f32` was just allocated to that same
         // `numel`.
-        unsafe { stream.launch_builder(bf16_to_f32).arg(&mut w_f32).arg(&*w_dev).arg(&numel).launch(LaunchConfig::for_num_elems(numel as u32)) }.map_err(|e| format!("BF16->F32 conversion kernel launch failed: {e:?}"))?;
+        unsafe { stream.launch_builder(bf16_to_f32).arg(&mut w_f32).arg(&**w_dev).arg(&numel).launch(LaunchConfig::for_num_elems(numel as u32)) }.map_err(|e| format!("BF16->F32 conversion kernel launch failed: {e:?}"))?;
         self.convert_ns.fetch_add(convert_start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(Arc::new(w_f32))
     }
@@ -2763,6 +2882,40 @@ mod tests {
         assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1, "every later call is a cache hit, so the closure must never run again");
     }
 
+    /// `Matmul::matmul_wt_cached_bf16_or_f32`'s own dispatch is the
+    /// actual code path gpt-oss's (issue #134) expensive per-expert
+    /// transpose `bf16_w` closures go through -- the test above only
+    /// confirms `GpuMatmul::matmul_wt_bf16_cached` itself was always
+    /// lazy; this confirms the *wrapper* around it (which used to call
+    /// `bf16_w()` unconditionally, every call, to decide whether to
+    /// even attempt the BF16 path at all) now skips it too on a hit.
+    #[test]
+    #[cfg(feature = "gpu")]
+    fn matmul_wt_cached_bf16_or_f32_skips_the_bf16_closure_entirely_on_a_cache_hit() {
+        if !available() {
+            eprintln!("skipping: no CUDA device available");
+            return;
+        }
+        let (t, n, m) = (4, 6, 2);
+        let mut rng = crate::rng::Rng::new(104);
+        let w_bits: Vec<u16> = (0..m * n).map(|_| rng.uniform().to_bits() as u16).collect();
+        let a: Vec<f32> = (0..t * n).map(|_| rng.uniform() * 2.0 - 1.0).collect();
+        let dispatcher = Matmul::new(true, DEFAULT_MAX_VRAM_PCT);
+        let calls = std::sync::atomic::AtomicU64::new(0);
+        let bf16_w = || -> Option<&[u16]> {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(w_bits.as_slice())
+        };
+
+        dispatcher.matmul_wt_cached_bf16_or_f32(&a, "only.weight", &|| None::<(&[i8], &[f32])>, &bf16_w, &|| w_bits.iter().map(|&b| f32::from_bits((b as u32) << 16)).collect::<Vec<f32>>(), t, n, m);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1, "first call is a miss, so the wrapper's own bf16_w closure must run exactly once");
+
+        for _ in 0..3 {
+            dispatcher.matmul_wt_cached_bf16_or_f32(&a, "only.weight", &|| None::<(&[i8], &[f32])>, &bf16_w, &|| w_bits.iter().map(|&b| f32::from_bits((b as u32) << 16)).collect::<Vec<f32>>(), t, n, m);
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1, "every later call is a GPU cache hit, so the wrapper must never call bf16_w again -- it already knows the answer from its own cache");
+    }
+
     #[test]
     #[cfg(feature = "gpu")]
     fn f32_and_bf16_weight_caches_share_one_live_vram_budget() {
@@ -3022,5 +3175,57 @@ mod tests {
         }
         assert_eq!(gpu.weight_cache_bf16.lock().unwrap().len(), 2, "the two BF16-on-disk indices should have landed in the bf16 cache");
         assert_eq!(gpu.weight_cache.lock().unwrap().len(), 2, "the two f32-on-disk indices should have landed in the f32 cache");
+    }
+
+    /// Batched sibling of
+    /// `matmul_wt_cached_bf16_or_f32_skips_the_bf16_closure_entirely_on_a_cache_hit`:
+    /// `GpuMatmul::matmul_wt_batched_cached_bf16_or_f32`'s own per-index
+    /// loop used to call `bf16_w_batch[i]()` unconditionally too, for
+    /// the same reason -- this is the exact loop
+    /// `moe_single_token_batched_gpu` (issue #101/#116, and gpt-oss's
+    /// own port, issue #134) runs once per decode step.
+    #[test]
+    #[cfg(feature = "gpu")]
+    #[allow(clippy::type_complexity)]
+    fn matmul_wt_batched_cached_bf16_or_f32_skips_the_bf16_closures_entirely_on_a_cache_hit() {
+        if !available() {
+            eprintln!("skipping: no CUDA device available");
+            return;
+        }
+        let (t, n, m) = (1, 5, 2);
+        let mut rng = crate::rng::Rng::new(106);
+        let batch_size = 3;
+        let a: Vec<f32> = (0..t * n).map(|_| rng.uniform() * 2.0 - 1.0).collect();
+        let a_batch: Vec<&[f32]> = (0..batch_size).map(|_| a.as_slice()).collect();
+        let w_bits: Vec<Vec<u16>> = (0..batch_size).map(|_| (0..m * n).map(|_| rng.uniform().to_bits() as u16).collect()).collect();
+        let keys: Vec<String> = (0..batch_size).map(|i| format!("batched-hit.weight.{i}")).collect();
+        let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let calls = std::sync::atomic::AtomicU64::new(0);
+
+        let gpu = GpuMatmul::new(DEFAULT_MAX_VRAM_PCT).expect("device available per the check above");
+        let int8_closures: Vec<Box<dyn Fn() -> Option<(Vec<i8>, Vec<f32>)>>> = (0..batch_size).map(|_| Box::new(|| None) as Box<dyn Fn() -> Option<(Vec<i8>, Vec<f32>)>>).collect();
+        let f32_closures: Vec<Box<dyn Fn() -> Vec<f32>>> =
+            (0..batch_size).map(|_| Box::new(|| -> Vec<f32> { unreachable!("every index here is BF16 on disk; the f32 fallback must never run") }) as Box<dyn Fn() -> Vec<f32>>).collect();
+        let counting_bf16_closures: Vec<Box<dyn Fn() -> Option<Vec<u16>>>> = w_bits
+            .iter()
+            .cloned()
+            .map(|bits| {
+                let calls = &calls;
+                Box::new(move || {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Some(bits.clone())
+                }) as Box<dyn Fn() -> Option<Vec<u16>>>
+            })
+            .collect();
+
+        gpu.matmul_wt_batched_cached_bf16_or_f32(&a_batch, &key_refs, &int8_closures, &counting_bf16_closures, &f32_closures, t, n, m)
+            .expect("batched widen+gemm should succeed on a real device");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), batch_size as u64, "first call: every index is a miss, so every bf16_w_batch[i] must run exactly once");
+
+        for _ in 0..3 {
+            gpu.matmul_wt_batched_cached_bf16_or_f32(&a_batch, &key_refs, &int8_closures, &counting_bf16_closures, &f32_closures, t, n, m)
+                .expect("batched widen+gemm should succeed on a real device");
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), batch_size as u64, "every later call is a GPU cache hit for every index, so bf16_w_batch[i] must never run again");
     }
 }
