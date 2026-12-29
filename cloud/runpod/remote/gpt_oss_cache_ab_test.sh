@@ -90,21 +90,27 @@ run_one "before_2" "$HOME/quern-before/target/release/quern"
 
 echo "== Output-identity check (greedy decode, temp=0 -- every run's generated text must match byte-for-byte) ==" | tee -a "$RESULT_FILE"
 # The CLI streams generated text via plain print!/println! to stdout
-# (no trailing newline per chunk), interleaved in this same log with
-# RUST_LOG=debug's own JSON tracing lines -- a generated chunk and the
-# next JSON line often end up sharing one physical line (no newline
-# between them), so a line-based grep can't cleanly separate the two.
-# Stripping everything from the first `{"timestamp":` onward, on every
-# line, leaves only what the CLI itself printed.
+# (no newline between chunks -- only tracing's own JSON lines end in
+# one), interleaved in this same log with RUST_LOG=debug's own JSON
+# lines. A line-by-line strip of everything from the first
+# `{"timestamp":` onward still left a real mismatch risk: whether a
+# given run has one JSON-only line more or fewer than another (e.g.
+# one extra tracing::info! at load time) changes that *file's own line
+# count*, not the text the CLI printed -- a prior run of this script
+# flagged MISMATCH purely from that, not from any real output
+# difference (confirmed by hand). Deleting newlines entirely instead
+# of just stripping per-line reconstructs the exact character stream
+# the CLI printed, with no sensitivity left to how many JSON-only
+# lines happened to sit in between.
 for label in before_1 after_1 after_2 before_2; do
-  sed -E 's/\{"timestamp":.*$//' "$HOME/quern-gpt-oss-ab-$label.log" > "/tmp/ab-tokens-$label.txt" 2>/dev/null || true
+  sed -E 's/\{"timestamp":.*$//' "$HOME/quern-gpt-oss-ab-$label.log" 2>/dev/null | tr -d '\n' > "/tmp/ab-tokens-$label.txt" || true
 done
 if diff -q /tmp/ab-tokens-before_1.txt /tmp/ab-tokens-after_1.txt >/dev/null 2>&1 && \
    diff -q /tmp/ab-tokens-before_1.txt /tmp/ab-tokens-after_2.txt >/dev/null 2>&1 && \
    diff -q /tmp/ab-tokens-before_1.txt /tmp/ab-tokens-before_2.txt >/dev/null 2>&1; then
-  echo "MATCH: all four runs produced identical token output" | tee -a "$RESULT_FILE"
+  echo "MATCH: all four runs produced identical generated text" | tee -a "$RESULT_FILE"
 else
-  echo "MISMATCH: at least one run's output differs -- see /tmp/ab-tokens-*.txt on the pod" | tee -a "$RESULT_FILE"
+  echo "MISMATCH: at least one run's generated text differs -- see /tmp/ab-tokens-*.txt on the pod" | tee -a "$RESULT_FILE"
 fi
 
 echo "== RESULT_MARKER exit=0 ==" | tee -a "$RESULT_FILE"
