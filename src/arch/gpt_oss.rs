@@ -383,6 +383,20 @@ impl GptOssModel {
         self.tensors.get_bf16_bits(name).unwrap_or_else(|e| panic!("tensore '{name}' risolto a load() ma non a forward(): {e}"))
     }
 
+    /// Row-windowed counterpart to [`GptOssModel::tensor_bf16_bits`],
+    /// same "bypasses the whole-tensor RAM decode cache entirely" and
+    /// panic contract as [`GptOssModel::tensor_row`] -- the raw-BF16-bits
+    /// equivalent of it, used by `expert_mlp`'s `bf16_w` closures so an
+    /// expert's own fused-tensor row can be cached on the GPU at half
+    /// the byte footprint of the `f32`-only path this module used to be
+    /// stuck with (see this module's doc comment's "MoE" section:
+    /// unlike every other weight, the real checkpoint's fused MoE
+    /// tensors have no per-expert *name* to hand `tensor_bf16_bits`
+    /// directly -- only a row within the whole-experts tensor).
+    fn tensor_bf16_bits_row(&self, name: &str, row: usize, row_len: usize) -> Option<std::borrow::Cow<'_, [u16]>> {
+        self.tensors.get_bf16_bits_row(name, row, row_len).unwrap_or_else(|e| panic!("riga {row} di '{name}' risolta a load() ma non a forward(): {e}"))
+    }
+
     /// `name`'s raw int8 data and per-row scales, or `None` if this model
     /// wasn't loaded with `--quantize` -- same panic contract as
     /// [`GptOssModel::tensor`] for the "name genuinely missing" case.
@@ -407,21 +421,44 @@ impl GptOssModel {
     /// eagerly transposing every expert in every layer up front would
     /// roughly double this model's already-large MoE weight footprint for
     /// no benefit, since any one token only ever needs
-    /// `num_experts_per_tok` of them. Paid once per unique (layer, expert)
-    /// ever touched under `--gpu` (cached by
-    /// `matmul_wt_cached_bf16_or_f32`'s own per-key cache), but on *every*
-    /// call on the CPU-only path, which has no such cache for the `f32`
-    /// path -- an accepted v1 tradeoff, not a bug.
-    /// Parallel across output rows (`rayon`, same crate/idiom as
-    /// `ops::matmul`'s own `par_chunks_mut`): each task gathers one
-    /// `[in_dim]`-long output row via a strided read of `fused`, so the
-    /// write side stays contiguous per task. Worth parallelizing on its
-    /// own, separately from the laziness fix above (this call only runs
-    /// on an actual cache miss now, but it's still a single-threaded
-    /// `O(in_dim * out_dim)` copy up to ~66MB/~33MB large, and always
-    /// pays that cost on the CPU-only path, which has no cache at all).
+    /// `num_experts_per_tok` of them.
+    ///
+    /// Called from inside `expert_mlp`'s own lazy closures (issue #134's
+    /// RunPod qualification run), so paid only on an actual cache miss
+    /// under `--gpu` -- but still single-threaded `O(in_dim * out_dim)`,
+    /// up to ~66MB/~33MB large, and *always* paid on the CPU-only path
+    /// (no cache there at all) -- parallelized across output rows
+    /// (`rayon`, same idiom as `ops::matmul`'s own `par_chunks_mut`):
+    /// each task gathers one `[in_dim]`-long output row via a strided
+    /// read of `fused`, so the write side stays contiguous per task.
     fn transpose_expert_slice(fused: &[f32], in_dim: usize, out_dim: usize) -> Vec<f32> {
         let mut out = vec![0f32; in_dim * out_dim];
+        out.par_chunks_mut(in_dim).enumerate().for_each(|(o, out_row)| {
+            for (i, v) in out_row.iter_mut().enumerate() {
+                *v = fused[i * out_dim + o];
+            }
+        });
+        out
+    }
+
+    /// Same transpose as [`GptOssModel::transpose_expert_slice`], over
+    /// raw BF16 bits (`u16`, no numeric conversion -- a transpose never
+    /// needs to interpret the bit pattern) instead of decoded `f32`.
+    /// Lets `expert_mlp`'s GPU cache hold a selected expert's row at
+    /// half the `f32` path's byte footprint, the same `bf16_w` closure
+    /// mechanism every other family's own weight tensors already use
+    /// via `tensor_bf16_bits` -- gpt-oss's fused tensors just needed
+    /// their own row-windowed, row-transposing equivalent
+    /// (`tensor_bf16_bits_row` + this), since there's no per-expert
+    /// *name* to hand `tensor_bf16_bits` directly. Found to matter in
+    /// practice, not just in principle: a real RunPod run (issue #134)
+    /// with only the `f32` cache available saw `--gpu` decode *slower*
+    /// than plain CPU, each selected expert (~99MB in `f32`) cycling the
+    /// combined GPU weight-cache budget (~19.8GB) far faster than the 32
+    /// experts x 24 layers it was meant to hold ever let it settle into
+    /// steady-state hits.
+    fn transpose_expert_slice_bf16(fused: &[u16], in_dim: usize, out_dim: usize) -> Vec<u16> {
+        let mut out = vec![0u16; in_dim * out_dim];
         out.par_chunks_mut(in_dim).enumerate().for_each(|(o, out_row)| {
             for (i, v) in out_row.iter_mut().enumerate() {
                 *v = fused[i * out_dim + o];
@@ -449,7 +486,7 @@ impl GptOssModel {
             gathered,
             &key_gu,
             &|| None::<(&[i8], &[f32])>,
-            &|| None::<&[u16]>,
+            &|| self.tensor_bf16_bits_row(&layer.gate_up_w, expert_idx, d * 2 * ff).map(|fused| Self::transpose_expert_slice_bf16(&fused, d, 2 * ff)),
             &|| {
                 let gate_up_fused = self.tensor_row(&layer.gate_up_w, expert_idx, d * 2 * ff);
                 Self::transpose_expert_slice(&gate_up_fused, d, 2 * ff)
@@ -479,7 +516,7 @@ impl GptOssModel {
             &fused,
             &key_down,
             &|| None::<(&[i8], &[f32])>,
-            &|| None::<&[u16]>,
+            &|| self.tensor_bf16_bits_row(&layer.down_w, expert_idx, ff * d).map(|fused| Self::transpose_expert_slice_bf16(&fused, ff, d)),
             &|| {
                 let down_fused = self.tensor_row(&layer.down_w, expert_idx, ff * d);
                 Self::transpose_expert_slice(&down_fused, ff, d)
@@ -577,6 +614,18 @@ mod tests {
         let out = GptOssModel::transpose_expert_slice(&fused, 3, 4);
         // Transposed: out_dim=4 rows, in_dim=3 cols.
         assert_eq!(out, vec![0.0, 4.0, 8.0, 1.0, 5.0, 9.0, 2.0, 6.0, 10.0, 3.0, 7.0, 11.0]);
+    }
+
+    /// `transpose_expert_slice_bf16`'s own counterpart, same matrix as
+    /// `transpose_expert_slice_matches_a_hand_computed_transpose` -- just
+    /// `u16` bit patterns standing in for `f32` values (a transpose never
+    /// interprets them, so plain small integers exercise the same index
+    /// math just as well).
+    #[test]
+    fn transpose_expert_slice_bf16_matches_a_hand_computed_transpose() {
+        let fused: Vec<u16> = (0..12).collect();
+        let out = GptOssModel::transpose_expert_slice_bf16(&fused, 3, 4);
+        assert_eq!(out, vec![0, 4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11]);
     }
 
     /// Requires a BF16 mirror of `openai/gpt-oss-20b` at

@@ -265,6 +265,41 @@ impl SafeTensors {
         }
     }
 
+    /// Row-windowed counterpart to [`SafeTensors::get_bf16_bits`] -- same
+    /// "just one row, no whole-tensor materialization" reasoning as
+    /// [`SafeTensors::get_f32_row`] (issue #134's gpt-oss fused MoE
+    /// tensors are the only caller of either row-windowed method), but
+    /// handing back the row's own raw `u16` bits instead of decoding
+    /// them to `f32` -- lets a caller upload a selected expert's own
+    /// row straight to cuBLAS's native BF16 GEMM support (half the
+    /// bytes, half the GPU weight-cache footprint, of the `f32` row
+    /// [`SafeTensors::get_f32_row`] would hand back for the same data).
+    /// `Ok(None)` if `name` is F32 on disk, same "fall back to the
+    /// ordinary F32 path, not an error" contract as `get_bf16_bits`.
+    pub fn get_bf16_bits_row(&self, name: &str, row: usize, row_len: usize) -> Result<Option<Cow<'_, [u16]>>, String> {
+        let e = self.entries.get(name).ok_or_else(|| format!("tensore mancante: {name}"))?;
+        if e.dtype != "BF16" {
+            return Ok(None);
+        }
+        let (start, end) = e.offset;
+        let row_start = start + row * row_len * 2;
+        let row_end = row_start + row_len * 2;
+        if row_end > end {
+            return Err(format!("riga {row} fuori range per il tensore '{name}'"));
+        }
+        let abs_start = self.data_start + row_start;
+        let abs_end = self.data_start + row_end;
+        let slice = self.backing.bytes().get(abs_start..abs_end).ok_or_else(|| format!("offset fuori range per '{name}'"))?;
+        if cfg!(target_endian = "little") && (slice.as_ptr() as usize).is_multiple_of(2) {
+            // Safety: same alignment/length/endianness reasoning as
+            // `get_bf16_bits`'s own identical branch just above.
+            let bits = unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u16, slice.len() / 2) };
+            Ok(Some(Cow::Borrowed(bits)))
+        } else {
+            Ok(Some(Cow::Owned(slice.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect())))
+        }
+    }
+
     /// Shared decode logic between [`SafeTensors::get_f32_view`] (the
     /// whole tensor's own byte range) and [`SafeTensors::get_f32_row`]
     /// (one row's own, narrower byte range) -- same F32/BF16 handling
@@ -718,6 +753,24 @@ impl ModelWeights {
                 shards[i].get_bf16_bits(name)
             }
             ModelWeights::Cached { inner, .. } => inner.get_bf16_bits(name),
+            ModelWeights::Quantized { .. } => Ok(None),
+        }
+    }
+
+    /// Row-windowed counterpart to [`ModelWeights::get_bf16_bits`], same
+    /// dispatch shape as [`ModelWeights::get_f32_row`]'s own: `Cached`
+    /// delegates straight to `inner` (this never produces an `f32`
+    /// decode to begin with, nothing of that cache's own shape to hit
+    /// or miss), `Quantized` tensors are never BF16 by the time they
+    /// reach this point, same reasoning as `get_bf16_bits`'s own.
+    pub fn get_bf16_bits_row(&self, name: &str, row: usize, row_len: usize) -> Result<Option<Cow<'_, [u16]>>, String> {
+        match self {
+            ModelWeights::Single(st) => st.get_bf16_bits_row(name, row, row_len),
+            ModelWeights::Sharded { shards, tensor_shard } => {
+                let &i = tensor_shard.get(name).ok_or_else(|| format!("tensore mancante: {name}"))?;
+                shards[i].get_bf16_bits_row(name, row, row_len)
+            }
+            ModelWeights::Cached { inner, .. } => inner.get_bf16_bits_row(name, row, row_len),
             ModelWeights::Quantized { .. } => Ok(None),
         }
     }
@@ -1395,6 +1448,31 @@ mod tests {
         let st = SafeTensors::load(path.to_str().unwrap(), u64::MAX).unwrap();
         assert!(st.get_f32_row("w", 2, 2).is_err(), "row 2 is out of range for a 2-row tensor");
         fs::remove_file(&path).ok();
+    }
+
+    /// `get_bf16_bits_row`'s own counterpart to
+    /// `get_f32_row_matches_the_corresponding_slice_of_get_f32_view_for_f32_and_bf16`'s
+    /// BF16 half, but checking against `get_bf16_bits`'s whole-tensor
+    /// raw bits directly (no `f32` decode on either side) -- issue
+    /// #134's gpt-oss MoE weight-cache fix. `None` on an F32 tensor,
+    /// same contract as `get_bf16_bits`.
+    #[test]
+    fn get_bf16_bits_row_matches_the_corresponding_slice_of_get_bf16_bits() {
+        let bf16_path = std::env::temp_dir().join("quern_test_bf16_bits_row.safetensors");
+        write_tiny_bf16_safetensors(&bf16_path, &[1.0, 2.0, -3.5, 4.0]);
+        let st = SafeTensors::load(bf16_path.to_str().unwrap(), u64::MAX).unwrap();
+        let whole = st.get_bf16_bits("w").unwrap().expect("BF16 tensor must have raw bits");
+        for row in 0..2 {
+            let got = st.get_bf16_bits_row("w", row, 2).unwrap().expect("BF16 row must have raw bits");
+            assert_eq!(&*got, &whole[row * 2..(row + 1) * 2], "BF16 row {row} mismatch");
+        }
+        fs::remove_file(&bf16_path).ok();
+
+        let f32_path = std::env::temp_dir().join("quern_test_bf16_bits_row_f32.safetensors");
+        write_tiny_safetensors(&f32_path, 0);
+        let f32_st = SafeTensors::load(f32_path.to_str().unwrap(), u64::MAX).unwrap();
+        assert!(f32_st.get_bf16_bits_row("w", 0, 2).unwrap().is_none(), "an F32 tensor has no BF16 row bits");
+        fs::remove_file(&f32_path).ok();
     }
 
     #[test]
