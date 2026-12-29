@@ -15,7 +15,13 @@
 //! non-instruct `meta-llama/Llama-3.2-1B` this project also tests against,
 //! confirmed to lack the field entirely in its real `tokenizer_config.json`
 //! -- has none to load: `load` returns `None`, same as a missing file,
-//! both legitimate, neither an error to guess a template for.
+//! both legitimate, neither an error to guess a template for. Issue #134
+//! adds one more legitimate shape: a repo (gpt-oss's, confirmed real)
+//! whose `tokenizer_config.json` has no `chat_template` field *but* ships
+//! the template as its own sibling `chat_template.jinja` file instead --
+//! `load` falls back to reading that file before giving up, a small,
+//! generic fix (not gpt-oss-specific) for a shipping convention more
+//! repos on the Hub are moving to.
 //!
 //! #56 adds tool/function-calling support on top of this: passing `tools`
 //! (a JSON array of tool definitions, converted to Jinja values by
@@ -217,12 +223,27 @@ pub struct ChatTemplate {
 
 impl ChatTemplate {
     /// `None` if `tokenizer_config.json` is absent, or present but missing
-    /// (or JSON `null` for) its `chat_template` field.
+    /// (or JSON `null` for) its `chat_template` field *and* there's no
+    /// sibling `chat_template.jinja` file either (see below).
+    ///
+    /// A growing number of real repos on the Hub -- gpt-oss's among them,
+    /// confirmed from its real `tokenizer_config.json` (no
+    /// `chat_template` field at all) and its real, separate 16.7kB
+    /// `chat_template.jinja` file -- ship the template this way instead of
+    /// inlining it into `tokenizer_config.json`'s own field. This fallback
+    /// is generic, not gpt-oss-specific: any family missing the inline
+    /// field gets the same sibling-file check. `bos_token`/`eos_token`
+    /// still always come from `tokenizer_config.json` itself, which must
+    /// exist either way.
     pub fn load(dir: &str) -> Option<ChatTemplate> {
-        let path = format!("{}/tokenizer_config.json", dir.trim_end_matches('/'));
+        let dir = dir.trim_end_matches('/');
+        let path = format!("{dir}/tokenizer_config.json");
         let src = fs::read_to_string(&path).ok()?;
         let root = json::parse(&src).ok()?;
-        let source = root.get("chat_template").and_then(json::Value::as_str)?.to_string();
+        let source = match root.get("chat_template").and_then(json::Value::as_str) {
+            Some(s) => s.to_string(),
+            None => fs::read_to_string(format!("{dir}/chat_template.jinja")).ok()?,
+        };
         Some(ChatTemplate { source, bos_token: Self::token_string(&root, "bos_token"), eos_token: Self::token_string(&root, "eos_token") })
     }
 
@@ -327,6 +348,25 @@ mod tests {
     #[test]
     fn load_returns_none_without_tokenizer_config() {
         assert!(ChatTemplate::load("models/this-dir-does-not-exist").is_none());
+    }
+
+    /// `load`'s sibling-`chat_template.jinja` fallback (see its own doc
+    /// comment) -- a `tokenizer_config.json` with no `chat_template`
+    /// field, same real shape as gpt-oss's, plus a separate
+    /// `chat_template.jinja` file next to it, must still produce a
+    /// working template instead of `None`.
+    #[test]
+    fn load_falls_back_to_a_sibling_chat_template_jinja_file() {
+        let dir = std::env::temp_dir().join(format!("quern-test-chat-template-jinja-fallback-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("tokenizer_config.json"), r#"{"bos_token": "<|startoftext|>", "eos_token": "<|return|>"}"#).unwrap();
+        fs::write(dir.join("chat_template.jinja"), "{% for m in messages %}[{{ m.role }}:{{ m.content }}]{% endfor %}").unwrap();
+
+        let tmpl = ChatTemplate::load(dir.to_str().unwrap()).expect("chat_template.jinja fallback must be picked up");
+        assert_eq!(tmpl.eos_token(), "<|return|>");
+        assert_eq!(tmpl.render(&single_turn(None, "hi"), false, None).unwrap(), "[user:hi]");
+
+        fs::remove_dir_all(&dir).ok();
     }
 
     /// `models/Llama-3.2-1B` is the real, gated *base* repo this project

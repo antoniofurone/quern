@@ -229,7 +229,7 @@ impl GemmaModel {
             lc.k.extend_from_slice(&k_new);
             lc.v.extend_from_slice(&v_new);
 
-            let att = causal_gqa_attention(&q, &lc.k, &lc.v, tn, heads, kv_heads, hd, start_pos);
+            let att = causal_gqa_attention(&q, &lc.k, &lc.v, tn, heads, kv_heads, hd, start_pos, None, None);
             let o_w = self.tensor(&layer.o_w);
             let proj = matmul_wt(&att, &o_w, tn, q_dim, d);
             add_in_place(&mut x, &proj);

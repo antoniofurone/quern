@@ -1,0 +1,253 @@
+# gpt-oss-20b
+
+`quern` implements `GptOssForCausalLM`, read at runtime from `config.json`
+the same way as every other family: dimensions are never hardcoded.
+Architecture reference: Hugging Face transformers' own
+`modeling_gpt_oss.py`/`configuration_gpt_oss.py` (fetched directly), the
+real `openai/gpt-oss-20b` `config.json`, and a BF16 mirror checkpoint's
+`model.safetensors.index.json`/safetensors headers (see "Weights format"
+below) — not assumed by analogy with any other family.
+([Issue #134](https://github.com/antoniofurone/quern/issues/134).)
+
+Of the families `quern` already supported, gpt-oss is closest to
+[Qwen3's](qwen3.md): both use RoPE, grouped-query attention, plain
+RMSNorm, and an MoE FFN block with a top-k router. What's genuinely
+different is covered below.
+
+## Weights format: a BF16 mirror, not the official checkpoint
+
+The official `openai/gpt-oss-20b` repo ships its expert weights
+quantized to MXFP4 (`quantization_config.quant_method: "mxfp4"`, raw
+`*_blocks`/`*_scales` tensors) — a 4.25-bit scheme `quern`'s loader
+doesn't decode. Real BF16 mirrors of the same checkpoint exist on the
+Hub with identical tensor names/shapes, just unpacked back to `bfloat16`
+(confirmed directly from one such mirror's own
+`model.safetensors.index.json` and safetensors headers): e.g.
+`unsloth/gpt-oss-20b-BF16`. Point `--model-dir` at one of these instead
+of the official repo. Real MXFP4 decode — letting `quern` load the
+official checkpoint directly — is tracked as a separate future issue,
+not implemented here.
+
+Same decode/caching behavior as every other BF16 family (Qwen2/Qwen3/
+Llama 3.2): decoded into an owned `f32` buffer on access via
+`ModelWeights::get_f32_view`, cached once at load if it fits the RAM
+budget — **except** the MoE expert tensors (see "MoE" below), which
+bypass that cache entirely by design.
+
+## Config parameters
+
+These are the fields `quern` reads from `config.json`, also printed at
+startup (e.g. `family="gpt_oss" layers=24 d=2880 heads=64 kv_heads=8
+vocab=201088 ctx=131072 num_local_experts=32 num_experts_per_tok=4`):
+
+| Name (HF `config.json`) | Startup log | Meaning |
+| --- | --- | --- |
+| `num_hidden_layers` | `layers` | Number of stacked transformer blocks (`24`). |
+| `hidden_size` | `d` | Hidden size (`2880`). |
+| `num_attention_heads` | `heads` | Number of query heads (`64`). |
+| `num_key_value_heads` | `kv_heads` | Number of key/value heads, grouped-query attention (`8` — 8 query heads share each K/V head). |
+| `head_dim` | (used internally) | Dimension of each attention head (`64`). |
+| `vocab_size` | `vocab` | Size of the byte-level BPE vocabulary (`201088`). |
+| `max_position_embeddings` | `ctx` | Maximum context window (`131072`). |
+| `intermediate_size` | (used internally) | Each expert's own FFN width (`2880`) — gpt-oss has no separate dense FFN width at all, since every layer is MoE (see "MoE" below). |
+| `rms_norm_eps` | (used internally) | Epsilon before every RMSNorm's reciprocal square root, `1e-5`. |
+| `rope_theta` | (used internally) | Base for RoPE's frequency geometric sequence, `150000.0` — unusually high, paired with YaRN scaling (see below). |
+| `rope_scaling` | (used internally) | YaRN scaling parameters (`rope_type: "yarn"`, `factor: 32`, `beta_fast: 32`, `beta_slow: 1`, `original_max_position_embeddings: 4096`, `truncate: false`) — see "YaRN RoPE scaling" below. |
+| `attention_bias` | (used internally) | `true` — q/k/v/o each carry a `.bias` tensor, unlike Qwen3. |
+| `sliding_window` | (used internally) | Lookback window for `"sliding_attention"` layers (`128`) — see "Alternating sliding-window/full attention" below. |
+| `layer_types` | (used internally) | Per-layer attention kind, `"sliding_attention"` or `"full_attention"` — read directly per layer, not assumed to alternate (though it does on the real checkpoint: even layers sliding, odd layers full). |
+| `num_local_experts` | `num_local_experts` | Total experts per MoE layer (`32`) — every layer is MoE (see "MoE" below). |
+| `num_experts_per_tok` (or `experts_per_token`, both present with the same value on the real config) | `num_experts_per_tok` | How many experts each token routes to (`4`). |
+| `swiglu_limit` | (used internally) | Clamp applied to the expert MLP's gate/up activations before gating (`7.0`). |
+| `swiglu_alpha` | (used internally) | Slope of the sigmoid gate (absent from every real config seen so far — `configuration_gpt_oss.py`'s own class default, `1.702`, is used whenever it's absent). |
+
+## Forward pass
+
+```mermaid
+flowchart TD
+    A["prompt (string)"] --> B["byte-level BPE (bpe.rs), gpt-oss's own<br/>o200k-style pre-tokenizer regex (fancy_regex,<br/>needs a negative lookahead)"]
+    B --> C["embedding(token), unscaled -> x: t x D"]
+
+    subgraph L["transformer block x num_hidden_layers"]
+        direction TB
+        C1["RMSNorm(x) [input_layernorm, plain]"] --> C2["q/k/v = h · {q,k,v}_proj.weight^T + bias<br/>(GQA: kv_heads &lt; heads)"]
+        C2 --> C3["YaRN RoPE on q and k<br/>(rotate-half, rescaled frequency table<br/>+ attention_factor output scale)"]
+        C3 --> C4["causal grouped-query attention, windowed on<br/>'sliding_attention' layers (last sliding_window<br/>positions only), with a per-head learned<br/>attention sink folded into the softmax denominator"]
+        C4 --> C5["o_proj projection + bias"]
+        C5 --> C6(("x += attn_out (residual)"))
+        C6 --> C7["RMSNorm(x) [post_attention_layernorm]"]
+        C7 --> C8["router: h · router.weight^T + router.bias<br/>-> top-k (ops::moe_topk, norm_topk_prob=true)"]
+        C8 --> C9["each selected expert's own clamped-SwiGLU MLP<br/>(fused, un-transposed gate_up_proj/down_proj<br/>tensors, sliced + transposed per expert on demand),<br/>weighted-summed by router probability"]
+        C9 --> C10(("x += mlp_out (residual)"))
+    end
+
+    C --> L
+    L --> D["final RMSNorm (model.norm)"]
+    D --> E["logit = last_token · lm_head.weight^T<br/>(always its own tensor, never tied)"]
+    E --> F["sample(logit, temp)<br/>greedy if temp=0, otherwise softmax+sampling"]
+    F --> G["append token"]
+    G -- "repeat until --max or eos_token_id" --> C
+    G --> H["BPE decode -> output string"]
+```
+
+## Differences from Qwen3
+
+All read from the real checkpoint and transformers' own reference source
+(`modeling_gpt_oss.py`), not assumed by analogy with Qwen3:
+
+- **Attention bias**: every one of q/k/v/o carries a `.bias` tensor
+  (`attention_bias: true`) — Qwen2's bias pattern (`ops::add_bias`), not
+  Qwen3's "no bias anywhere".
+- **Attention sinks**: a per-layer, per-head learned scalar
+  (`self_attn.sinks`, `[heads]`) appended as one extra, valueless logit
+  before softmax. Confirmed from the real `eager_attention_forward`:
+  `combined_logits = cat([attn_weights, sinks]); probs =
+  softmax(combined_logits); scores = probs[..., :-1]` — the sink's own
+  resulting probability mass is computed (it affects the normalizer) but
+  then dropped, never multiplied into a value row. `ops::causal_gqa_attention`
+  gained an optional `sinks: Option<&[f32]>` parameter for this (every
+  other family passes `None`).
+- **Alternating sliding-window/full attention**: `layer_types[l]`
+  resolved once per layer at load — on the real checkpoint, every even
+  layer index is `"sliding_attention"` (window `128`) and every odd one
+  `"full_attention"`, but `quern` reads the real per-layer list rather
+  than assuming that alternation holds. `ops::causal_gqa_attention`
+  gained an optional `window: Option<usize>` parameter for this; the
+  boundary (`kv_idx > q_idx - sliding_window`, i.e. the last
+  `sliding_window` positions including the query's own) was confirmed
+  directly against `transformers`' `masking_utils.sliding_window_overlay`,
+  not assumed.
+- **YaRN RoPE scaling**, not Llama 3.2's own scheme: YaRN blends a plain
+  ("extrapolation") and a `factor`-divided ("interpolation") RoPE
+  frequency per dimension index via a linear ramp
+  (`beta_fast`/`beta_slow` define the ramp's boundary), and additionally
+  rescales the rotated output itself by an `attention_factor` ("mscale")
+  — `0.1 * ln(factor) + 1.0` here (`yarn_get_mscale`'s default case,
+  since gpt-oss's own config never sets `mscale`/`mscale_all_dim`
+  explicitly), resolved once at load time, not recomputed per call.
+  `ops::RopeScaling` became an enum (`Llama3`/`Yarn`) to hold this
+  alongside Llama 3.2's existing scheme without disturbing it.
+- **No QK-Norm**: unlike Qwen3, Q/K go straight from their linear
+  projection into RoPE — confirmed no `q_norm`/`k_norm` tensor in the
+  real checkpoint.
+- **`lm_head.weight` is its own tensor, never tied**:
+  `tie_word_embeddings: false`, and a real, separate `lm_head.weight`
+  tensor confirmed in the checkpoint — `quern` always resolves it
+  directly and fails loudly at load if it's ever missing, unlike Qwen3's
+  defensive tied-embedding fallback.
+- **No `forward_batch`**: continuous/dynamic batching (Qwen3's own
+  addition, see [its doc page](qwen3.md)) is optional per family — this
+  one only implements the base single-sequence `forward` contract every
+  family satisfies; `generate.rs` falls back to one sequential `forward`
+  call per request for it, same as Gemma/GPT-2.
+
+## MoE (Mixture-of-Experts)
+
+Unlike Qwen3 — where only *some* checkpoints (the `-A3B`/`-A22B` ones)
+are MoE, and even those can in principle mix dense and sparse layers —
+gpt-oss has exactly one choice: **every** layer is MoE, unconditionally.
+There is no dense FFN code path in `arch/gpt_oss.rs` at all.
+
+**Fused, "un-transposed" expert tensors** — the one genuinely new piece
+of work this family needed, confirmed directly from the real checkpoint:
+
+- Every other family's MoE tensors are per-expert (Qwen3's
+  `mlp.experts.{e}.{gate,up,down}_proj.weight`, one tensor per expert).
+  gpt-oss fuses all of a layer's experts into two tensors instead:
+  `mlp.experts.gate_up_proj` (`[num_experts, hidden_size,
+  2*intermediate_size]`) and `mlp.experts.down_proj` (`[num_experts,
+  intermediate_size, hidden_size]`), each with its own per-expert bias
+  (`gate_up_proj_bias`/`down_proj_bias`).
+- Both are stored **"un-transposed"**: `[in, out]`, not the `[out, in]`
+  convention every other weight tensor in this project (and `nn.Linear`
+  generally) uses — confirmed from the real `GptOssExperts.forward`'s
+  plain, non-transposed `current_state @ self.gate_up_proj[expert_idx]`.
+  `GptOssModel::transpose_expert_slice` transposes just the one selected
+  expert's own slice on demand (sliced out via `tensor_row`/`get_f32_row`,
+  never `tensor`/`get_f32_view` — the fused tensor is never decoded or
+  cached whole: doing that eagerly for all 32 experts × 24 layers would
+  roughly double this model's already-large MoE weight footprint for no
+  benefit, since any one token only ever needs `num_experts_per_tok` of
+  them). Under `--gpu`, each unique (layer, expert) pair's transpose is
+  paid once and then cached like any other weight (same per-key cache
+  every family's matmul dispatch already has); on the CPU-only path,
+  which has no such cache for this tensor shape, it's recomputed on every
+  call — an accepted v1 tradeoff, not a bug.
+- **Clamped SwiGLU with an even/odd-interleaved gate/up split**, not
+  first-half/second-half: `gate, up = gate_up[..., ::2], gate_up[...,
+  1::2]`; `gate = min(gate, swiglu_limit)`; `up = clamp(up,
+  -swiglu_limit, swiglu_limit)`; `glu = gate * sigmoid(gate *
+  swiglu_alpha)`; `out = (up + 1) * glu`.
+- **Router has a bias too** (`mlp.router.weight`/`mlp.router.bias`).
+  Routing itself — `topk(router_logits, top_k)` then `softmax` over just
+  those top-k values — is mathematically identical to
+  `ops::moe_topk(logits, top_k, norm_topk_prob=true)` (softmax over *all*
+  experts, truncate to the top `k`, renormalize): the common softmax
+  denominator cancels between the two orderings, so no new routing math
+  was needed, just a plain reuse of `moe_topk`, and
+  `ops::moe_dispatch_grouped_by_expert` for grouping a batch's tokens by
+  selected expert (moved out of `qwen3.rs` into `ops.rs` once this family
+  needed the exact same grouping).
+
+## Tokenizer: gpt-oss's own `o200k`-style pattern
+
+Confirmed from the real `openai/gpt-oss-20b` `tokenizer.json`: byte-level
+BPE with embedded vocab/merges in a single file, like Llama 3.2's own
+format — but two real differences caught before they became bugs:
+
+- `model.merges` is an array of `["left", "right"]` *pairs*, not Llama
+  3.2's array of `"left right"` single strings — `Bpe::load_gpt_oss`
+  parses this format directly rather than reusing `load_llama3`'s.
+- The real pre-tokenizer regex needs a negative lookahead (`\s+(?!\S)`)
+  that Rust's standard, non-backtracking `regex` crate can't express at
+  all — `fancy_regex` is used for this one family's pre-tokenizer only
+  (every other family's pre-tokenizer hand-walks `char`s instead). The
+  pattern itself splits a word by *case run* (an uppercase run then a
+  lowercase run, e.g. `"HelloWorld"` → `["Hello", "World"]`) and folds a
+  trailing contraction suffix into the same token as the word before it
+  (`"don't"` → one token, `["don't"]`, not GPT-2/Qwen2/Llama 3.2's two,
+  `["don", "'t"]`) — both confirmed with unit tests
+  (`text::bpe::tests::pretokenize_gpt_oss_*`) against the regex's real,
+  verbatim-quoted pattern, not a hand-derived approximation.
+- No token is ever auto-prepended (`post_processor.type: "ByteLevel"`,
+  not Llama 3.2's `TemplateProcessing`) — same as Qwen2/Qwen3.
+
+## Chat template: a separate `chat_template.jinja` file
+
+gpt-oss's real `tokenizer_config.json` has no `chat_template` field at
+all — the template lives in its own sibling `chat_template.jinja` file
+instead. `ChatTemplate::load` (`src/serve/chat.rs`) falls back to reading
+that file when the inline field is absent — a small, generic fix (not
+gpt-oss-specific), since this is a shipping convention more repos on the
+Hub are moving to, not unique to this one family.
+
+## What's verified so far, and what's still open
+
+Everything above the real `config.json`, the real BF16 mirror's
+`model.safetensors.index.json`/safetensors headers, and
+`modeling_gpt_oss.py`/`configuration_gpt_oss.py` was fetched and read
+directly, not assumed. The new primitives this family needed — windowed
++ sinks attention, YaRN's frequency ramp, the grouped MoE dispatch move —
+are unit-tested locally (`ops::tests::causal_gqa_attention_window_*`,
+`ops::tests::causal_gqa_attention_large_sink_*`,
+`ops::tests::yarn_freqs_blend_*`, `ops::tests::moe_dispatch_grouped_by_expert_*`),
+same style as every other family's primitive-level tests, no real
+checkpoint needed. The tokenizer is unit-tested directly against the
+real regex (see above) and, when a real checkpoint is present at
+`models/gpt-oss-20b-BF16`, round-trips encode/decode against it too
+(`text::bpe::tests::encode_roundtrips_with_real_gpt_oss_tokenizer_and_prepends_no_bos`).
+
+**Still open** (this project's own dev machine can't hold a ~20B-param,
+~38GB BF16 checkpoint): no real end-to-end forward pass has been run
+yet. `arch/gpt_oss.rs` has the same `#[ignore]`d real-model tests every
+other family's own module does
+(`incremental_forward_matches_single_pass_forward`,
+`logits_match_real_transformers_reference`) — the latter still needs its
+reference logits filled in from a real `transformers` run, following
+issue #159's established pattern, once the BF16 mirror checkpoint is
+actually fetched. GPU correctness/qualification (CPU-vs-`--gpu` logits
+comparison, `scripts/qualify.py`) is tracked the same way every other
+`--gpu` family's was — on rented hardware (RunPod), not this machine —
+and hasn't been run yet either; results will land in `docs/benchmarks/`
+once they are. Real MXFP4 decode of the official (non-mirror) checkpoint
+remains a separate, not-yet-opened follow-up.

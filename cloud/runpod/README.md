@@ -68,6 +68,12 @@ cloud/runpod/run_forward_pass_qualification.sh main
 cloud/runpod/run_qwen2_llama_gpu_qualification.sh # issue #85: Qwen2.5-0.5B + Llama-3.2-1B + Llama-3.1-8B, CPU vs --gpu, --quantize vs BF16, + qualify.py
 cloud/runpod/run_qwen2_llama_gpu_qualification.sh main
 
+cloud/runpod/run_qwen3_moe_gpu_qualification.sh   # issue #65/#77: Qwen3-30B-A3B MoE forward pass, CPU vs --gpu
+cloud/runpod/run_qwen3_moe_gpu_qualification.sh main
+
+cloud/runpod/run_gpt_oss_qualification.sh         # issue #134: gpt-oss-20b (BF16 mirror) MoE forward pass, CPU vs --gpu, + qualify.py; OOM-retries with --quantize (~38GB of weights)
+cloud/runpod/run_gpt_oss_qualification.sh main
+
 cloud/runpod/run_agent_qualification.sh           # issue #128: lc/adk agent examples against quern serve on this pod, over an SSH tunnel (not GPU-related)
 cloud/runpod/run_agent_qualification.sh main
 ```

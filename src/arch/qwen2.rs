@@ -303,7 +303,7 @@ impl Qwen2Model {
             lc.k.extend_from_slice(&k_new);
             lc.v.extend_from_slice(&v_new);
 
-            let att = self.matmul.causal_gqa_attention(&q, &lc.k, &lc.v, &mut lc.gpu_cache, tn, heads, kv_heads, hd, start_pos);
+            let att = self.matmul.causal_gqa_attention(&q, &lc.k, &lc.v, &mut lc.gpu_cache, tn, heads, kv_heads, hd, start_pos, None, None);
             let proj = self.matmul.matmul_wt_cached_bf16_or_f32(&att, &layer.o_w, &|| self.tensor_int8_quantized(&layer.o_w), &|| self.tensor_bf16_bits(&layer.o_w), &|| self.tensor(&layer.o_w), tn, q_dim, d);
             add_in_place(&mut x, &proj);
 

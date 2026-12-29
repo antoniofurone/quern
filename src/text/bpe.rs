@@ -1,19 +1,26 @@
 //! Byte-level BPE tokenizer: maps every byte to a printable unicode
-//! character, then applies the learned merges in priority order. No
-//! external dependency (no regex crate: pre-tokenization is hand-written
-//! using the unicode classifications already in std's `char`). Shared by
-//! three families that all use this same byte-remapping scheme but split
-//! words differently before merging, and differ in where the vocab/merges
+//! character, then applies the learned merges in priority order.
+//! Pre-tokenization is hand-written using the unicode classifications
+//! already in std's `char` for every family except gpt-oss, whose real
+//! pattern needs a negative lookahead `char` alone can't express (see
+//! `pretokenize_gpt_oss`'s own doc comment). Shared by four families
+//! that all use this same byte-remapping scheme but split words
+//! differently before merging, and differ in where the vocab/merges
 //! come from and whether a token is prepended: GPT-2/DistilGPT-2/GPT-Neo
 //! (`load`/`pretokenize`, reading `vocab.json` + `merges.txt`), Qwen2
 //! (`load_qwen2`/`pretokenize_qwen2`, same two files, verified against
 //! Qwen2.5-0.5B's real `tokenizer.json` pre-tokenizer regex, which is not
-//! GPT-2's), and Llama 3 (`load_llama3`/`pretokenize_llama3`, verified
+//! GPT-2's), Llama 3 (`load_llama3`/`pretokenize_llama3`, verified
 //! against Llama-3.2-1B's real `tokenizer.json` -- vocab/merges embedded
 //! in that one file instead of separate `vocab.json`/`merges.txt`, which
-//! Llama 3 doesn't publish, plus an always-prepended `<|begin_of_text|>`).
+//! Llama 3 doesn't publish, plus an always-prepended `<|begin_of_text|>`),
+//! and gpt-oss (`load_gpt_oss`/`pretokenize_gpt_oss`, verified against
+//! the real `openai/gpt-oss-20b` `tokenizer.json` -- embedded vocab/merges
+//! like Llama 3's, but no auto-prepended token, and the one pretokenizer
+//! in this file that uses `fancy_regex` directly instead of hand-walking
+//! characters, since its real pattern needs a negative lookahead).
 //! Everything else -- the byte<->unicode table, the merge loop, encode/
-//! decode -- is identical between all three and lives here once. `encode`
+//! decode -- is identical between all four and lives here once. `encode`
 //! also special-cases any literal "added token" substring (e.g. ChatML's
 //! `<|im_start|>`/`<|im_end|>`, Llama 3's `<|eot_id|>`) before BPE-ing the
 //! text around it, same as every real tokenizer -- needed for #54's chat
@@ -201,6 +208,62 @@ impl Bpe {
         let byte_decoder = byte_encoder.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
 
         Ok(Bpe { encoder, decoder, merges, byte_encoder, byte_decoder, pretokenize_fn: Self::pretokenize_llama3, bos_id: Some(bos_id), added })
+    }
+
+    /// gpt-oss's tokenizer: byte-level BPE like Llama 3's (vocab/merges
+    /// embedded in one `tokenizer.json`, no separate `vocab.json`/
+    /// `merges.txt` -- confirmed absent from the real
+    /// `openai/gpt-oss-20b` repo's file list), but two real differences,
+    /// both verified by fetching the real file directly rather than
+    /// assumed from family resemblance to Llama 3:
+    /// - `model.merges` is an array of `[left, right]` 2-element arrays
+    ///   (the newer `tokenizers` library serialization), not Llama 3's
+    ///   array of `"left right"` strings -- `load_llama3`'s own parsing
+    ///   would fail outright on this file (`as_str()` on an array entry
+    ///   returns `None`).
+    /// - `post_processor.type` is `"ByteLevel"`, not Llama 3's
+    ///   `TemplateProcessing` -- no token is ever auto-prepended
+    ///   (`bos_id: None`, same posture as `load_qwen2`), even though a
+    ///   `<|startoftext|>` added token exists in the vocab: it's for the
+    ///   chat template to insert where it wants, not for every `encode`
+    ///   call to assume.
+    pub fn load_gpt_oss(tokenizer_json_path: &str) -> Result<Bpe, String> {
+        let src = fs::read_to_string(tokenizer_json_path).map_err(|e| format!("{tokenizer_json_path}: {e}"))?;
+        let root = json::parse(&src)?;
+        let model = root.get("model").ok_or_else(|| format!("{tokenizer_json_path}: campo 'model' mancante"))?;
+        let vocab_obj = model.get("vocab").and_then(json::Value::as_obj).ok_or_else(|| format!("{tokenizer_json_path}: 'model.vocab' mancante o non un oggetto"))?;
+
+        let mut encoder = HashMap::with_capacity(vocab_obj.len());
+        let mut decoder = HashMap::with_capacity(vocab_obj.len());
+        for (tok, id) in vocab_obj {
+            let id = id.as_usize().ok_or_else(|| format!("{tokenizer_json_path}: id non numerico per '{tok}'"))? as u32;
+            encoder.insert(tok.clone(), id);
+            decoder.insert(id, tok.clone());
+        }
+
+        let merges_arr = model.get("merges").and_then(json::Value::as_arr).ok_or_else(|| format!("{tokenizer_json_path}: 'model.merges' mancante o non un array"))?;
+        let mut merges = HashMap::new();
+        for (rank, pair) in merges_arr.iter().enumerate() {
+            let pair = pair.as_arr().filter(|p| p.len() == 2).ok_or_else(|| format!("{tokenizer_json_path}: voce di merge non una coppia [a, b]"))?;
+            let a = pair[0].as_str().ok_or_else(|| format!("{tokenizer_json_path}: merge[{rank}][0] non stringa"))?;
+            let b = pair[1].as_str().ok_or_else(|| format!("{tokenizer_json_path}: merge[{rank}][1] non stringa"))?;
+            merges.insert((a.to_string(), b.to_string()), rank);
+        }
+
+        let added_arr = root.get("added_tokens").and_then(json::Value::as_arr).ok_or_else(|| format!("{tokenizer_json_path}: 'added_tokens' mancante"))?;
+        let mut added = Vec::new();
+        for tok in added_arr {
+            let id = tok.get("id").and_then(json::Value::as_usize).ok_or_else(|| format!("{tokenizer_json_path}: 'added_tokens[].id' mancante o non numerico"))? as u32;
+            let content = tok.get("content").and_then(json::Value::as_str).ok_or_else(|| format!("{tokenizer_json_path}: 'added_tokens[].content' mancante"))?;
+            encoder.insert(content.to_string(), id);
+            decoder.insert(id, content.to_string());
+            added.push((content.to_string(), id));
+        }
+
+        let byte_encoder = byte_to_unicode();
+        let byte_decoder = byte_encoder.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
+
+        Ok(Bpe { encoder, decoder, merges, byte_encoder, byte_decoder, pretokenize_fn: Self::pretokenize_gpt_oss, bos_id: None, added })
     }
 
     /// Splits text into "pre-tokens" equivalent to GPT-2's reference regex
@@ -464,6 +527,42 @@ impl Bpe {
         out
     }
 
+    /// gpt-oss's own pretokenizer regex -- confirmed by fetching the real
+    /// `openai/gpt-oss-20b` `tokenizer.json`'s `pre_tokenizer.pretokenizers[0].pattern.Regex`
+    /// directly (quoted verbatim below), not translated from GPT-2's/
+    /// Qwen2's/Llama 3's own hand-rolled equivalents in this file: this is
+    /// the "o200k"-style pattern (distinct from all three, in particular
+    /// splitting a leading-uppercase-run differently from a
+    /// leading-lowercase-run, which none of this file's other
+    /// `is_alphabetic()`-only pretokenizers do) and it genuinely needs a
+    /// negative lookahead (`(?!\S)`, in its last-but-one alternative) that
+    /// Rust's non-backtracking `regex` crate cannot express at all --
+    /// hence `fancy_regex` here specifically, rather than hand-walking
+    /// characters the way every other `pretokenize_*` in this file does.
+    fn gpt_oss_pretokenize_regex() -> &'static fancy_regex::Regex {
+        static RE: std::sync::OnceLock<fancy_regex::Regex> = std::sync::OnceLock::new();
+        RE.get_or_init(|| {
+            fancy_regex::Regex::new(
+                r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+            )
+            .expect("gpt-oss pretokenizer regex is a fixed, verified-valid pattern")
+        })
+    }
+
+    /// The pretokenizer's own regex, applied with `find_iter` over the
+    /// whole input: the alternation is exhaustive over every character
+    /// (letters, digits, punctuation, whitespace, newlines all have their
+    /// own branch), so every character always lands in exactly one match
+    /// -- same "fully covers the input" contract every other
+    /// `pretokenize_*` in this file has, just enforced by the regex engine
+    /// itself here instead of a hand-written fallback arm.
+    fn pretokenize_gpt_oss(text: &str) -> Vec<String> {
+        Self::gpt_oss_pretokenize_regex()
+            .find_iter(text)
+            .map(|m| m.expect("pattern has no catastrophic-backtracking risk on real prompt text").as_str().to_string())
+            .collect()
+    }
+
     /// Applies BPE merges to a pre-token already remapped byte->unicode,
     /// repeatedly merging the adjacent pair with the lowest rank until none
     /// is left to merge.
@@ -672,6 +771,28 @@ mod tests {
         assert_eq!(Bpe::pretokenize_qwen2("a  \nb"), vec!["a", "  \n", "b"]);
     }
 
+    #[test]
+    fn pretokenize_gpt_oss_splits_words_by_case_run_and_fuses_contractions() {
+        // gpt-oss's real pattern folds a trailing contraction suffix into
+        // the same segment as the word before it (unlike GPT-2/Qwen2/
+        // Llama 3's patterns in this file, which always split "don't" into
+        // ["don", "'t"]), and splits a word by case run (upper-run then
+        // lower-run) instead of treating all letters uniformly.
+        assert_eq!(Bpe::pretokenize_gpt_oss("don't"), vec!["don't"]);
+        assert_eq!(Bpe::pretokenize_gpt_oss("DON'T"), vec!["DON'T"]);
+        assert_eq!(Bpe::pretokenize_gpt_oss("He said hi."), vec!["He", " said", " hi", "."]);
+        assert_eq!(Bpe::pretokenize_gpt_oss("HelloWorld"), vec!["Hello", "World"]);
+        assert_eq!(Bpe::pretokenize_gpt_oss("HELLO"), vec!["HELLO"]);
+    }
+
+    #[test]
+    fn pretokenize_gpt_oss_groups_digits_up_to_three_and_handles_trailing_whitespace() {
+        assert_eq!(Bpe::pretokenize_gpt_oss("2024"), vec!["202", "4"]);
+        assert_eq!(Bpe::pretokenize_gpt_oss("ab  "), vec!["ab", "  "]);
+        assert_eq!(Bpe::pretokenize_gpt_oss("ab "), vec!["ab", " "]);
+        assert_eq!(Bpe::pretokenize_gpt_oss("ab   cd"), vec!["ab", "  ", " cd"]);
+    }
+
     /// Requires `models/distilgpt2/{vocab.json,merges.txt}` (see
     /// `scripts/fetch_hf_model.py`): skips with a message instead of
     /// failing when it's not present, same reasoning as
@@ -855,6 +976,38 @@ mod tests {
         assert_llama3_encode_and_roundtrip(&bpe, "  multiple   spaces  ", &[220, 5361, 256, 12908, 256]);
         assert_llama3_encode_and_roundtrip(&bpe, "line1\nline2", &[1074, 16, 198, 1074, 17]);
         assert_llama3_encode_and_roundtrip(&bpe, "", &[]);
+    }
+
+    /// Requires `models/gpt-oss-20b/tokenizer.json` (gated on Hugging
+    /// Face, not committed): skips with a clear message instead of
+    /// failing when it's not present, same reasoning as
+    /// `load_real_llama3_tokenizer` above.
+    fn load_real_gpt_oss_tokenizer() -> Option<Bpe> {
+        match Bpe::load_gpt_oss("models/gpt-oss-20b/tokenizer.json") {
+            Ok(t) => Some(t),
+            Err(_) => {
+                eprintln!("skipping: models/gpt-oss-20b/tokenizer.json not present (gated model, needs a Hugging Face token)");
+                None
+            }
+        }
+    }
+
+    /// No independent reference ids yet (unlike the Llama 3/Qwen2 tests
+    /// above) -- just checks the real vocab/merges load, that no token is
+    /// auto-prepended (gpt-oss's `ByteLevel` post-processor, unlike Llama
+    /// 3's `TemplateProcessing`), and that encode/decode round-trips a few
+    /// cases that exercise the case-run and contraction-fusing pretokenizer.
+    #[test]
+    fn encode_roundtrips_with_real_gpt_oss_tokenizer_and_prepends_no_bos() {
+        let Some(bpe) = load_real_gpt_oss_tokenizer() else { return };
+        assert_eq!(bpe.bos_id, None, "gpt-oss's ByteLevel post-processor must not auto-prepend a token");
+        for text in ["Hello world", "don't can't it's", "DON'T", "HelloWorld", "The year 2024 was odd", "\u{4f60}\u{597d}\u{4e16}\u{754c}"] {
+            let ids = bpe.encode(text);
+            let mut pending = Vec::new();
+            let decoded: String = ids.iter().map(|&id| bpe.decode_token_streaming(id, &mut pending)).collect();
+            assert!(pending.is_empty(), "leftover undecoded bytes for {text:?}");
+            assert_eq!(decoded, text, "round trip mismatch for {text:?}");
+        }
     }
 
     /// Builds a minimal `Bpe` by hand (no vocab.json/merges.txt needed):

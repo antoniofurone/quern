@@ -408,7 +408,8 @@ fn int8_widen_launch_config(row_width: usize, rows: usize) -> LaunchConfig {
 const CAUSAL_GQA_ATTENTION_KERNEL_SRC: &str = r#"
 extern "C" __global__ void causal_gqa_attention(
     const float* q, const float* k, const float* v, float* out,
-    int t, int heads, int kv_heads, int head_dim, int start_pos, float scale)
+    int t, int heads, int kv_heads, int head_dim, int start_pos, float scale,
+    int window, const float* sinks)
 {
     int qh = blockIdx.x;
     int i  = blockIdx.y;
@@ -418,6 +419,10 @@ extern "C" __global__ void causal_gqa_attention(
     int q_dim = heads * head_dim;
     int kv_dim = kv_heads * head_dim;
     int pos_i = start_pos + i;
+    // `window < 0` means "full causal history" (`ops::causal_gqa_attention`'s
+    // own `window: None`); otherwise cap the lookback to the last
+    // `window` positions, same semantics as that function's `j_start`.
+    int j_start = (window >= 0) ? max(0, pos_i - window + 1) : 0;
 
     extern __shared__ float shmem[];
     float* q_sh = shmem;
@@ -441,7 +446,7 @@ extern "C" __global__ void causal_gqa_attention(
     float l = 0.0f;
     float acc = 0.0f;
 
-    for (int j = 0; j <= pos_i; ++j) {
+    for (int j = j_start; j <= pos_i; ++j) {
         red[e] = (e < head_dim) ? q_sh[e] * k[j * kv_dim + kvh * head_dim + e] : 0.0f;
         __syncthreads();
         for (int s = blockDim.x / 2; s > 0; s >>= 1) {
@@ -459,6 +464,23 @@ extern "C" __global__ void causal_gqa_attention(
         l = l * corr + p;
         float vv = (e < head_dim) ? v[j * kv_dim + kvh * head_dim + e] : 0.0f;
         acc = acc * corr + p * vv;
+        m = new_m;
+    }
+
+    // Always runs, even with no real sinks: the host side uploads a
+    // `-FLT_MAX`-sentinel per head in that case (see
+    // `GpuMatmul::causal_gqa_attention`'s own comment), whose `expf(score
+    // - m)` term underflows to exactly `0.0f` here since `m` is always a
+    // real, finite score by this point (the `j` loop above always runs
+    // at least once, for `j == pos_i`) -- a true no-op, not an
+    // approximation, so this doesn't need its own `nullptr` branch.
+    {
+        float score = sinks[qh];
+        float new_m = fmaxf(m, score);
+        float corr = expf(m - new_m);
+        float p = expf(score - new_m);
+        l = l * corr + p;
+        acc = acc * corr;
         m = new_m;
     }
 
@@ -594,7 +616,7 @@ fn rmsnorm_launch_config(t: usize, d: usize) -> LaunchConfig {
 const APPLY_ROPE_KERNEL_SRC: &str = r#"
 extern "C" __global__ void apply_rope(
     float* x, const float* freqs,
-    int n_heads, int head_dim, int half, int start_pos, long total)
+    int n_heads, int head_dim, int half, int start_pos, long total, float attention_factor)
 {
     long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= total) {
@@ -609,6 +631,8 @@ extern "C" __global__ void apply_rope(
     float ang = pos * freqs[k];
     float s, c;
     sincosf(ang, &s, &c);
+    s *= attention_factor;
+    c *= attention_factor;
     long base = ((long)i * n_heads + h) * head_dim;
     float x1 = x[base + k];
     float x2 = x[base + k + half];
@@ -994,11 +1018,11 @@ impl Matmul {
     /// one call -- same "degrade, don't crash" posture as every other GPU
     /// call in this file.
     #[allow(clippy::too_many_arguments)]
-    pub fn causal_gqa_attention(&self, q: &[f32], k_all: &[f32], v_all: &[f32], gpu_cache: &mut Option<GpuKvCache>, tn: usize, heads: usize, kv_heads: usize, head_dim: usize, start_pos: usize) -> Vec<f32> {
+    pub fn causal_gqa_attention(&self, q: &[f32], k_all: &[f32], v_all: &[f32], gpu_cache: &mut Option<GpuKvCache>, tn: usize, heads: usize, kv_heads: usize, head_dim: usize, start_pos: usize, window: Option<usize>, sinks: Option<&[f32]>) -> Vec<f32> {
         #[cfg(feature = "gpu")]
         {
             if let Some(gpu) = &self.gpu {
-                match gpu.causal_gqa_attention(q, k_all, v_all, gpu_cache, tn, heads, kv_heads, head_dim, start_pos) {
+                match gpu.causal_gqa_attention(q, k_all, v_all, gpu_cache, tn, heads, kv_heads, head_dim, start_pos, window, sinks) {
                     Ok(att) => return att,
                     Err(e) => {
                         tracing::warn!(error = %e, "GPU causal attention failed for this call; falling back to the CPU");
@@ -1011,7 +1035,7 @@ impl Matmul {
         {
             let _ = gpu_cache;
         }
-        crate::ops::causal_gqa_attention(q, k_all, v_all, tn, heads, kv_heads, head_dim, start_pos)
+        crate::ops::causal_gqa_attention(q, k_all, v_all, tn, heads, kv_heads, head_dim, start_pos, window, sinks)
     }
 
     /// GPU/CPU dispatcher for `ops::rmsnorm` (issue #163, see this
@@ -2167,7 +2191,7 @@ impl GpuMatmul {
     /// `nvrtc` unavailable on this machine -- for [`Matmul::causal_gqa_attention`]
     /// to fall back to the CPU for that call.
     #[allow(clippy::too_many_arguments)]
-    pub fn causal_gqa_attention(&self, q: &[f32], k_all: &[f32], v_all: &[f32], gpu_cache: &mut Option<GpuKvCache>, tn: usize, heads: usize, kv_heads: usize, head_dim: usize, start_pos: usize) -> Result<Vec<f32>, String> {
+    pub fn causal_gqa_attention(&self, q: &[f32], k_all: &[f32], v_all: &[f32], gpu_cache: &mut Option<GpuKvCache>, tn: usize, heads: usize, kv_heads: usize, head_dim: usize, start_pos: usize, window: Option<usize>, sinks: Option<&[f32]>) -> Result<Vec<f32>, String> {
         let kernel = self.causal_gqa_attention.as_ref().ok_or("causal GQA attention GPU kernel unavailable (nvrtc)")?;
         let stream = self.ctx.default_stream();
         let kv_dim = kv_heads * head_dim;
@@ -2181,6 +2205,15 @@ impl GpuMatmul {
         let cfg = causal_gqa_attention_launch_config(heads, tn, head_dim);
         let scale = 1.0f32 / (head_dim as f32).sqrt();
         let (t_i, heads_i, kv_heads_i, head_dim_i, start_pos_i) = (tn as i32, heads as i32, kv_heads as i32, head_dim as i32, start_pos as i32);
+        let window_i = window.map(|w| w as i32).unwrap_or(-1);
+        // `-FLT_MAX` sentinel per head when there are no real sinks --
+        // see `CAUSAL_GQA_ATTENTION_KERNEL_SRC`'s own doc comment for why
+        // that's an exact, not approximate, no-op.
+        let sinks_host: std::borrow::Cow<[f32]> = match sinks {
+            Some(s) => std::borrow::Cow::Borrowed(s),
+            None => std::borrow::Cow::Owned(vec![f32::MIN; heads]),
+        };
+        let sinks_dev = stream.clone_htod(&sinks_host[..]).map_err(|e| format!("host->device copy (sinks) failed: {e:?}"))?;
         // Safety: the kernel trusts these claimed dimensions match the
         // real buffers -- `t_i`/`heads_i`/`kv_heads_i`/`head_dim_i`/
         // `start_pos_i` are derived entirely from this call's own
@@ -2203,6 +2236,8 @@ impl GpuMatmul {
                 .arg(&head_dim_i)
                 .arg(&start_pos_i)
                 .arg(&scale)
+                .arg(&window_i)
+                .arg(&sinks_dev)
                 .launch(cfg)
         }
         .map_err(|e| format!("causal GQA attention kernel launch failed: {e:?}"))?;
@@ -2264,6 +2299,7 @@ impl GpuMatmul {
         let total = (t * n_heads * half) as i64;
         let cfg = LaunchConfig::for_num_elems(total.max(0) as u32);
         let (n_heads_i, head_dim_i, half_i, start_pos_i) = (n_heads as i32, head_dim as i32, half as i32, start_pos as i32);
+        let attention_factor = crate::ops::RopeScaling::attention_factor(scaling);
         // Safety: `half_i`/`n_heads_i`/`head_dim_i` match how `x_dev`
         // (`t*n_heads*head_dim` elements) and `freqs_dev` (`half`
         // elements) were just sized/uploaded; the kernel's own `idx >=
@@ -2279,6 +2315,7 @@ impl GpuMatmul {
                 .arg(&half_i)
                 .arg(&start_pos_i)
                 .arg(&total)
+                .arg(&attention_factor)
                 .launch(cfg)
         }
         .map_err(|e| format!("RoPE kernel launch failed: {e:?}"))?;
@@ -2437,9 +2474,9 @@ mod tests {
                 host_k.extend_from_slice(&k_new);
                 host_v.extend_from_slice(&v_new);
 
-                let expected = crate::ops::causal_gqa_attention(&q, &host_k, &host_v, tn, heads, kv_heads, head_dim, start_pos);
+                let expected = crate::ops::causal_gqa_attention(&q, &host_k, &host_v, tn, heads, kv_heads, head_dim, start_pos, None, None);
                 let actual = gpu
-                    .causal_gqa_attention(&q, &host_k, &host_v, &mut gpu_cache, tn, heads, kv_heads, head_dim, start_pos)
+                    .causal_gqa_attention(&q, &host_k, &host_v, &mut gpu_cache, tn, heads, kv_heads, head_dim, start_pos, None, None)
                     .expect("attention kernel should succeed on a real device");
 
                 for (e, g) in expected.iter().zip(actual.iter()) {
@@ -2447,6 +2484,49 @@ mod tests {
                 }
                 start_pos += tn;
             }
+        }
+    }
+
+    /// Same property as `causal_gqa_attention_matches_cpu_on_random_input`
+    /// above, specifically for the two gpt-oss-only parameters (issue
+    /// #134): a sliding window and learned per-head sinks, exercised
+    /// together since a real gpt-oss layer always has both (every layer
+    /// has `sinks`; only half have a `window`).
+    #[test]
+    #[cfg(feature = "gpu")]
+    fn causal_gqa_attention_window_and_sinks_match_cpu_on_random_input() {
+        if !available() {
+            eprintln!("skipping: no CUDA device available");
+            return;
+        }
+        let (heads, kv_heads, head_dim) = (4usize, 2usize, 8usize);
+        let window = 3usize;
+        let gpu = GpuMatmul::new(DEFAULT_MAX_VRAM_PCT).expect("device available per the check above");
+        let mut rng = crate::rng::Rng::new(321);
+        let sinks: Vec<f32> = (0..heads).map(|_| rng.uniform() * 4.0 - 2.0).collect();
+        let mut gpu_cache: Option<GpuKvCache> = None;
+        let mut host_k: Vec<f32> = Vec::new();
+        let mut host_v: Vec<f32> = Vec::new();
+        let q_dim = heads * head_dim;
+        let kv_dim = kv_heads * head_dim;
+        let mut start_pos = 0usize;
+
+        for &tn in &[3usize, 1, 1, 1] {
+            let q: Vec<f32> = (0..tn * q_dim).map(|_| rng.uniform() * 2.0 - 1.0).collect();
+            let k_new: Vec<f32> = (0..tn * kv_dim).map(|_| rng.uniform() * 2.0 - 1.0).collect();
+            let v_new: Vec<f32> = (0..tn * kv_dim).map(|_| rng.uniform() * 2.0 - 1.0).collect();
+            host_k.extend_from_slice(&k_new);
+            host_v.extend_from_slice(&v_new);
+
+            let expected = crate::ops::causal_gqa_attention(&q, &host_k, &host_v, tn, heads, kv_heads, head_dim, start_pos, Some(window), Some(&sinks));
+            let actual = gpu
+                .causal_gqa_attention(&q, &host_k, &host_v, &mut gpu_cache, tn, heads, kv_heads, head_dim, start_pos, Some(window), Some(&sinks))
+                .expect("attention kernel should succeed on a real device");
+
+            for (e, g) in expected.iter().zip(actual.iter()) {
+                assert!((e - g).abs() < 1e-3, "start_pos={start_pos}: expected {e}, got {g}");
+            }
+            start_pos += tn;
         }
     }
 
@@ -2503,8 +2583,9 @@ mod tests {
         let gpu = GpuMatmul::new(DEFAULT_MAX_VRAM_PCT).expect("device available per the check above");
         let mut rng = crate::rng::Rng::new(456);
         let (t, n_heads, head_dim, start_pos, theta) = (3usize, 4usize, 8usize, 17usize, 10000.0f32);
-        let llama3_scaling = crate::ops::RopeScaling { factor: 8.0, low_freq_factor: 1.0, high_freq_factor: 4.0, original_max_position_embeddings: 8192.0 };
-        for (label, scaling) in [("none", None), ("llama3", Some(&llama3_scaling))] {
+        let llama3_scaling = crate::ops::RopeScaling::Llama3(crate::ops::Llama3RopeScaling { factor: 8.0, low_freq_factor: 1.0, high_freq_factor: 4.0, original_max_position_embeddings: 8192.0 });
+        let yarn_scaling = crate::ops::RopeScaling::Yarn(crate::ops::YarnRopeScaling { factor: 32.0, beta_fast: 32.0, beta_slow: 1.0, original_max_position_embeddings: 4096.0, truncate: false, attention_factor: 1.3465736 });
+        for (label, scaling) in [("none", None), ("llama3", Some(&llama3_scaling)), ("yarn", Some(&yarn_scaling))] {
             let x: Vec<f32> = (0..t * n_heads * head_dim).map(|_| rng.uniform() * 2.0 - 1.0).collect();
             let mut expected = x.clone();
             crate::ops::apply_rope(&mut expected, t, n_heads, head_dim, start_pos, theta, scaling);

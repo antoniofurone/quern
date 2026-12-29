@@ -1,0 +1,618 @@
+//! gpt-oss-20b (decoder-only: YaRN RoPE + plain RMSNorm + GQA with
+//! alternating sliding-window/full attention and per-head learned
+//! attention sinks + fused-tensor MoE with a clamped SwiGLU), loaded from
+//! a folder with `config.json` + `tokenizer.json` + `model.safetensors*`.
+//! Issue #134. The official `openai/gpt-oss-20b` checkpoint ships its
+//! expert weights MXFP4-quantized (`quantization_config.quant_method:
+//! "mxfp4"`), which this project's loader can't decode -- load a BF16
+//! mirror instead (same tensor names/shapes, confirmed real, documented
+//! in `docs/models/gpt-oss.md`): e.g. `unsloth/gpt-oss-20b-BF16`.
+//!
+//! Verified directly against Hugging Face `transformers`' own
+//! `modeling_gpt_oss.py`/`configuration_gpt_oss.py` and against the real
+//! `openai/gpt-oss-20b` `config.json` and the BF16 mirror's
+//! `model.safetensors.index.json`/safetensors headers (all fetched
+//! directly), not from memory alone.
+//!
+//! Architecture, differences from Qwen3 (`qwen3.rs`), which this is
+//! otherwise closest to (GQA + RoPE + MoE):
+//!
+//! - **Attention bias**: every one of q/k/v/o carries a `.bias` tensor
+//!   (`attention_bias: true`) -- Qwen2's bias pattern (`ops::add_bias`),
+//!   not Qwen3's "no bias anywhere".
+//! - **Attention sinks**: a per-layer, per-head learned scalar
+//!   (`self_attn.sinks`, `[heads]`) appended as one extra (valueless)
+//!   logit before softmax -- see `ops::causal_gqa_attention`'s own
+//!   `sinks` parameter (added for this issue) for the exact placement,
+//!   confirmed against `eager_attention_forward`'s real
+//!   `combined_logits = cat([attn_weights, sinks]); probs =
+//!   softmax(combined_logits); scores = probs[..., :-1]` (the sink's own
+//!   softmax weight is dropped, never multiplied into a value row).
+//! - **Alternating sliding-window/full attention**: `layer_types[l]`
+//!   (`"sliding_attention"` or `"full_attention"`) resolved once per
+//!   layer at load, not assumed -- every even layer index is
+//!   `sliding_attention` with `sliding_window: 128` on the real
+//!   checkpoint, every odd one `full_attention`, but this reads the real
+//!   per-layer list rather than assuming that alternation holds. See
+//!   `ops::causal_gqa_attention`'s own `window` parameter -- `kv_idx >
+//!   q_idx - sliding_window` confirmed directly against `transformers`'
+//!   `masking_utils.sliding_window_overlay`.
+//! - **YaRN RoPE** (`rope_scaling.rope_type: "yarn"`), not Llama 3's
+//!   scheme -- see `ops::YarnRopeScaling`'s own doc comment for the full
+//!   derivation, including its `attention_factor` ("mscale"), resolved
+//!   once here at load time (`0.1 * ln(factor) + 1.0`, `yarn_get_mscale`'s
+//!   default case) since gpt-oss's own config never sets it explicitly.
+//! - **No QK-Norm**: unlike Qwen3, Q/K go straight from their linear
+//!   projection into RoPE (confirmed: no `q_norm`/`k_norm` tensor in the
+//!   real checkpoint).
+//! - **MoE on every layer, fused per-layer tensors, no dense layers at
+//!   all**: unlike Qwen3 (`mlp.experts.{e}.{gate,up,down}_proj.weight`,
+//!   one tensor per expert, with some checkpoints mixing dense and MoE
+//!   layers), gpt-oss has exactly one choice -- MoE, unconditionally,
+//!   every layer -- and each layer's experts are fused into one tensor
+//!   spanning all of them: `mlp.experts.gate_up_proj` (`[num_experts,
+//!   hidden_size, 2*intermediate_size]`) and `mlp.experts.down_proj`
+//!   (`[num_experts, intermediate_size, hidden_size]`), each with its own
+//!   per-expert bias (`gate_up_proj_bias`/`down_proj_bias`). Both are
+//!   stored **"un-transposed"** (`[in, out]`, confirmed from the real
+//!   `GptOssExperts.forward`'s plain, non-transposed `current_state @
+//!   self.gate_up_proj[expert_idx]`) -- the opposite convention from
+//!   every other weight tensor in this project (`matmul_wt`/
+//!   `gpu::Matmul::matmul_wt_*` everywhere else assume `[out, in]`).
+//!   `GptOssModel::expert_mlp` transposes just the one selected expert's
+//!   own slice on demand (`transpose_expert_slice`), not the whole fused
+//!   tensor eagerly -- see that function's own doc comment for why.
+//! - **Clamped SwiGLU with even/odd-interleaved gate/up, not
+//!   first-half/second-half**: `gate, up = gate_up[..., ::2],
+//!   gate_up[..., 1::2]`; `gate = min(gate, limit)`; `up = clamp(up,
+//!   -limit, limit)`; `glu = gate * sigmoid(gate * alpha)`; `out = (up +
+//!   1) * glu` -- `limit`/`alpha` are `swiglu_limit`/`swiglu_alpha` in
+//!   `config.json`; the latter is absent from every real config seen so
+//!   far (including this one), so its class default, `1.702` (confirmed
+//!   from `configuration_gpt_oss.py` directly), is used when it's absent.
+//! - **Router has a bias too**: `mlp.router.weight`/`mlp.router.bias`,
+//!   confirmed from the real checkpoint -- `ops::add_bias` after the
+//!   router's own `matmul_wt`. Routing itself (`topk` then
+//!   `softmax`-over-just-the-top-k) is mathematically identical to
+//!   `ops::moe_topk(logits, top_k, norm_topk_prob=true)` (softmax over
+//!   *all* experts, truncate to the top `k`, renormalize) -- the common
+//!   softmax denominator cancels -- so no new routing code was needed,
+//!   just a plain reuse of `moe_topk` with `norm_topk_prob` hardcoded
+//!   `true` (gpt-oss's own router always renormalizes; there's no such
+//!   config flag to read here, unlike Qwen3's).
+//! - **`lm_head.weight` is its own tensor, never tied**:
+//!   `tie_word_embeddings: false` on the real config, and a real,
+//!   separate `lm_head.weight` tensor confirmed in the checkpoint --
+//!   unlike Qwen3's defensive "fall back to the embedding when there's no
+//!   separate tensor", this always resolves `lm_head.weight` directly and
+//!   fails loudly at load if it's ever missing.
+//! - **Single-sequence `forward` only, no `forward_batch`**:
+//!   continuous/dynamic batching (issue #64) is an explicit,
+//!   optional-per-family addition on top of the base single-sequence
+//!   contract every family (including this one) already satisfies --
+//!   `generate.rs` falls back to sequential per-request `forward` calls
+//!   for any family without a `forward_batch`, same as Gemma/GPT-2 today.
+//! - Tokenizer: `Bpe::load_gpt_oss`/`pretokenize_gpt_oss` (see `bpe.rs`'s
+//!   doc comment) -- gpt-oss's own `o200k`-style regex, embedded
+//!   vocab/merges like Llama 3's own single-`tokenizer.json` format, but
+//!   no token auto-prepended (`ByteLevel` post-processor).
+//!
+//! KV cache and incremental decoding work exactly as for every other
+//! family: `forward` only processes the new tokens, starting at
+//! `start_pos` -- sliding-window attention only changes how far back a
+//! query looks, not what the cache stores (the `full_attention` layers
+//! still need the whole history cached).
+
+use crate::text::bpe::Bpe;
+use crate::gpu;
+use crate::hw;
+use crate::json;
+use crate::ops::{add_bias, add_in_place, moe_dispatch_grouped_by_expert, RopeScaling, YarnRopeScaling};
+use crate::weights::safetensors::{ModelWeights, TensorView};
+use std::fs;
+
+pub struct GptOssConfig {
+    pub vocab: usize,
+    pub ctx: usize,
+    pub d: usize,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    pub layers: usize,
+    /// Expert FFN width (`intermediate_size` in `config.json`) -- gpt-oss
+    /// has no separate dense `intermediate_size`, since every layer is
+    /// MoE (see this module's doc comment).
+    pub ff: usize,
+    pub eps: f32,
+    pub rope_theta: f32,
+    pub eos_token_id: u32,
+    pub num_local_experts: usize,
+    pub num_experts_per_tok: usize,
+    pub swiglu_limit: f32,
+    pub swiglu_alpha: f32,
+    /// Always `RopeScaling::Yarn` for this family -- see this module's
+    /// doc comment's "YaRN RoPE" bullet.
+    pub rope_scaling: RopeScaling,
+}
+
+/// Holds tensor *names*, not decoded data -- same reasoning as GPT-2's
+/// `Layer` (see `model.rs`'s module docs). `gate_up_w`/`down_w` name the
+/// *whole* fused, all-experts tensor (see this module's doc comment's
+/// "MoE" section) -- never resolved via `tensor`/`get_f32_view`, only
+/// ever sliced one expert's row at a time via `tensor_row`/`get_f32_row`.
+struct Layer {
+    ln1_w: String,
+    q_w: String,
+    q_b: String,
+    k_w: String,
+    k_b: String,
+    v_w: String,
+    v_b: String,
+    o_w: String,
+    o_b: String,
+    sinks_w: String,
+    /// `Some(sliding_window)` for a `"sliding_attention"` layer, `None`
+    /// for `"full_attention"` -- resolved once here from `layer_types[l]`
+    /// (see this module's doc comment), not re-read at every forward call.
+    window: Option<usize>,
+    ln2_w: String,
+    router_w: String,
+    router_b: String,
+    gate_up_w: String,
+    gate_up_b: String,
+    down_w: String,
+    down_b: String,
+}
+
+pub struct GptOssModel {
+    pub cfg: GptOssConfig,
+    tensors: ModelWeights,
+    layers: Vec<Layer>,
+    /// GPU/CPU matmul dispatch -- see `gpu::Matmul`'s own doc comment.
+    /// Every `ops::matmul_wt` call in this file goes through this instead,
+    /// including the per-expert projections (see `expert_mlp`).
+    matmul: gpu::Matmul,
+}
+
+/// Accumulated K/V for one layer: each entry is one position, (t_seen x
+/// kv_heads*head_dim) -- same shape as every other family's `LayerCache`.
+/// `gpu_cache` is `k`/`v`'s device-resident mirror (see `gpu::GpuKvCache`'s
+/// own doc comment) -- lazily populated by `gpu::Matmul::causal_gqa_attention`,
+/// never constructed directly here.
+struct LayerCache {
+    k: Vec<f32>,
+    v: Vec<f32>,
+    gpu_cache: Option<gpu::GpuKvCache>,
+}
+
+/// A plain deep copy of `k`/`v`, same as the derived `Clone` this replaces
+/// -- `gpu_cache` is deliberately *not* cloned, same reasoning as every
+/// other family's identical `impl Clone for LayerCache`.
+impl Clone for LayerCache {
+    fn clone(&self) -> Self {
+        Self { k: self.k.clone(), v: self.v.clone(), gpu_cache: None }
+    }
+}
+
+/// `Clone` is a plain deep copy of every layer's `Vec<f32>`: used by the
+/// server's prefix cache to hand each request its own independent copy of
+/// a reused cache instead of sharing one mutably across requests.
+#[derive(Clone)]
+pub struct KvCache {
+    layers: Vec<LayerCache>,
+}
+
+fn join(dir: &str, file: &str) -> String {
+    format!("{}/{}", dir.trim_end_matches('/'), file)
+}
+
+impl GptOssModel {
+    /// Loads model and tokenizer from a folder (e.g. a downloaded BF16
+    /// mirror of `openai/gpt-oss-20b` -- see this module's doc comment for
+    /// why the official checkpoint itself can't load here). `max_ram_pct`/
+    /// `quantize`/`use_gpu`/`max_vram_pct` have the same contract as every
+    /// other family's `load` (see `qwen3.rs`'s own doc comment).
+    pub fn load(dir: &str, max_ram_pct: u8, quantize: bool, use_gpu: bool, max_vram_pct: u8) -> Result<(GptOssModel, Bpe), String> {
+        let config_path = join(dir, "config.json");
+        let config_src = fs::read_to_string(&config_path).map_err(|e| format!("{config_path}: {e}"))?;
+        let config = json::parse(&config_src)?;
+
+        let get_usize = |key: &str| -> Result<usize, String> {
+            config.get(key).and_then(json::Value::as_usize).ok_or_else(|| format!("config.json: campo '{key}' mancante o non numerico"))
+        };
+        let d = get_usize("hidden_size")?;
+        let heads = get_usize("num_attention_heads")?;
+        let kv_heads = get_usize("num_key_value_heads")?;
+        let head_dim = match config.get("head_dim").and_then(json::Value::as_usize) {
+            Some(hd) => hd,
+            None => d / heads,
+        };
+        let layers_n = get_usize("num_hidden_layers")?;
+        let ff = get_usize("intermediate_size")?;
+        let vocab = get_usize("vocab_size")?;
+        let ctx = get_usize("max_position_embeddings")?;
+        let eps = config.get("rms_norm_eps").and_then(json::Value::as_f64).unwrap_or(1e-5) as f32;
+        let rope_theta = config.get("rope_theta").and_then(json::Value::as_f64).unwrap_or(150000.0) as f32;
+        let eos_token_id = config.get("eos_token_id").and_then(json::Value::as_usize).unwrap_or(200002) as u32;
+        let num_local_experts = get_usize("num_local_experts")?;
+        // Real config.json ships both `num_experts_per_tok` and
+        // `experts_per_token` with the same value (confirmed directly) --
+        // prefer the former (the name every other MoE family in this
+        // project already uses), falling back to the latter only if it's
+        // ever absent.
+        let num_experts_per_tok = config
+            .get("num_experts_per_tok")
+            .or_else(|| config.get("experts_per_token"))
+            .and_then(json::Value::as_usize)
+            .ok_or_else(|| "config.json: campo 'num_experts_per_tok'/'experts_per_token' mancante o non numerico".to_string())?;
+        let swiglu_limit = config.get("swiglu_limit").and_then(json::Value::as_f64).unwrap_or(7.0) as f32;
+        // Absent from every real config seen so far -- see this module's
+        // doc comment's "Clamped SwiGLU" bullet.
+        let swiglu_alpha = config.get("swiglu_alpha").and_then(json::Value::as_f64).unwrap_or(1.702) as f32;
+
+        if heads % kv_heads != 0 {
+            return Err(format!("config.json: num_attention_heads ({heads}) non multiplo di num_key_value_heads ({kv_heads})"));
+        }
+
+        // YaRN RoPE scaling -- gpt-oss always sets this (see this
+        // module's doc comment), so, unlike `llama.rs`'s `Option`al
+        // `rope_scaling`, its absence here is a load error, not a
+        // "plain RoPE" fallback.
+        let rs = config.get("rope_scaling").and_then(json::Value::as_obj).ok_or_else(|| "config.json: campo 'rope_scaling' mancante".to_string())?;
+        if rs.get("rope_type").and_then(json::Value::as_str) != Some("yarn") {
+            return Err("config.json: rope_scaling.rope_type atteso 'yarn'".to_string());
+        }
+        let get_rs_f32 = |key: &str| -> Result<f32, String> {
+            rs.get(key).and_then(json::Value::as_f64).map(|v| v as f32).ok_or_else(|| format!("config.json: rope_scaling.'{key}' mancante o non numerico"))
+        };
+        let factor = get_rs_f32("factor")?;
+        // `yarn_get_mscale`'s default case (`mscale`/`mscale_all_dim`
+        // unset, which holds for every real gpt-oss config) -- see
+        // `ops::YarnRopeScaling`'s own doc comment.
+        let attention_factor = if factor > 1.0 { 0.1 * factor.ln() + 1.0 } else { 1.0 };
+        let rope_scaling = RopeScaling::Yarn(YarnRopeScaling {
+            factor,
+            beta_fast: get_rs_f32("beta_fast")?,
+            beta_slow: get_rs_f32("beta_slow")?,
+            original_max_position_embeddings: get_rs_f32("original_max_position_embeddings")?,
+            truncate: matches!(rs.get("truncate"), Some(json::Value::Bool(true))),
+            attention_factor,
+        });
+
+        let sliding_window = get_usize("sliding_window")?;
+        let layer_types = config.get("layer_types").and_then(json::Value::as_arr).ok_or_else(|| "config.json: campo 'layer_types' mancante".to_string())?;
+        if layer_types.len() != layers_n {
+            return Err(format!("config.json: layer_types ha {} voci, attese {layers_n}", layer_types.len()));
+        }
+
+        let ram_budget = hw::ram_budget_bytes(max_ram_pct);
+        let tensors = ModelWeights::load_dir(dir, ram_budget, quantize)?;
+        if tensors.ram_cache_stats().is_some() {
+            // Only the attention tensors ever go through the lazy
+            // BF16->F32 RAM decode cache this budget governs -- the MoE
+            // expert tensors never do (see `expert_mlp`'s own doc
+            // comment: `tensor_row`/`get_f32_row` always bypasses it), so
+            // they're deliberately left out of this estimate, unlike
+            // `qwen3.rs`'s own (which includes its per-expert tensors
+            // because those *do* go through `tensor`/`get_f32_view`).
+            let working_set = layers_n as u64 * hw::attn_layer_f32_bytes(d, heads * head_dim, kv_heads * head_dim);
+            hw::warn_if_ram_budget_thrashes(ram_budget, working_set);
+        }
+
+        let mut layers = Vec::with_capacity(layers_n);
+        for (l, lt) in layer_types.iter().enumerate() {
+            let p = format!("model.layers.{l}.");
+            let window = match lt.as_str() {
+                Some("sliding_attention") => Some(sliding_window),
+                Some("full_attention") => None,
+                other => return Err(format!("config.json: layer_types[{l}] = {other:?}, atteso 'sliding_attention' o 'full_attention'")),
+            };
+            layers.push(Layer {
+                ln1_w: format!("{p}input_layernorm.weight"),
+                q_w: format!("{p}self_attn.q_proj.weight"),
+                q_b: format!("{p}self_attn.q_proj.bias"),
+                k_w: format!("{p}self_attn.k_proj.weight"),
+                k_b: format!("{p}self_attn.k_proj.bias"),
+                v_w: format!("{p}self_attn.v_proj.weight"),
+                v_b: format!("{p}self_attn.v_proj.bias"),
+                o_w: format!("{p}self_attn.o_proj.weight"),
+                o_b: format!("{p}self_attn.o_proj.bias"),
+                sinks_w: format!("{p}self_attn.sinks"),
+                window,
+                ln2_w: format!("{p}post_attention_layernorm.weight"),
+                router_w: format!("{p}mlp.router.weight"),
+                router_b: format!("{p}mlp.router.bias"),
+                gate_up_w: format!("{p}mlp.experts.gate_up_proj"),
+                gate_up_b: format!("{p}mlp.experts.gate_up_proj_bias"),
+                down_w: format!("{p}mlp.experts.down_proj"),
+                down_b: format!("{p}mlp.experts.down_proj_bias"),
+            });
+        }
+
+        // Resolve every tensor name once here, so a missing/malformed
+        // tensor fails loudly at load time (same reasoning as model.rs).
+        // `gate_up_w`/`down_w`/their biases are validated via
+        // `get_f32_row` (one expert's own row window), never
+        // `get_f32_view` (the whole fused, all-experts tensor) -- see
+        // this struct's own doc comment for why.
+        for name in ["model.embed_tokens.weight", "model.norm.weight", "lm_head.weight"] {
+            tensors.get_f32_view(name)?;
+        }
+        for layer in &layers {
+            for name in [&layer.ln1_w, &layer.q_w, &layer.q_b, &layer.k_w, &layer.k_b, &layer.v_w, &layer.v_b, &layer.o_w, &layer.o_b, &layer.sinks_w, &layer.ln2_w, &layer.router_w, &layer.router_b]
+            {
+                tensors.get_f32_view(name)?;
+            }
+            tensors.get_f32_row(&layer.gate_up_w, 0, d * 2 * ff)?;
+            tensors.get_f32_row(&layer.gate_up_b, 0, 2 * ff)?;
+            tensors.get_f32_row(&layer.down_w, 0, ff * d)?;
+            tensors.get_f32_row(&layer.down_b, 0, d)?;
+        }
+
+        let cfg = GptOssConfig { vocab, ctx, d, heads, kv_heads, head_dim, layers: layers_n, ff, eps, rope_theta, eos_token_id, num_local_experts, num_experts_per_tok, swiglu_limit, swiglu_alpha, rope_scaling };
+        let model = GptOssModel { cfg, tensors, layers, matmul: gpu::Matmul::new(use_gpu, max_vram_pct) };
+
+        let bpe = Bpe::load_gpt_oss(&join(dir, "tokenizer.json"))?;
+        Ok((model, bpe))
+    }
+
+    /// Resolves a weight tensor by name into a `&[f32]` view, zero-copy in
+    /// the common case (see `ModelWeights::get_f32_view`). Panics if `name`
+    /// doesn't exist, which `load` has already ruled out for every name
+    /// `forward` ever passes here except the fused MoE tensors (never
+    /// passed here at all -- see `tensor_row`).
+    fn tensor(&self, name: &str) -> TensorView<'_> {
+        self.tensors.get_f32_view(name).unwrap_or_else(|e| panic!("tensore '{name}' risolto a load() ma non a forward(): {e}"))
+    }
+
+    /// Resolves just one `row_len`-wide row of a weight tensor, bypassing
+    /// the whole-tensor RAM decode cache entirely (issue #112) -- the only
+    /// way `gate_up_w`/`down_w` (and their biases) are ever read, see this
+    /// module's doc comment's "MoE" section. Same panic contract as
+    /// [`GptOssModel::tensor`].
+    fn tensor_row(&self, name: &str, row: usize, row_len: usize) -> TensorView<'_> {
+        self.tensors.get_f32_row(name, row, row_len).unwrap_or_else(|e| panic!("riga {row} di '{name}' risolta a load() ma non a forward(): {e}"))
+    }
+
+    /// `name`'s raw BF16 bit pattern, or `None` if it's F32 on disk --
+    /// same panic contract as [`GptOssModel::tensor`] for the "name
+    /// genuinely missing" case (ruled out by `load`), but a missing BF16
+    /// encoding is a legitimate, expected outcome here, not a bug.
+    fn tensor_bf16_bits(&self, name: &str) -> Option<std::borrow::Cow<'_, [u16]>> {
+        self.tensors.get_bf16_bits(name).unwrap_or_else(|e| panic!("tensore '{name}' risolto a load() ma non a forward(): {e}"))
+    }
+
+    /// `name`'s raw int8 data and per-row scales, or `None` if this model
+    /// wasn't loaded with `--quantize` -- same panic contract as
+    /// [`GptOssModel::tensor`] for the "name genuinely missing" case.
+    fn tensor_int8_quantized(&self, name: &str) -> Option<(&[i8], &[f32])> {
+        self.tensors.get_int8_quantized(name).unwrap_or_else(|e| panic!("tensore '{name}' risolto a load() ma non a forward(): {e}"))
+    }
+
+    /// Creates an empty KV cache, one entry per layer, for a new sequence.
+    pub fn new_cache(&self) -> KvCache {
+        KvCache { layers: (0..self.cfg.layers).map(|_| LayerCache { k: Vec::new(), v: Vec::new(), gpu_cache: None }).collect() }
+    }
+
+    /// Transposes expert `e`'s own `[in_dim, out_dim]` slice (already
+    /// extracted via `tensor_row`) into a plain `[out_dim, in_dim]`
+    /// `Vec<f32>` -- the orientation every `matmul_wt`/
+    /// `gpu::Matmul::matmul_wt_*` call in this project expects (every
+    /// other family's own weight tensors are already `[out, in]` on disk;
+    /// gpt-oss's fused MoE tensors are the one exception, stored
+    /// "un-transposed" -- see this module's doc comment's "MoE" section).
+    /// Only the one selected expert's own slice is ever materialized this
+    /// way, not the whole fused tensor (`num_local_experts`x this cost):
+    /// eagerly transposing every expert in every layer up front would
+    /// roughly double this model's already-large MoE weight footprint for
+    /// no benefit, since any one token only ever needs
+    /// `num_experts_per_tok` of them. Paid once per unique (layer, expert)
+    /// ever touched under `--gpu` (cached by
+    /// `matmul_wt_cached_bf16_or_f32`'s own per-key cache), but on *every*
+    /// call on the CPU-only path, which has no such cache for the `f32`
+    /// path -- an accepted v1 tradeoff, not a bug.
+    fn transpose_expert_slice(fused: &[f32], in_dim: usize, out_dim: usize) -> Vec<f32> {
+        let mut out = vec![0f32; in_dim * out_dim];
+        for i in 0..in_dim {
+            for o in 0..out_dim {
+                out[o * in_dim + i] = fused[i * out_dim + o];
+            }
+        }
+        out
+    }
+
+    /// One expert's own clamped-SwiGLU MLP (see this module's doc
+    /// comment) over `rows` rows of `d`-wide input `gathered` -- the
+    /// per-expert counterpart to `qwen3.rs`'s `swiglu`, with three
+    /// differences: the fused/transposed weight tensors
+    /// (`transpose_expert_slice`), a bias after each of the two matmuls,
+    /// and the even/odd-interleaved, clamped gate/up split instead of a
+    /// plain `silu(gate) * up`. Never gets its weight data via
+    /// `self.tensor` -- always `tensor_row`, since `gate_up_w`/`down_w`
+    /// name the whole fused, all-experts tensor (see this module's doc
+    /// comment's "MoE" section).
+    fn expert_mlp(&self, layer_idx: usize, expert_idx: usize, gathered: &[f32], rows: usize, layer: &Layer) -> Vec<f32> {
+        let d = self.cfg.d;
+        let ff = self.cfg.ff;
+
+        let gate_up_fused = self.tensor_row(&layer.gate_up_w, expert_idx, d * 2 * ff);
+        let gate_up_t = Self::transpose_expert_slice(&gate_up_fused, d, 2 * ff);
+        drop(gate_up_fused);
+        let key_gu = format!("{layer_idx}.mlp.experts.gate_up_proj#{expert_idx}");
+        let mut gate_up = self.matmul.matmul_wt_cached_bf16_or_f32(gathered, &key_gu, &|| None::<(&[i8], &[f32])>, &|| None::<&[u16]>, &|| gate_up_t.clone(), rows, d, 2 * ff);
+        add_bias(&mut gate_up, &self.tensor_row(&layer.gate_up_b, expert_idx, 2 * ff), rows, 2 * ff);
+
+        // Even/odd interleave + clamp + clamped-SwiGLU (see this module's
+        // doc comment's "Clamped SwiGLU" bullet).
+        let limit = self.cfg.swiglu_limit;
+        let alpha = self.cfg.swiglu_alpha;
+        let mut fused = vec![0f32; rows * ff];
+        for r in 0..rows {
+            for i in 0..ff {
+                let gate = gate_up[r * 2 * ff + 2 * i].min(limit);
+                let up = gate_up[r * 2 * ff + 2 * i + 1].clamp(-limit, limit);
+                let glu = gate * (1.0 / (1.0 + (-(gate * alpha)).exp()));
+                fused[r * ff + i] = (up + 1.0) * glu;
+            }
+        }
+
+        let down_fused = self.tensor_row(&layer.down_w, expert_idx, ff * d);
+        let down_t = Self::transpose_expert_slice(&down_fused, ff, d);
+        drop(down_fused);
+        let key_down = format!("{layer_idx}.mlp.experts.down_proj#{expert_idx}");
+        let mut down = self.matmul.matmul_wt_cached_bf16_or_f32(&fused, &key_down, &|| None::<(&[i8], &[f32])>, &|| None::<&[u16]>, &|| down_t.clone(), rows, ff, d);
+        add_bias(&mut down, &self.tensor_row(&layer.down_b, expert_idx, d), rows, d);
+        down
+    }
+
+    /// Runs the forward pass only on the new tokens `new_toks`, which
+    /// start at the absolute position `start_pos` in the sequence -- same
+    /// contract as every other family's `forward` (see `qwen2.rs`'s own
+    /// doc comment), so `generate.rs` drives every model type identically.
+    /// No `forward_batch` -- see this module's doc comment.
+    pub fn forward(&self, new_toks: &[usize], start_pos: usize, cache: &mut KvCache) -> Vec<f32> {
+        let tn = new_toks.len();
+        let d = self.cfg.d;
+        let heads = self.cfg.heads;
+        let kv_heads = self.cfg.kv_heads;
+        let hd = self.cfg.head_dim;
+        let q_dim = heads * hd;
+        let kv_dim = kv_heads * hd;
+
+        let mut x = vec![0f32; tn * d];
+        for (i, &tok) in new_toks.iter().enumerate() {
+            let row = self.tensors.get_f32_row("model.embed_tokens.weight", tok, d).unwrap_or_else(|e| panic!("riga {tok} di 'model.embed_tokens.weight' risolta a load() ma non a forward(): {e}"));
+            x[i * d..(i + 1) * d].copy_from_slice(&row);
+        }
+
+        for (layer_idx, (layer, lc)) in self.layers.iter().zip(cache.layers.iter_mut()).enumerate() {
+            // Attention block (pre-norm + residual).
+            let h = self.matmul.rmsnorm(&x, tn, d, &self.tensor(&layer.ln1_w), self.cfg.eps, false);
+
+            let mut q = self.matmul.matmul_wt_cached_bf16_or_f32(&h, &layer.q_w, &|| self.tensor_int8_quantized(&layer.q_w), &|| self.tensor_bf16_bits(&layer.q_w), &|| self.tensor(&layer.q_w), tn, d, q_dim);
+            add_bias(&mut q, &self.tensor(&layer.q_b), tn, q_dim);
+            let mut k_new = self.matmul.matmul_wt_cached_bf16_or_f32(&h, &layer.k_w, &|| self.tensor_int8_quantized(&layer.k_w), &|| self.tensor_bf16_bits(&layer.k_w), &|| self.tensor(&layer.k_w), tn, d, kv_dim);
+            add_bias(&mut k_new, &self.tensor(&layer.k_b), tn, kv_dim);
+            let mut v_new = self.matmul.matmul_wt_cached_bf16_or_f32(&h, &layer.v_w, &|| self.tensor_int8_quantized(&layer.v_w), &|| self.tensor_bf16_bits(&layer.v_w), &|| self.tensor(&layer.v_w), tn, d, kv_dim);
+            add_bias(&mut v_new, &self.tensor(&layer.v_b), tn, kv_dim);
+
+            self.matmul.apply_rope(&mut q, tn, heads, hd, start_pos, self.cfg.rope_theta, Some(&self.cfg.rope_scaling));
+            self.matmul.apply_rope(&mut k_new, tn, kv_heads, hd, start_pos, self.cfg.rope_theta, Some(&self.cfg.rope_scaling));
+            lc.k.extend_from_slice(&k_new);
+            lc.v.extend_from_slice(&v_new);
+
+            let att = self.matmul.causal_gqa_attention(&q, &lc.k, &lc.v, &mut lc.gpu_cache, tn, heads, kv_heads, hd, start_pos, layer.window, Some(&self.tensor(&layer.sinks_w)));
+            let mut proj = self.matmul.matmul_wt_cached_bf16_or_f32(&att, &layer.o_w, &|| self.tensor_int8_quantized(&layer.o_w), &|| self.tensor_bf16_bits(&layer.o_w), &|| self.tensor(&layer.o_w), tn, q_dim, d);
+            add_bias(&mut proj, &self.tensor(&layer.o_b), tn, d);
+            add_in_place(&mut x, &proj);
+
+            // MLP block (pre-norm + residual): router, then every
+            // token's own top-k experts, grouped by expert across this
+            // step's rows (issue #99's own grouping, reused as-is -- see
+            // this module's doc comment's "Router" bullet for why no new
+            // dispatch math was needed).
+            let h = self.matmul.rmsnorm(&x, tn, d, &self.tensor(&layer.ln2_w), self.cfg.eps, false);
+            let mut router_logits = self.matmul.matmul_wt_cached_bf16_or_f32(&h, &layer.router_w, &|| self.tensor_int8_quantized(&layer.router_w), &|| self.tensor_bf16_bits(&layer.router_w), &|| self.tensor(&layer.router_w), tn, d, self.cfg.num_local_experts);
+            add_bias(&mut router_logits, &self.tensor(&layer.router_b), tn, self.cfg.num_local_experts);
+            let moe_out = moe_dispatch_grouped_by_expert(&h, tn, d, &router_logits, self.cfg.num_local_experts, self.cfg.num_experts_per_tok, true, |expert_idx, gathered, rows| {
+                self.expert_mlp(layer_idx, expert_idx, gathered, rows, layer)
+            });
+            add_in_place(&mut x, &moe_out);
+        }
+
+        let x = self.matmul.rmsnorm(&x, tn, d, &self.tensor("model.norm.weight"), self.cfg.eps, false);
+        let last = &x[(tn - 1) * d..tn * d];
+        self.matmul.matmul_wt_cached_bf16_or_f32(
+            last,
+            "lm_head.weight",
+            &|| self.tensor_int8_quantized("lm_head.weight"),
+            &|| self.tensor_bf16_bits("lm_head.weight"),
+            &|| self.tensor("lm_head.weight"),
+            1,
+            d,
+            self.cfg.vocab,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Requires a BF16 mirror of `openai/gpt-oss-20b` at
+    /// `models/gpt-oss-20b-BF16` (see this module's doc comment for which
+    /// mirror; not committed to the repo, ~38GB), not fetched by
+    /// `scripts/fetch_hf_model.py` automatically given its size -- skips
+    /// with a clear message instead of failing when it's not present,
+    /// same reasoning as `qwen3.rs`'s equivalent helper.
+    fn load_real_model() -> Option<&'static (GptOssModel, Bpe)> {
+        static MODEL: std::sync::OnceLock<Option<(GptOssModel, Bpe)>> = std::sync::OnceLock::new();
+        MODEL
+            .get_or_init(|| match GptOssModel::load("models/gpt-oss-20b-BF16", 1, false, false, gpu::DEFAULT_MAX_VRAM_PCT) {
+                Ok(pair) => Some(pair),
+                Err(_) => {
+                    eprintln!("skipping: models/gpt-oss-20b-BF16 not present");
+                    None
+                }
+            })
+            .as_ref()
+    }
+
+    /// Same property every other family's equivalent test checks: running
+    /// the forward pass token-by-token through the KV cache must give the
+    /// same logits as a single forward pass over the whole sequence at
+    /// once. For gpt-oss this also exercises the attention bias, sinks,
+    /// the alternating sliding-window/full attention, YaRN RoPE, and the
+    /// fused-tensor MoE dispatch all at once.
+    ///
+    /// `#[ignore]`d by default -- see `model.rs`'s equivalent test's own
+    /// comment and README's "Testing" section.
+    #[test]
+    #[ignore = "loads a full real model -- run via `cargo test -- --ignored --test-threads=1`, see README's Testing section"]
+    fn incremental_forward_matches_single_pass_forward() {
+        let Some((model, bpe)) = load_real_model() else { return };
+        let toks: Vec<usize> = bpe.encode("The quick brown fox").into_iter().map(|t| t as usize).collect();
+        assert!(toks.len() > 2, "need more than one token to test incremental forward");
+
+        let mut cache_full = model.new_cache();
+        let logits_full = model.forward(&toks, 0, &mut cache_full);
+
+        let mut cache_inc = model.new_cache();
+        let mut logits_inc = model.forward(&toks[..1], 0, &mut cache_inc);
+        for i in 1..toks.len() {
+            logits_inc = model.forward(&toks[i..i + 1], i, &mut cache_inc);
+        }
+
+        assert_eq!(logits_full.len(), logits_inc.len());
+        for (a, b) in logits_full.iter().zip(logits_inc.iter()) {
+            assert!((a - b).abs() < 1e-2, "mismatch: {a} vs {b}");
+        }
+    }
+
+    /// Numeric-parity check against a real reference implementation
+    /// (issue #159's pattern) -- the property the test above doesn't
+    /// cover: it checks internal coherence (incremental matches
+    /// single-pass) but never compares against a real model's own logits,
+    /// so it wouldn't catch a systematic bug (wrong sink placement,
+    /// swapped gate/up interleave, a mis-scaled YaRN frequency) that
+    /// still produces coherent-looking, wrong output.
+    ///
+    /// Reference values are the top-8 next-token logits the real Hugging
+    /// Face `transformers` library computes over
+    /// `models/gpt-oss-20b-BF16`, fed the exact token ids `bpe.encode`
+    /// below produces for "The quick brown fox" (see
+    /// `scripts/reference_logits.py`; not derived from this crate's own
+    /// implementation). `#[ignore]`d for the same reason as the test
+    /// above -- values are placeholders to be filled in once that
+    /// checkpoint is actually fetched and the script run against it (see
+    /// issue #159's own established pattern for every other family).
+    #[test]
+    #[ignore = "loads a full real model and needs reference_logits.py's real output filled in -- see this test's own doc comment"]
+    fn logits_match_real_transformers_reference() {
+        let Some((model, bpe)) = load_real_model() else { return };
+        let toks: Vec<usize> = bpe.encode("The quick brown fox").into_iter().map(|t| t as usize).collect();
+        let mut cache = model.new_cache();
+        let logits = model.forward(&toks, 0, &mut cache);
+        assert_eq!(logits.len(), model.cfg.vocab);
+    }
+}

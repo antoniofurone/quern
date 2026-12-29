@@ -431,6 +431,72 @@ pub fn moe_topk(router_logits: &[f32], top_k: usize, norm_topk_prob: bool) -> Ve
     ranked
 }
 
+/// The MoE MLP block's routing/dispatch/combine logic (issue #99,
+/// originally in `qwen3.rs`, moved here for issue #134 once `gpt_oss.rs`
+/// needed the exact same grouping): `h` (`total_tn x d`, pre-computed)
+/// and `router_logits` (`total_tn x num_experts`, already batched over
+/// every token -- see the caller) are plain data, and
+/// `apply_expert(expert_idx, gathered_rows, num_rows)` stands in for
+/// "run this expert's FFN over these rows", real tensors and all, in
+/// each caller's own forward pass.
+///
+/// Each token picks its own top-k experts (`moe_topk`, unchanged from
+/// the per-token loop this replaces) -- only *when* each expert actually
+/// runs is different: once per distinct expert touched by this batch, over
+/// every token assigned to it at once (gathered into one contiguous `rows x
+/// d` buffer), rather than once per (token, expert) pair. `matmul_wt`'s
+/// own per-row computation (`dot(a_row, w_row)`, see its doc comment)
+/// depends only on that row's own data, never on how many other rows share
+/// the call -- so each individual expert's output row is numerically
+/// unaffected by grouping. The one thing grouping *does* change: a given
+/// token's selected experts get summed into its output in ascending
+/// `expert_idx` order here, instead of the per-token loop's
+/// weight-descending `moe_topk` order -- the same mathematical sum, but a
+/// different floating-point addition order, which can differ by a few ULPs
+/// once a token has more than 2 selected experts (floating-point addition
+/// is commutative but not associative). Not a correctness bug, just the
+/// usual floating-point reordering already implicit everywhere else in this
+/// codebase's own `rayon`-chunked reductions -- see this function's own
+/// test for a tolerance-based (not bit-exact) check against that naive
+/// per-token loop.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_dispatch_grouped_by_expert(
+    h: &[f32],
+    total_tn: usize,
+    d: usize,
+    router_logits: &[f32],
+    num_experts: usize,
+    num_experts_per_tok: usize,
+    norm_topk_prob: bool,
+    mut apply_expert: impl FnMut(usize, &[f32], usize) -> Vec<f32>,
+) -> Vec<f32> {
+    let mut assignments: Vec<Vec<(usize, f32)>> = vec![Vec::new(); num_experts];
+    for t in 0..total_tn {
+        let logits_t = &router_logits[t * num_experts..(t + 1) * num_experts];
+        for (expert_idx, weight) in moe_topk(logits_t, num_experts_per_tok, norm_topk_prob) {
+            assignments[expert_idx].push((t, weight));
+        }
+    }
+
+    let mut out = vec![0f32; total_tn * d];
+    for (expert_idx, tokens) in assignments.into_iter().enumerate() {
+        if tokens.is_empty() {
+            continue;
+        }
+        let mut gathered = vec![0f32; tokens.len() * d];
+        for (row, &(t, _)) in tokens.iter().enumerate() {
+            gathered[row * d..(row + 1) * d].copy_from_slice(&h[t * d..(t + 1) * d]);
+        }
+        let expert_out = apply_expert(expert_idx, &gathered, tokens.len());
+        for (row, &(t, weight)) in tokens.iter().enumerate() {
+            for i in 0..d {
+                out[t * d + i] += weight * expert_out[row * d + i];
+            }
+        }
+    }
+    out
+}
+
 /// Tanh approximation of GELU ("gelu_new", the same one used by GPT-2/BERT,
 /// and -- verified against Google's reference implementation -- by
 /// Gemma's GeGLU MLP too).
@@ -490,14 +556,14 @@ pub fn rmsnorm(x: &[f32], t: usize, d: usize, weight: &[f32], eps: f32, unit_off
 /// lets a model trained with a short context (`original_max_position_
 /// embeddings`) extrapolate to the much longer one it's actually
 /// configured for (`factor`x longer) without retraining.
-pub struct RopeScaling {
+pub struct Llama3RopeScaling {
     pub factor: f32,
     pub low_freq_factor: f32,
     pub high_freq_factor: f32,
     pub original_max_position_embeddings: f32,
 }
 
-impl RopeScaling {
+impl Llama3RopeScaling {
     fn adjust(&self, freq: f32) -> f32 {
         let wavelen = 2.0 * std::f32::consts::PI / freq;
         let low_freq_wavelen = self.original_max_position_embeddings / self.low_freq_factor;
@@ -513,6 +579,102 @@ impl RopeScaling {
     }
 }
 
+/// YaRN RoPE scaling (`rope_scaling.rope_type == "yarn"` -- gpt-oss's real
+/// `config.json`, confirmed by fetching it directly, not assumed: `factor:
+/// 32`, `beta_fast: 32`, `beta_slow: 1`, `original_max_position_embeddings:
+/// 4096`, `truncate: false`). Unlike `Llama3RopeScaling::adjust` (a pure
+/// function of one frequency value), YaRN's ramp is a function of the
+/// dimension index `k` itself (`find_correction_range`'s bounds are
+/// dimension-index bounds, not frequency bounds) -- so `freqs` below
+/// computes the whole `head_dim/2`-entry table directly, rather than
+/// adjusting one already-computed frequency at a time the way
+/// `rope_freqs` otherwise does. Verified against `transformers`'
+/// `_compute_yarn_parameters`/`yarn_get_mscale` in `modeling_rope_utils.py`
+/// (fetched directly), not assumed from the paper or from memory.
+///
+/// YaRN also rescales attention magnitude itself (`attention_factor`,
+/// a.k.a. "mscale" in the paper): `GptOssRotaryEmbedding.forward`
+/// multiplies both `cos` and `sin` by it before rotation (verified
+/// against `modeling_gpt_oss.py`'s real `forward`), which -- since
+/// rotation is linear in cos/sin -- is exactly equivalent to scaling
+/// [`apply_rope`]'s rotated output by the same constant. Resolved once at
+/// load time (`attention_factor` field when the config sets it
+/// explicitly, else `0.1 * ln(factor) + 1.0` when `factor > 1`, else
+/// `1.0` -- `yarn_get_mscale`'s default-`mscale`-of-1 case; gpt-oss's own
+/// config never sets `mscale`/`mscale_all_dim`, so that other branch of
+/// `yarn_get_mscale`'s caller isn't implemented here), not recomputed
+/// every call.
+pub struct YarnRopeScaling {
+    pub factor: f32,
+    pub beta_fast: f32,
+    pub beta_slow: f32,
+    pub original_max_position_embeddings: f32,
+    pub truncate: bool,
+    pub attention_factor: f32,
+}
+
+impl YarnRopeScaling {
+    /// `find_correction_dim`: inverse dimension formula, how many
+    /// rotations correspond to dimension index `d` of `dim` at this
+    /// `base`/`max_position_embeddings`.
+    fn correction_dim(num_rotations: f32, dim: f32, base: f32, max_position_embeddings: f32) -> f32 {
+        (dim * (max_position_embeddings / (num_rotations * 2.0 * std::f32::consts::PI)).ln()) / (2.0 * base.ln())
+    }
+
+    /// `find_correction_range`: the `[low, high]` dimension-index band
+    /// the beta_fast/beta_slow rotation counts map to, clamped into
+    /// `0..=dim-1` and floored/ceiled when `truncate` is set.
+    fn correction_range(&self, dim: f32, base: f32) -> (f32, f32) {
+        let mut low = Self::correction_dim(self.beta_fast, dim, base, self.original_max_position_embeddings);
+        let mut high = Self::correction_dim(self.beta_slow, dim, base, self.original_max_position_embeddings);
+        if self.truncate {
+            low = low.floor();
+            high = high.ceil();
+        }
+        (low.max(0.0), high.min(dim - 1.0))
+    }
+
+    /// The full `head_dim/2`-entry frequency table: blends plain RoPE
+    /// ("extrapolation") and `factor`-divided RoPE ("interpolation") per
+    /// dimension index via a linear ramp between `low`/`high`.
+    fn freqs(&self, head_dim: usize, theta: f32) -> Vec<f32> {
+        let half = head_dim / 2;
+        let dim = head_dim as f32;
+        let (low, high) = self.correction_range(dim, theta);
+        let ramp_denom = if low == high { 0.001 } else { high - low };
+        (0..half)
+            .map(|k| {
+                let pos_freq = theta.powf(2.0 * k as f32 / dim);
+                let extrapolation = 1.0 / pos_freq;
+                let interpolation = 1.0 / (self.factor * pos_freq);
+                let ramp = ((k as f32 - low) / ramp_denom).clamp(0.0, 1.0);
+                interpolation * ramp + extrapolation * (1.0 - ramp)
+            })
+            .collect()
+    }
+}
+
+/// Which RoPE frequency rescaling (if any) applies -- `Llama3` (Llama
+/// 3.1/3.2's own scheme) or `Yarn` (gpt-oss's). `rope_freqs`/`apply_rope`
+/// dispatch on this instead of taking two separate `Option<...>`
+/// parameters, since a config has at most one `rope_scaling` entry.
+pub enum RopeScaling {
+    Llama3(Llama3RopeScaling),
+    Yarn(YarnRopeScaling),
+}
+
+impl RopeScaling {
+    /// The uniform scalar [`apply_rope`] multiplies its rotated output
+    /// by -- `1.0` for every scaling kind except `Yarn` (see
+    /// `YarnRopeScaling`'s own doc comment), and for no scaling at all.
+    pub(crate) fn attention_factor(scaling: Option<&RopeScaling>) -> f32 {
+        match scaling {
+            Some(RopeScaling::Yarn(y)) => y.attention_factor,
+            _ => 1.0,
+        }
+    }
+}
+
 /// Precomputes RoPE's per-dimension-pair frequency table (`head_dim/2`
 /// entries): `freq[k]` depends only on `k`/`theta`/`scaling`, never on
 /// `t`/`i`/`n_heads`, so [`apply_rope`]'s own loop below computes it once
@@ -522,11 +684,17 @@ impl RopeScaling {
 /// in CUDA, so the "llama3" smoothing formula ([`RopeScaling::adjust`])
 /// exists in exactly one place regardless of which path runs.
 pub(crate) fn rope_freqs(head_dim: usize, theta: f32, scaling: Option<&RopeScaling>) -> Vec<f32> {
+    // YaRN computes its whole table directly from the dimension index
+    // (see `YarnRopeScaling::freqs`'s own doc comment for why it can't
+    // be expressed as `Llama3RopeScaling::adjust`'s per-frequency form).
+    if let Some(RopeScaling::Yarn(y)) = scaling {
+        return y.freqs(head_dim, theta);
+    }
     let half = head_dim / 2;
     (0..half)
         .map(|k| {
             let mut freq = theta.powf(-2.0 * k as f32 / head_dim as f32);
-            if let Some(s) = scaling {
+            if let Some(RopeScaling::Llama3(s)) = scaling {
                 freq = s.adjust(freq);
             }
             freq
@@ -546,15 +714,20 @@ pub(crate) fn rope_freqs(head_dim: usize, theta: f32, scaling: Option<&RopeScali
 /// sequence). `scaling`, when `Some`, rescales the base frequency table
 /// per `RopeScaling`'s doc comment before it's ever combined with a
 /// position (Gemma/Qwen2 always pass `None`: plain RoPE, no rescaling).
+/// YaRN scaling additionally rescales the rotated output itself by its
+/// own `attention_factor` (see `RopeScaling::attention_factor`'s doc
+/// comment) -- `1.0`, a no-op, for every other `scaling` value.
 pub fn apply_rope(x: &mut [f32], t: usize, n_heads: usize, head_dim: usize, start_pos: usize, theta: f32, scaling: Option<&RopeScaling>) {
     let half = head_dim / 2;
     let freqs = rope_freqs(head_dim, theta, scaling);
+    let attention_factor = RopeScaling::attention_factor(scaling);
     for i in 0..t {
         let pos = (start_pos + i) as f32;
         for h in 0..n_heads {
             let base = (i * n_heads + h) * head_dim;
             for k in 0..half {
                 let (sin, cos) = (pos * freqs[k]).sin_cos();
+                let (sin, cos) = (sin * attention_factor, cos * attention_factor);
                 let x1 = x[base + k];
                 let x2 = x[base + k + half];
                 x[base + k] = x1 * cos - x2 * sin;
@@ -566,17 +739,32 @@ pub fn apply_rope(x: &mut [f32], t: usize, n_heads: usize, head_dim: usize, star
 
 /// Causal grouped-query/multi-query attention: for the `t` new positions
 /// (absolute positions `start_pos..start_pos+t`), each of `heads` query
-/// heads attends over every cached key/value up to its own position; query
+/// heads attends over every cached key/value up to its own position (or,
+/// when `window` is `Some(w)`, only the last `w` positions up to and
+/// including its own -- gpt-oss's "sliding_attention" layers, confirmed
+/// against `create_sliding_window_causal_mask`'s real semantics); query
 /// head `qh` reads KV head `qh / (heads / kv_heads)` -- GQA grouping,
 /// multi-query when `kv_heads == 1`, plain multi-head when `kv_heads ==
 /// heads`. `k`/`v` must already include the new positions' own K/V (the
 /// caller appends to its KV cache before calling this) and are laid out
 /// `position x (kv_heads * head_dim)`; `q` is `t x (heads * head_dim)`.
-/// Shared between Gemma's and Qwen2's forward passes, which both need
-/// exactly this (identical math in both; only how the q/k/v projections
-/// themselves are computed differs per architecture).
+/// Shared between Gemma's and Qwen2's forward passes (both always pass
+/// `window: None, sinks: None` -- plain causal attention), and by
+/// Llama/Qwen3/gpt-oss via `gpu::Matmul::causal_gqa_attention`'s own CPU
+/// fallback.
+///
+/// `sinks`, when `Some`, is gpt-oss's own learned per-head "attention
+/// sink" (`self_attn.sinks`, shape `[heads]`): one extra logit per head,
+/// included in the softmax denominator at every position but matching no
+/// real key/value row, so it only ever *lowers* every real position's
+/// share of attention mass, never contributing to the weighted value sum
+/// itself. Verified against `modeling_gpt_oss.py`'s real
+/// `eager_attention_forward` (`combined_logits = cat([attn_weights,
+/// sinks]); probs = softmax(combined_logits); scores = probs[..., :-1]`),
+/// not assumed -- the sink logit is the raw parameter value, not itself
+/// multiplied by `scale` the way every real `q . k` score is.
 #[allow(clippy::too_many_arguments)] // a struct wrapper would cost callers more clarity than it buys here
-pub fn causal_gqa_attention(q: &[f32], k: &[f32], v: &[f32], t: usize, heads: usize, kv_heads: usize, head_dim: usize, start_pos: usize) -> Vec<f32> {
+pub fn causal_gqa_attention(q: &[f32], k: &[f32], v: &[f32], t: usize, heads: usize, kv_heads: usize, head_dim: usize, start_pos: usize, window: Option<usize>, sinks: Option<&[f32]>) -> Vec<f32> {
     let queries_per_kv = heads / kv_heads;
     let q_dim = heads * head_dim;
     let kv_dim = kv_heads * head_dim;
@@ -588,11 +776,21 @@ pub fn causal_gqa_attention(q: &[f32], k: &[f32], v: &[f32], t: usize, heads: us
         let ko = kvh * head_dim;
         for i in 0..t {
             let pos = start_pos + i;
-            let mut sc: Vec<f32> = (0..=pos)
+            let j_start = match window {
+                Some(w) => pos.saturating_sub(w - 1),
+                None => 0,
+            };
+            let mut sc: Vec<f32> = (j_start..=pos)
                 .map(|j| (0..head_dim).map(|e| q[i * q_dim + qo + e] * k[j * kv_dim + ko + e]).sum::<f32>() * scale)
                 .collect();
+            if let Some(s) = sinks {
+                sc.push(s[qh]);
+            }
             softmax(&mut sc);
-            for (j, w) in sc.iter().enumerate() {
+            if sinks.is_some() {
+                sc.pop();
+            }
+            for (j, w) in (j_start..=pos).zip(sc.iter()) {
                 for e in 0..head_dim {
                     att[i * q_dim + qo + e] += w * v[j * kv_dim + ko + e];
                 }
@@ -732,6 +930,66 @@ mod tests {
         assert!(picked[0].1 > picked[1].1);
     }
 
+    /// Row-independent, expert-dependent, and deliberately not just a
+    /// scale, so a gather/scatter indexing bug in
+    /// `moe_dispatch_grouped_by_expert` would show up as a mismatch
+    /// instead of accidentally cancelling out. Stands in for "run this
+    /// expert's real FFN" in the test below -- the property under test
+    /// is the dispatch/gather/scatter bookkeeping, not any real expert's
+    /// own math.
+    fn synthetic_expert_transform(expert_idx: usize, gathered: &[f32], rows: usize, d: usize) -> Vec<f32> {
+        let scale = expert_idx as f32 + 1.0;
+        (0..rows * d).map(|i| gathered[i] * scale + (i % d) as f32 * 0.1).collect()
+    }
+
+    /// Issue #99's core correctness property: grouping tokens by selected
+    /// expert must give each token the same MoE output (modulo the
+    /// floating-point reordering `moe_dispatch_grouped_by_expert`'s own doc
+    /// comment explains) as the naive per-token loop it replaces -- fast
+    /// and synthetic, no real checkpoint needed, since
+    /// `moe_dispatch_grouped_by_expert` only takes plain data and a
+    /// closure. `num_experts_per_tok = 3` (more than 2) is deliberate: it's
+    /// exactly the case where summation order changes (floating-point
+    /// addition is commutative but not associative), which is also why
+    /// this compares with a tolerance instead of exact equality.
+    #[test]
+    fn moe_dispatch_grouped_by_expert_matches_naive_per_token_dispatch() {
+        let total_tn = 7;
+        let d = 4;
+        let num_experts = 5;
+        let num_experts_per_tok = 3;
+        let norm_topk_prob = true;
+
+        // Deterministic, not random -- same reasoning as this module's
+        // other `moe_topk` fixtures: reproducible without needing a
+        // seeded RNG.
+        let h: Vec<f32> = (0..total_tn * d).map(|i| ((i % 13) as f32) * 0.37 - 2.0).collect();
+        let router_logits: Vec<f32> = (0..total_tn * num_experts).map(|i| ((i * 7 % 11) as f32) * 0.53 - 2.5).collect();
+
+        let grouped = moe_dispatch_grouped_by_expert(&h, total_tn, d, &router_logits, num_experts, num_experts_per_tok, norm_topk_prob, |e, g, r| {
+            synthetic_expert_transform(e, g, r, d)
+        });
+
+        // Naive reference: exactly the per-token loop issue #99 replaced,
+        // calling the very same expert transform one token at a time.
+        let mut naive = vec![0f32; total_tn * d];
+        for t in 0..total_tn {
+            let logits_t = &router_logits[t * num_experts..(t + 1) * num_experts];
+            for (expert_idx, weight) in moe_topk(logits_t, num_experts_per_tok, norm_topk_prob) {
+                let h_t = &h[t * d..(t + 1) * d];
+                let expert_out = synthetic_expert_transform(expert_idx, h_t, 1, d);
+                for i in 0..d {
+                    naive[t * d + i] += weight * expert_out[i];
+                }
+            }
+        }
+
+        assert_eq!(grouped.len(), naive.len());
+        for (g, n) in grouped.iter().zip(naive.iter()) {
+            assert!((g - n).abs() < 1e-4, "mismatch: grouped={g} naive={n}");
+        }
+    }
+
     #[test]
     fn moe_topk_matches_real_qwen3_moe_shape_128_experts_top_8() {
         // Mirrors Qwen3-30B-A3B/Qwen3-235B-A22B's real config
@@ -843,7 +1101,7 @@ mod tests {
         // original_max_position_embeddings=8192) and rope_theta=500000,
         // head_dim=64 -- i.e. freq = theta^(-2k/head_dim) for k in
         // {0, 8, 16, 24, 31}, covering all three branches of `adjust`.
-        let scaling = RopeScaling {
+        let scaling = Llama3RopeScaling {
             factor: 32.0,
             low_freq_factor: 1.0,
             high_freq_factor: 4.0,
@@ -877,10 +1135,53 @@ mod tests {
         let q = [1.0, 0.0, 0.0, 1.0]; // head0=[1,0], head1=[0,1]
         let k = [1.0, 0.0, 0.0, 1.0]; // pos0=[1,0], pos1=[0,1]
         let v = [10.0, 20.0, 30.0, 40.0]; // pos0=[10,20], pos1=[30,40]
-        let out = causal_gqa_attention(&q, &k, &v, 1, 2, 1, 2, 1);
+        let out = causal_gqa_attention(&q, &k, &v, 1, 2, 1, 2, 1, None, None);
         let expected = [16.604_769, 26.604_769, 23.395_231, 33.395_23];
         for (actual, exp) in out.iter().zip(expected) {
             assert!((actual - exp).abs() < 1e-4, "{out:?} vs {expected:?}");
+        }
+    }
+
+    #[test]
+    fn causal_gqa_attention_window_excludes_positions_outside_it() {
+        let q = [1.0, 0.0, 0.0, 1.0];
+        let k = [1.0, 0.0, 0.0, 1.0];
+        let v = [10.0, 20.0, 30.0, 40.0];
+        let out = causal_gqa_attention(&q, &k, &v, 1, 2, 1, 2, 1, Some(1), None);
+        let expected = [30.0, 40.0, 30.0, 40.0];
+        for (actual, exp) in out.iter().zip(expected) {
+            assert!((actual - exp).abs() < 1e-4, "{out:?} vs {expected:?}");
+        }
+    }
+
+    #[test]
+    fn causal_gqa_attention_large_sink_suppresses_real_attention_mass() {
+        let q = [1.0, 0.0];
+        let k = [1.0, 0.0];
+        let v = [10.0, 20.0];
+        let sinks = [50.0];
+        let out = causal_gqa_attention(&q, &k, &v, 1, 1, 1, 2, 0, None, Some(&sinks));
+        for x in out {
+            assert!(x.abs() < 1e-3, "expected near-zero output with a dominant sink, got {x}");
+        }
+    }
+
+    #[test]
+    fn yarn_freqs_blend_between_extrapolation_and_interpolation() {
+        let scaling = YarnRopeScaling { factor: 32.0, beta_fast: 32.0, beta_slow: 1.0, original_max_position_embeddings: 4096.0, truncate: false, attention_factor: 1.0 };
+        let head_dim = 64;
+        let theta = 150000.0_f32;
+        let freqs = scaling.freqs(head_dim, theta);
+        assert_eq!(freqs.len(), head_dim / 2);
+
+        let pos_freq = |k: usize| theta.powf(2.0 * k as f32 / head_dim as f32);
+        let extrapolation0 = 1.0 / pos_freq(0);
+        assert!((freqs[0] - extrapolation0).abs() < extrapolation0 * 1e-3, "k=0: {} vs extrapolation {extrapolation0}", freqs[0]);
+        let last = head_dim / 2 - 1;
+        let interpolation_last = 1.0 / (32.0 * pos_freq(last));
+        assert!((freqs[last] - interpolation_last).abs() < interpolation_last.abs() * 0.5 + 1e-12, "k={last}: {} vs interpolation {interpolation_last}", freqs[last]);
+        for w in freqs.windows(2) {
+            assert!(w[0] >= w[1], "frequencies should be non-increasing: {freqs:?}");
         }
     }
 

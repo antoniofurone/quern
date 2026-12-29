@@ -49,7 +49,7 @@ use crate::text::bpe::Bpe;
 use crate::gpu;
 use crate::hw;
 use crate::json;
-use crate::ops::{add_in_place, silu, RopeScaling};
+use crate::ops::{add_in_place, silu, Llama3RopeScaling, RopeScaling};
 use crate::weights::safetensors::{ModelWeights, TensorView};
 use std::fs;
 
@@ -178,12 +178,12 @@ impl LlamaModel {
                 let get_f32 = |key: &str| -> Result<f32, String> {
                     rs.get(key).and_then(json::Value::as_f64).map(|v| v as f32).ok_or_else(|| format!("config.json: rope_scaling.'{key}' mancante o non numerico"))
                 };
-                Some(RopeScaling {
+                Some(RopeScaling::Llama3(Llama3RopeScaling {
                     factor: get_f32("factor")?,
                     low_freq_factor: get_f32("low_freq_factor")?,
                     high_freq_factor: get_f32("high_freq_factor")?,
                     original_max_position_embeddings: get_f32("original_max_position_embeddings")?,
-                })
+                }))
             }
             None => None,
         };
@@ -318,7 +318,7 @@ impl LlamaModel {
             lc.k.extend_from_slice(&k_new);
             lc.v.extend_from_slice(&v_new);
 
-            let att = self.matmul.causal_gqa_attention(&q, &lc.k, &lc.v, &mut lc.gpu_cache, tn, heads, kv_heads, hd, start_pos);
+            let att = self.matmul.causal_gqa_attention(&q, &lc.k, &lc.v, &mut lc.gpu_cache, tn, heads, kv_heads, hd, start_pos, None, None);
             let proj = self.matmul.matmul_wt_cached_bf16_or_f32(&att, &layer.o_w, &|| self.tensor_int8_quantized(&layer.o_w), &|| self.tensor_bf16_bits(&layer.o_w), &|| self.tensor(&layer.o_w), tn, q_dim, d);
             add_in_place(&mut x, &proj);
 

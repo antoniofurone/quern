@@ -10,6 +10,7 @@ use crate::arch::gemma::GemmaModel;
 use crate::gpu;
 use crate::hw;
 use crate::json;
+use crate::arch::gpt_oss::GptOssModel;
 use crate::arch::llama::LlamaModel;
 use crate::arch::model::Gpt2Model;
 use crate::ops::softmax;
@@ -36,6 +37,7 @@ pub(crate) enum LoadedModel {
     Qwen2(Qwen2Model, Bpe),
     Llama(LlamaModel, Bpe),
     Qwen3(Qwen3Model, Bpe),
+    GptOss(GptOssModel, Bpe),
 }
 
 /// The KV cache variant matching whichever `LoadedModel` variant created
@@ -52,6 +54,7 @@ pub(crate) enum Cache {
     Qwen2(crate::arch::qwen2::KvCache),
     Llama(crate::arch::llama::KvCache),
     Qwen3(crate::arch::qwen3::KvCache),
+    GptOss(crate::arch::gpt_oss::KvCache),
 }
 
 impl LoadedModel {
@@ -108,6 +111,11 @@ impl LoadedModel {
             // still decides dense vs. MoE per layer from `num_experts`'s
             // presence in config.json (see qwen3.rs's module docs).
             "qwen3" | "qwen3_moe" => Qwen3Model::load(dir, max_ram_pct, quantize, use_gpu, max_vram_pct).map(|(m, t)| LoadedModel::Qwen3(m, t)),
+            // Issue #134. `model_type: "gpt_oss"`, confirmed directly from
+            // the real `openai/gpt-oss-20b` `config.json` -- see
+            // `gpt_oss.rs`'s own module doc comment for why this loads a
+            // BF16 mirror checkpoint, not the official MXFP4 one.
+            "gpt_oss" => GptOssModel::load(dir, max_ram_pct, quantize, use_gpu, max_vram_pct).map(|(m, t)| LoadedModel::GptOss(m, t)),
             _ => Gpt2Model::load(dir, max_ram_pct, quantize).map(|(m, t)| LoadedModel::Gpt2(m, t)),
         }
     }
@@ -119,6 +127,7 @@ impl LoadedModel {
             LoadedModel::Qwen2(_, bpe) => bpe.encode(text).into_iter().map(|t| t as usize).collect(),
             LoadedModel::Llama(_, bpe) => bpe.encode(text).into_iter().map(|t| t as usize).collect(),
             LoadedModel::Qwen3(_, bpe) => bpe.encode(text).into_iter().map(|t| t as usize).collect(),
+            LoadedModel::GptOss(_, bpe) => bpe.encode(text).into_iter().map(|t| t as usize).collect(),
         }
     }
 
@@ -136,6 +145,7 @@ impl LoadedModel {
             LoadedModel::Qwen2(_, bpe) => bpe.encode_no_bos(text).into_iter().map(|t| t as usize).collect(),
             LoadedModel::Llama(_, bpe) => bpe.encode_no_bos(text).into_iter().map(|t| t as usize).collect(),
             LoadedModel::Qwen3(_, bpe) => bpe.encode_no_bos(text).into_iter().map(|t| t as usize).collect(),
+            LoadedModel::GptOss(_, bpe) => bpe.encode_no_bos(text).into_iter().map(|t| t as usize).collect(),
         }
     }
 
@@ -152,6 +162,7 @@ impl LoadedModel {
             LoadedModel::Qwen2(_, bpe) => bpe.token_to_id(text),
             LoadedModel::Llama(_, bpe) => bpe.token_to_id(text),
             LoadedModel::Qwen3(_, bpe) => bpe.token_to_id(text),
+            LoadedModel::GptOss(_, bpe) => bpe.token_to_id(text),
         }
     }
 
@@ -162,6 +173,7 @@ impl LoadedModel {
             LoadedModel::Qwen2(_, bpe) => bpe.decode_token_streaming(id, pending),
             LoadedModel::Llama(_, bpe) => bpe.decode_token_streaming(id, pending),
             LoadedModel::Qwen3(_, bpe) => bpe.decode_token_streaming(id, pending),
+            LoadedModel::GptOss(_, bpe) => bpe.decode_token_streaming(id, pending),
         }
     }
 
@@ -172,6 +184,7 @@ impl LoadedModel {
             LoadedModel::Qwen2(m, _) => m.cfg.ctx,
             LoadedModel::Llama(m, _) => m.cfg.ctx,
             LoadedModel::Qwen3(m, _) => m.cfg.ctx,
+            LoadedModel::GptOss(m, _) => m.cfg.ctx,
         }
     }
 
@@ -182,6 +195,7 @@ impl LoadedModel {
             LoadedModel::Qwen2(m, _) => m.cfg.eos_token_id,
             LoadedModel::Llama(m, _) => m.cfg.eos_token_id,
             LoadedModel::Qwen3(m, _) => m.cfg.eos_token_id,
+            LoadedModel::GptOss(m, _) => m.cfg.eos_token_id,
         }
     }
 
@@ -202,6 +216,7 @@ impl LoadedModel {
             LoadedModel::Qwen2(m, _) => Cache::Qwen2(m.new_cache()),
             LoadedModel::Llama(m, _) => Cache::Llama(m.new_cache()),
             LoadedModel::Qwen3(m, _) => Cache::Qwen3(m.new_cache()),
+            LoadedModel::GptOss(m, _) => Cache::GptOss(m.new_cache()),
         }
     }
 
@@ -216,6 +231,7 @@ impl LoadedModel {
             (LoadedModel::Qwen2(m, _), Cache::Qwen2(c)) => m.forward(new_toks, start_pos, c),
             (LoadedModel::Llama(m, _), Cache::Llama(c)) => m.forward(new_toks, start_pos, c),
             (LoadedModel::Qwen3(m, _), Cache::Qwen3(c)) => m.forward(new_toks, start_pos, c),
+            (LoadedModel::GptOss(m, _), Cache::GptOss(c)) => m.forward(new_toks, start_pos, c),
             _ => unreachable!("cache/model family mismatch"),
         }
     }
@@ -287,6 +303,18 @@ impl LoadedModel {
                 kv_heads = m.cfg.kv_heads,
                 vocab = m.cfg.vocab,
                 ctx = m.cfg.ctx,
+                "model loaded"
+            ),
+            LoadedModel::GptOss(m, _) => tracing::info!(
+                family = "gpt_oss",
+                layers = m.cfg.layers,
+                d = m.cfg.d,
+                heads = m.cfg.heads,
+                kv_heads = m.cfg.kv_heads,
+                vocab = m.cfg.vocab,
+                ctx = m.cfg.ctx,
+                num_local_experts = m.cfg.num_local_experts,
+                num_experts_per_tok = m.cfg.num_experts_per_tok,
                 "model loaded"
             ),
         }

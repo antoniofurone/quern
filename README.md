@@ -178,14 +178,30 @@ format:
   `Qwen3-30B-A3B` weight data (see
   [Qualification](#qualification)/`docs/benchmarks/qwen3-moe-qualification.md`).
   **`--gpu` supported**, both dense and MoE paths.
+- [gpt-oss-20b](docs/models/gpt-oss.md) (OpenAI's own open-weight model;
+  see that doc for which checkpoint to actually fetch) — closest to
+  Qwen3's architecture (GQA, RoPE, MoE), but every layer is MoE (no dense
+  layers at all) with its experts fused into one tensor per layer instead
+  of one tensor per expert, q/k/v/o all carry a bias (like Qwen2, unlike
+  Qwen3), alternating sliding-window/full attention plus a per-head
+  learned attention sink, YaRN RoPE scaling (a different formula from
+  Llama 3's own scaling above), and a clamped SwiGLU with an even/odd
+  gate/up split instead of a plain `silu(gate) * up`. The official
+  checkpoint ships its expert weights MXFP4-quantized, which this
+  project's loader can't decode yet — loads a BF16 mirror instead (see
+  that doc page). **`--gpu` supported**: every linear projection (q/k/v/o,
+  the router, each expert, `lm_head`) goes through the same GPU-capable
+  matmul dispatch as every other `--gpu` family above; the custom causal-
+  attention and RoPE CUDA kernels were extended (sliding window + sinks,
+  YaRN's `attention_factor`) rather than forked.
 
 `--gpu` support is per model family, not global (see [Build](#build) below
 for the `--features gpu` build flag it also needs): wired into
-`arch/qwen2.rs`, `arch/llama.rs` and `arch/qwen3.rs` (dense + MoE) —
-specifically because all three still scale to a production-realistic size
-and are actively used/maintained upstream — not into `arch/model.rs`
-(GPT-2) or `arch/gemma.rs` (Gemma 1), for the reasons given next to each
-above.
+`arch/qwen2.rs`, `arch/llama.rs`, `arch/qwen3.rs` (dense + MoE) and
+`arch/gpt_oss.rs` — specifically because all four still scale to a
+production-realistic size and are actively used/maintained upstream — not
+into `arch/model.rs` (GPT-2) or `arch/gemma.rs` (Gemma 1), for the reasons
+given next to each above.
 
 Adding a new architecture means a new `arch/*.rs` file with its own forward
 pass, following the pattern of the existing ones — see

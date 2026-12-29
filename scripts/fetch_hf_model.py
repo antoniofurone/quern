@@ -35,7 +35,21 @@ import urllib.request
 # `tokenizer_config.json` carries `chat_template` (issue #54): present on
 # instruct/chat-tuned repos, absent on base ones -- a 404 for the latter is
 # expected, not an error, same as every other optional file here.
-CANDIDATE_FILES = ["config.json", "vocab.json", "merges.txt", "tokenizer.json", "tokenizer_config.json", "model.safetensors", "model.safetensors.index.json"]
+# `chat_template.jinja` (issue #134): some repos -- gpt-oss's included,
+# confirmed real -- ship the chat template as its own sibling file instead
+# of inlining it into `tokenizer_config.json`'s own field; `ChatTemplate::
+# load` (src/serve/chat.rs) falls back to reading it when the inline field
+# is absent, so it needs to actually be on disk for that fallback to find.
+CANDIDATE_FILES = [
+    "config.json",
+    "vocab.json",
+    "merges.txt",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "chat_template.jinja",
+    "model.safetensors",
+    "model.safetensors.index.json",
+]
 
 
 def read_token(token_file: str) -> str | None:
