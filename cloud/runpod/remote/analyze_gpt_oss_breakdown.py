@@ -36,6 +36,20 @@ CUMULATIVE_FIELDS = [
     "moe_cold_misses", "moe_cold_miss_bytes",
     "moe_cross_layout_misses", "moe_cross_layout_miss_bytes",
     "moe_eviction_misses", "moe_eviction_miss_bytes",
+    # Also only nonzero under QUERN_GPT_OSS_MOE_KEY_DIAG -- the same
+    # diagnostic's locality follow-up (issue #134, after the
+    # cross_layout fix landed): moe_total_picks/moe_reused_from_prev_step
+    # are additive per decode step like the fields above, but
+    # moe_distinct_experts_touched/moe_max_expert_picks are already-
+    # cumulative snapshots (a set size and a running max) -- read as an
+    # absolute value off the final record, not a delta, see this
+    # script's own locality print block below.
+    "moe_total_picks", "moe_reused_from_prev_step",
+    "moe_distinct_experts_touched", "moe_max_expert_picks",
+    # Always-on (unlike the MoeKeyDiag fields above): CPU-only-path
+    # counterpart to gpu_prep_ns, see GptOssModel::cpu_moe_decode_ns's
+    # own doc comment -- both stay 0 for the lifetime of a --gpu run.
+    "cpu_moe_decode_ns", "cpu_moe_matmul_ns",
 ]
 FIELD_RE = {name: re.compile(rf'"{name}":(-?[\d.]+)') for name in PER_CALL_FIELDS + CUMULATIVE_FIELDS}
 WINDOW = 1600
@@ -158,6 +172,17 @@ if "ram_decode_ns" in decode[-1] and "ram_decode_ns" in prefill:
     print(f"Host-RAM decode-cache time split over the {m} steady-state steps (decode_ns is BF16->F32 conversion on a miss; lock_ns is every Mutex acquisition on this cache, hit or miss, including the O(n) LRU-eviction scan):")
     print(f"  decode={decode_ns/1e6:.2f}ms  lock={lock_ns/1e6:.2f}ms")
 
+if "cpu_moe_decode_ns" in decode[-1] and "cpu_moe_decode_ns" in prefill:
+    steady_prev = decode[warmup - 1] if warmup > 0 else prefill
+    cpu_decode_ns = decode[-1]["cpu_moe_decode_ns"] - steady_prev["cpu_moe_decode_ns"]
+    cpu_matmul_ns = decode[-1]["cpu_moe_matmul_ns"] - steady_prev["cpu_moe_matmul_ns"]
+    cpu_total_ns = cpu_decode_ns + cpu_matmul_ns
+    print("")
+    print(f"expert_mlp's CPU-only-path time split over the {m} steady-state steps (0/0 on a --gpu run -- this branch is never reached then; decode_ns is tensor_row's own uncached BF16->F32 widen of this expert's whole row, matmul_ns is ops::matmul itself):")
+    print(f"  decode={cpu_decode_ns/1e6:.2f}ms  matmul={cpu_matmul_ns/1e6:.2f}ms  (sum={cpu_total_ns/1e6:.2f}ms)")
+    if cpu_total_ns > 0:
+        print(f"  share: decode={100*cpu_decode_ns/cpu_total_ns:.1f}%  matmul={100*cpu_matmul_ns/cpu_total_ns:.1f}%")
+
 if "gpu_cache_hits" in decode[-1] and "gpu_cache_hits" in prefill:
     hits = decode[-1]["gpu_cache_hits"] - prefill["gpu_cache_hits"]
     misses = decode[-1]["gpu_cache_misses"] - prefill["gpu_cache_misses"]
@@ -191,3 +216,14 @@ if "moe_cold_misses" in decode[-1] and "moe_cold_misses" in prefill:
         print(f"  cold={cold} ({100*cold/total:.1f}%, {cold_bytes/1e6:.1f} MB) -- first-ever touch of this expert, any layout")
         print(f"  cross_layout={cross} ({100*cross/total:.1f}%, {cross_bytes/1e6:.1f} MB) -- expert already loaded under the other layout's key")
         print(f"  eviction={evict} ({100*evict/total:.1f}%, {evict_bytes/1e6:.1f} MB) -- this exact key was loaded before, pushed out since")
+
+if "moe_total_picks" in decode[-1]:
+    total_picks = decode[-1]["moe_total_picks"]
+    reused = decode[-1].get("moe_reused_from_prev_step", 0)
+    distinct = decode[-1].get("moe_distinct_experts_touched", 0)
+    max_picks = decode[-1].get("moe_max_expert_picks", 0)
+    print("")
+    print(f"MoE expert-selection locality over all {n} decode steps (all zero if QUERN_GPT_OSS_MOE_KEY_DIAG wasn't set; answers whether a recency/frequency-aware cache policy could help, before touching eviction budget or policy):")
+    if total_picks:
+        print(f"  reused_from_prev_step={reused}/{total_picks} ({100*reused/total_picks:.1f}%) -- of each step's picks, how many were also picked by that same layer's immediately preceding step")
+    print(f"  distinct_(layer,expert)_pairs_touched={distinct}  max_picks_for_a_single_pair={max_picks} -- concentration: how few pairs account for how many picks overall")

@@ -175,12 +175,31 @@ pub struct GptOssModel {
     /// including the per-expert projections (see `expert_mlp`).
     matmul: gpu::Matmul,
     /// `Some` only when `QUERN_GPT_OSS_MOE_KEY_DIAG` is set at `load()`
-    /// time -- see [`MoeKeyDiag`]'s own doc comment. `None` (the
-    /// default) costs this struct nothing beyond the one `Option` tag;
-    /// every call site below checks it with `if let Some(diag) =
-    /// &self.moe_key_diag` before doing any of its own, otherwise-
-    /// skipped extra cache-lock work.
-    moe_key_diag: Option<MoeKeyDiag>,
+    /// time -- see [`MoeKeyDiag`]'s own doc comment. Boxed so `None`
+    /// (the default) costs this struct nothing beyond one pointer-sized
+    /// tag, instead of inlining `MoeKeyDiag`'s own several
+    /// `Mutex`-guarded `HashMap`/`HashSet` fields into every
+    /// `GptOssModel` regardless of whether this is ever turned on
+    /// (`clippy::large_enum_variant` on `generate.rs`'s `LoadedModel`
+    /// caught this growing too large to stay inline once the locality
+    /// diagnostic's own two extra maps were added). Every call site
+    /// below checks it with `if let Some(diag) = &self.moe_key_diag`
+    /// before doing any of its own, otherwise-skipped extra cache-lock
+    /// work.
+    moe_key_diag: Option<Box<MoeKeyDiag>>,
+    /// Always-on, CPU-only-path counterpart to the GPU path's own
+    /// `prep_ns`/`gemm_ns` split (see `gpu::GpuMatmul`'s doc comment):
+    /// `expert_mlp`'s `!self.matmul.is_gpu_active()` branch times its
+    /// own `tensor_row` call (the BF16->F32 decode of that expert's
+    /// whole row, uncached on this path -- see `tensor_row`'s own doc
+    /// comment) separately from the `ops::matmul` call that follows it,
+    /// so a real CPU run can show how much of its own wall-clock time
+    /// is decode vs. actual compute, the same question `prep_ns` answers
+    /// on the GPU side. Cheap enough (two `Instant::now()` calls per
+    /// expert projection) to leave on unconditionally, unlike
+    /// `MoeKeyDiag`.
+    cpu_moe_decode_ns: std::sync::atomic::AtomicU64,
+    cpu_moe_matmul_ns: std::sync::atomic::AtomicU64,
 }
 
 /// Opt-in (env var `QUERN_GPT_OSS_MOE_KEY_DIAG`, checked once at
@@ -227,6 +246,27 @@ struct MoeKeyDiag {
     cross_layout_miss_bytes: std::sync::atomic::AtomicU64,
     eviction_misses: std::sync::atomic::AtomicU64,
     eviction_miss_bytes: std::sync::atomic::AtomicU64,
+    /// Expert-selection locality (issue #134's follow-up to the
+    /// cross_layout fix: before touching the GPU cache's eviction
+    /// policy or its budget, find out whether real routing has any
+    /// locality a smarter policy could actually exploit, or whether
+    /// each decode step's `top_k`-of-`num_local_experts` picks are
+    /// close enough to uniform-random that only a bigger budget would
+    /// help). Keyed by `(layer_idx, expert_idx)`, counting every pick
+    /// regardless of hit/miss -- unlike the fields above, this is about
+    /// the router's own behavior, not the cache's.
+    selection_counts: std::sync::Mutex<std::collections::HashMap<(usize, usize), u64>>,
+    /// This step's picked `expert_idx`s per `layer_idx`, as of the last
+    /// `record_selection` call for that layer -- compared against the
+    /// *next* call for the same layer to measure step-to-step reuse.
+    last_step_picks: std::sync::Mutex<std::collections::HashMap<usize, Vec<usize>>>,
+    total_picks: std::sync::atomic::AtomicU64,
+    /// Of `total_picks`, how many were also present in that same
+    /// layer's immediately preceding step's own pick set -- a
+    /// zero-vs-nonzero answer to "is there exploitable temporal
+    /// locality," not just "is routing concentrated on a few experts
+    /// overall" (`selection_counts` answers that second question).
+    reused_from_prev_step: std::sync::atomic::AtomicU64,
 }
 
 impl MoeKeyDiag {
@@ -287,6 +327,41 @@ impl MoeKeyDiag {
             self.eviction_miss_bytes.load(Relaxed),
         )
     }
+
+    /// Records one decode step's `top_k` picks for `layer_idx` (the
+    /// router's own output, before any cache lookup) -- call once per
+    /// layer per decode step, regardless of hit/miss. Pure logic, no
+    /// GPU or real cache involved, same reasoning as `record`.
+    fn record_selection(&self, layer_idx: usize, expert_idxs: &[usize]) {
+        {
+            let mut counts = self.selection_counts.lock().unwrap();
+            for &e in expert_idxs {
+                *counts.entry((layer_idx, e)).or_insert(0) += 1;
+            }
+        }
+        let reused = {
+            let mut last = self.last_step_picks.lock().unwrap();
+            let reused = last.get(&layer_idx).map_or(0, |prev| expert_idxs.iter().filter(|e| prev.contains(e)).count());
+            last.insert(layer_idx, expert_idxs.to_vec());
+            reused
+        };
+        use std::sync::atomic::Ordering::Relaxed;
+        self.total_picks.fetch_add(expert_idxs.len() as u64, Relaxed);
+        self.reused_from_prev_step.fetch_add(reused as u64, Relaxed);
+    }
+
+    /// `(total_picks, reused_from_prev_step, distinct_experts_touched,
+    /// max_single_expert_picks)` -- the last two describe
+    /// *concentration* (how few `(layer_idx, expert_idx)` pairs account
+    /// for how many picks), the first two describe *temporal* locality
+    /// (would a recency-aware policy, not just a bigger budget, help).
+    fn locality_snapshot(&self) -> (u64, u64, usize, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let counts = self.selection_counts.lock().unwrap();
+        let distinct = counts.len();
+        let max_count = counts.values().copied().max().unwrap_or(0);
+        (self.total_picks.load(Relaxed), self.reused_from_prev_step.load(Relaxed), distinct, max_count)
+    }
 }
 
 #[cfg(test)]
@@ -323,6 +398,29 @@ mod moe_key_diag_tests {
         assert_eq!(cross_bytes, 100);
         assert_eq!(evict, 1, "step 4");
         assert_eq!(evict_bytes, 100);
+    }
+
+    /// Step 1 (layer 0): picks {1,2,3} -- no previous step for this
+    /// layer, so 0 reused. Step 2 (layer 0): picks {2,3,4} -- 2 of
+    /// these (2 and 3) were in step 1's own set, so 2 reused. Step 1
+    /// (layer 1, interleaved to confirm per-layer state doesn't leak
+    /// across layers): picks {1,2,3} again -- still 0 reused, since
+    /// layer 1 has no history of its own yet. `distinct` counts
+    /// `(layer_idx, expert_idx)` pairs, so layer 0's expert 2 and layer
+    /// 1's expert 2 are two different entries.
+    #[test]
+    fn record_selection_tracks_concentration_and_step_to_step_reuse_per_layer() {
+        let diag = MoeKeyDiag::default();
+        diag.record_selection(0, &[1, 2, 3]);
+        diag.record_selection(0, &[2, 3, 4]);
+        diag.record_selection(1, &[1, 2, 3]);
+
+        let (total_picks, reused, distinct, max_count) = diag.locality_snapshot();
+        assert_eq!(total_picks, 9, "3 picks x 3 calls");
+        assert_eq!(reused, 2, "only the layer-0 step-2 call has any history to reuse from");
+        // (0,1):1 (0,2):2 (0,3):2 (0,4):1 (1,1):1 (1,2):1 (1,3):1 -- 7 distinct pairs.
+        assert_eq!(distinct, 7);
+        assert_eq!(max_count, 2, "(0,2) and (0,3) were each picked twice");
     }
 }
 
@@ -528,8 +626,16 @@ impl GptOssModel {
         }
 
         let cfg = GptOssConfig { vocab, ctx, d, heads, kv_heads, head_dim, layers: layers_n, ff, eps, rope_theta, eos_token_id, num_local_experts, num_experts_per_tok, swiglu_limit, swiglu_alpha, rope_scaling };
-        let moe_key_diag = std::env::var_os("QUERN_GPT_OSS_MOE_KEY_DIAG").map(|_| MoeKeyDiag::default());
-        let model = GptOssModel { cfg, tensors, layers, matmul: gpu::Matmul::new(use_gpu, max_vram_pct), moe_key_diag };
+        let moe_key_diag = std::env::var_os("QUERN_GPT_OSS_MOE_KEY_DIAG").map(|_| Box::new(MoeKeyDiag::default()));
+        let model = GptOssModel {
+            cfg,
+            tensors,
+            layers,
+            matmul: gpu::Matmul::new(use_gpu, max_vram_pct),
+            moe_key_diag,
+            cpu_moe_decode_ns: std::sync::atomic::AtomicU64::new(0),
+            cpu_moe_matmul_ns: std::sync::atomic::AtomicU64::new(0),
+        };
 
         let bpe = Bpe::load_gpt_oss(&join(dir, "tokenizer.json"))?;
         Ok((model, bpe))
@@ -625,23 +731,35 @@ impl GptOssModel {
         // -- `ops::matmul`'s own weight layout, not `ops::matmul_wt`'s,
         // see this module's doc comment's "MoE" section), so
         // `ops::matmul` can run directly against `tensor_row`'s raw
-        // result with no transpose at all. The GPU path below still
-        // needs `transpose_expert_slice`'s transposed-layout output
-        // (cuBLAS's own GEMM configuration here is `matmul_wt`-shaped,
-        // matching every other weight this project caches on the GPU),
-        // but there, that transpose's cost amortizes against the GPU
-        // weight cache across repeated calls on the same expert. With
-        // no such cache on the CPU-only path, every call paid that cost
-        // for nothing -- for this model's real `d`/`ff` (2880 each),
-        // ~31.6MiB (gate_up) / ~15.8MiB (down) of needless transposing
-        // per call, every decode step, every layer.
+        // result with no transpose at all -- the GPU path below now
+        // uses that same native layout too (issue #134's layout-
+        // unification fix), just through the GPU weight cache instead
+        // of straight from `tensors`. There is no equivalent cache on
+        // this CPU-only path: `tensor_row` (`ModelWeights::get_f32_row`)
+        // decodes this expert's whole BF16 row to F32 from scratch on
+        // every single call, every decode step, every layer -- for this
+        // model's real `d`/`ff` (2880 each), ~31.6MiB (gate_up) /
+        // ~15.8MiB (down) of that decode per call. `cpu_moe_decode_ns`/
+        // `cpu_moe_matmul_ns` time that decode separately from the
+        // `ops::matmul` call that follows it, to show how much of this
+        // path's own wall-clock time is which (issue #134's CPU
+        // profiling pass, the counterpart to the GPU path's `prep_ns`).
         if !self.matmul.is_gpu_active() {
+            use std::sync::atomic::Ordering::Relaxed;
+            let t0 = Instant::now();
             let gate_up_fused = self.tensor_row(&layer.gate_up_w, expert_idx, d * 2 * ff);
+            self.cpu_moe_decode_ns.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+            let t1 = Instant::now();
             let mut gate_up = crate::ops::matmul(gathered, &gate_up_fused, rows, d, 2 * ff);
+            self.cpu_moe_matmul_ns.fetch_add(t1.elapsed().as_nanos() as u64, Relaxed);
             add_bias(&mut gate_up, &self.tensor_row(&layer.gate_up_b, expert_idx, 2 * ff), rows, 2 * ff);
             let fused = Self::clamped_swiglu(&gate_up, rows, ff, self.cfg.swiglu_limit, self.cfg.swiglu_alpha);
+            let t2 = Instant::now();
             let down_fused = self.tensor_row(&layer.down_w, expert_idx, ff * d);
+            self.cpu_moe_decode_ns.fetch_add(t2.elapsed().as_nanos() as u64, Relaxed);
+            let t3 = Instant::now();
             let mut down = crate::ops::matmul(&fused, &down_fused, rows, ff, d);
+            self.cpu_moe_matmul_ns.fetch_add(t3.elapsed().as_nanos() as u64, Relaxed);
             add_bias(&mut down, &self.tensor_row(&layer.down_b, expert_idx, d), rows, d);
             return down;
         }
@@ -713,6 +831,16 @@ impl GptOssModel {
         down
     }
 
+    /// `(cpu_moe_decode_ns, cpu_moe_matmul_ns)`, cumulative since this
+    /// model was loaded -- see `cpu_moe_decode_ns`'s own doc comment on
+    /// `GptOssModel`. Both stay `0` for the lifetime of a `--gpu` run,
+    /// since `expert_mlp`'s CPU-only branch they time is never reached
+    /// then.
+    fn cpu_moe_timing_stats(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (self.cpu_moe_decode_ns.load(Relaxed), self.cpu_moe_matmul_ns.load(Relaxed))
+    }
+
     /// For a single token (`tn == 1` in `forward`'s own MoE block): runs
     /// this token's `num_experts_per_tok` selected experts' clamped
     /// SwiGLU as 2 batched GPU GEMM calls (gate_up, down) via
@@ -736,6 +864,10 @@ impl GptOssModel {
         let d = self.cfg.d;
         let ff = self.cfg.ff;
         let picks = moe_topk(router_logits, self.cfg.num_experts_per_tok, true);
+        if let Some(diag) = &self.moe_key_diag {
+            let expert_idxs: Vec<usize> = picks.iter().map(|&(e, _)| e).collect();
+            diag.record_selection(layer_idx, &expert_idxs);
+        }
 
         type Int8Closure<'s> = Box<dyn Fn() -> Option<(&'s [i8], &'s [f32])> + 's>;
         // `Cow<'s, [u16]>`, not `Vec<u16>`: `tensor_bf16_bits_row` (via
@@ -1079,7 +1211,10 @@ impl GptOssModel {
         // -- see `MoeKeyDiag`'s own doc comment on why this is opt-in,
         // not always-on like every other field logged here.
         let (moe_cold_misses, moe_cold_miss_bytes, moe_cross_layout_misses, moe_cross_layout_miss_bytes, moe_eviction_misses, moe_eviction_miss_bytes) =
-            self.moe_key_diag.as_ref().map_or((0, 0, 0, 0, 0, 0), MoeKeyDiag::snapshot);
+            self.moe_key_diag.as_ref().map_or((0, 0, 0, 0, 0, 0), |d| d.snapshot());
+        let (moe_total_picks, moe_reused_from_prev_step, moe_distinct_experts_touched, moe_max_expert_picks) =
+            self.moe_key_diag.as_ref().map_or((0, 0, 0, 0), |d| d.locality_snapshot());
+        let (cpu_moe_decode_ns, cpu_moe_matmul_ns) = self.cpu_moe_timing_stats();
         tracing::debug!(
             total_tn, batch_items = items.len(), fwd_ms,
             embed_ms, attn_ms, mlp_norm_ms, router_ms, experts_ms, lm_head_ms,
@@ -1087,6 +1222,7 @@ impl GptOssModel {
             ram_cache_hits = rh, ram_cache_misses = rm, ram_cache_miss_bytes = rb,
             gpu_upload_ns = upload_ns, gpu_gemm_ns = gemm_ns, gpu_dtoh_ns = dtoh_ns, gpu_convert_ns = convert_ns, gpu_prep_ns = prep_ns,
             ram_decode_ns = decode_ns, ram_lock_ns = lock_ns,
+            cpu_moe_decode_ns, cpu_moe_matmul_ns,
             embed_gpu_miss, embed_gpu_miss_bytes, embed_ram_miss, embed_ram_miss_bytes,
             attn_gpu_miss, attn_gpu_miss_bytes, attn_ram_miss, attn_ram_miss_bytes,
             mlp_norm_gpu_miss, mlp_norm_gpu_miss_bytes, mlp_norm_ram_miss, mlp_norm_ram_miss_bytes,
@@ -1094,6 +1230,7 @@ impl GptOssModel {
             experts_gpu_miss, experts_gpu_miss_bytes, experts_ram_miss, experts_ram_miss_bytes,
             lm_head_gpu_miss, lm_head_gpu_miss_bytes, lm_head_ram_miss, lm_head_ram_miss_bytes,
             moe_cold_misses, moe_cold_miss_bytes, moe_cross_layout_misses, moe_cross_layout_miss_bytes, moe_eviction_misses, moe_eviction_miss_bytes,
+            moe_total_picks, moe_reused_from_prev_step, moe_distinct_experts_touched, moe_max_expert_picks,
             "gpt-oss forward_batch breakdown"
         );
 
