@@ -22,7 +22,15 @@ set -euo pipefail
 REF="${1:?usage: gpt_oss_reference_logits.sh <ref> [hf-repo]}"
 MODEL_REPO="${2:-unsloth/gpt-oss-20b-BF16}"
 MODEL_DIR_NAME="$(basename "$MODEL_REPO")"
-MODEL_DIR="$HOME/models/$MODEL_DIR_NAME"
+# Unlike this project's other gpt-oss RunPod scripts (which pass
+# --model-dir explicitly to the quern binary, bypassing any default),
+# `load_real_model()`'s `#[ignore]`d test hardcodes the relative path
+# "models/gpt-oss-20b-BF16", resolved against `cargo test`'s own
+# working directory at run time -- i.e. the quern checkout itself, not
+# $HOME. Has to live there, confirmed the hard way when this script's
+# first real run downloaded to $HOME/models instead and the test
+# reported the checkpoint "not present".
+MODEL_DIR="$HOME/quern/models/$MODEL_DIR_NAME"
 RESULT_FILE="$HOME/quern-gpt-oss-reflogits-result.txt"
 
 {
