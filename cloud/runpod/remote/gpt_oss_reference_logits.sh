@@ -58,19 +58,27 @@ echo "== Downloading $MODEL_REPO (~38GB) ==" | tee -a "$RESULT_FILE"
 python3 scripts/fetch_hf_model.py --repo "$MODEL_REPO" --out "$MODEL_DIR" 2>&1 | tee -a "$RESULT_FILE"
 
 echo "== Step 1: extract quern's own token ids for 'The quick brown fox' ==" | tee -a "$RESULT_FILE"
-# Temporarily insert an eprintln right after the test's own `let toks =
-# ...` line, run just that ignored test with --nocapture to get the
-# ids quern's tokenizer actually produces, then revert the insertion --
-# this is scripts/reference_logits.py's own documented way to get ids
-# that are guaranteed to match quern's hand-rolled tokenizer exactly.
-python3 <<'PYEOF'
+# Temporarily insert a file write right after the test's own `let toks
+# = ...` line, run just that ignored test to get the ids quern's
+# tokenizer actually produces, then revert the insertion -- this is
+# scripts/reference_logits.py's own documented way to get ids that are
+# guaranteed to match quern's hand-rolled tokenizer exactly. Writes to
+# a file rather than eprintln!: this script's own first real run added
+# an eprintln here expecting it in the test binary's own output, but
+# it never appeared there at all (even with --nocapture) -- a file
+# write sidesteps whatever test-harness output-capturing quirk that
+# was, since it doesn't depend on any stream the harness might touch.
+TOKEN_IDS_FILE="$HOME/quern-gpt-oss-token-ids.txt"
+rm -f "$TOKEN_IDS_FILE"
+python3 <<PYEOF
 path = "src/arch/gpt_oss.rs"
 with open(path) as f:
     src = f.read()
 
 marker = 'let toks: Vec<usize> = bpe.encode("The quick brown fox").into_iter().map(|t| t as usize).collect();'
 assert marker in src, "expected marker line not found in logits_match_real_transformers_reference"
-patched = src.replace(marker, marker + '\n        eprintln!("QUERN_TOKEN_IDS={:?}", toks);', 1)
+write_call = 'std::fs::write("$TOKEN_IDS_FILE", format!("{:?}", toks)).expect("write token ids");'
+patched = src.replace(marker, marker + '\n        ' + write_call, 1)
 with open(path, "w") as f:
     f.write(patched)
 PYEOF
@@ -82,13 +90,18 @@ PYEOF
 # fails outright on a pod that never fetched models/distilgpt2,
 # confirmed the hard way when this script's own first real run picked
 # all of them up and failed on that unrelated one.
-cargo test --release -- --ignored --test-threads=1 arch::gpt_oss::tests::logits_match_real_transformers_reference --exact --nocapture 2>&1 | tee "$HOME/quern-gpt-oss-reflogits-ids.log" | tee -a "$RESULT_FILE"
+cargo test --release -- --ignored --test-threads=1 arch::gpt_oss::tests::logits_match_real_transformers_reference --exact --nocapture 2>&1 | tee -a "$RESULT_FILE"
 git checkout --quiet -- src/arch/gpt_oss.rs
 
-TOKEN_IDS="$(grep -oP 'QUERN_TOKEN_IDS=\[\K[0-9, ]+(?=\])' "$HOME/quern-gpt-oss-reflogits-ids.log" | tr -d ' ' | head -1)"
+if [ ! -s "$TOKEN_IDS_FILE" ]; then
+  echo "== FATAL: $TOKEN_IDS_FILE was never written -- load_real_model() likely returned None (checkpoint not found at the expected relative path) ==" | tee -a "$RESULT_FILE"
+  echo "== RESULT_MARKER exit=1 ==" | tee -a "$RESULT_FILE"
+  exit 1
+fi
+TOKEN_IDS="$(tr -d '[] ' < "$TOKEN_IDS_FILE")"
 echo "== Extracted token ids: $TOKEN_IDS ==" | tee -a "$RESULT_FILE"
 if [ -z "$TOKEN_IDS" ]; then
-  echo "== FATAL: could not extract QUERN_TOKEN_IDS from test output ==" | tee -a "$RESULT_FILE"
+  echo "== FATAL: could not parse token ids from $TOKEN_IDS_FILE ==" | tee -a "$RESULT_FILE"
   echo "== RESULT_MARKER exit=1 ==" | tee -a "$RESULT_FILE"
   exit 1
 fi
