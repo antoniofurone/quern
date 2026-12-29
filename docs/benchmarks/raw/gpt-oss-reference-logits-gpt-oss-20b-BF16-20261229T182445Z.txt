@@ -1,0 +1,193 @@
+== 2026-12-29T18:25:06Z ==
+== Reference logits: ref=02ec7ab, model=unsloth/gpt-oss-20b-BF16 ==
+== free -h ==
+               total        used        free      shared  buff/cache   available
+Mem:           2.0Ti       127Gi       444Gi        43Gi       1.5Ti       1.8Ti
+Swap:             0B          0B          0B
+== Installing Rust (rustup, stable) ==
+rustc 1.101.0 (4fe83d837 2026-12-22)
+== Cloning 02ec7ab ==
+02ec7abcff617de1da121ac040331579fcc71acc
+== Downloading unsloth/gpt-oss-20b-BF16 (~38GB) ==
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/config.json -> /root/quern/models/gpt-oss-20b-BF16/config.json
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/tokenizer.json -> /root/quern/models/gpt-oss-20b-BF16/tokenizer.json
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/tokenizer_config.json -> /root/quern/models/gpt-oss-20b-BF16/tokenizer_config.json
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/chat_template.jinja -> /root/quern/models/gpt-oss-20b-BF16/chat_template.jinja
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model.safetensors.index.json -> /root/quern/models/gpt-oss-20b-BF16/model.safetensors.index.json
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00001-of-00009.safetensors -> /root/quern/models/gpt-oss-20b-BF16/model-00001-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00002-of-00009.safetensors -> /root/quern/models/gpt-oss-20b-BF16/model-00002-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00003-of-00009.safetensors -> /root/quern/models/gpt-oss-20b-BF16/model-00003-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00004-of-00009.safetensors -> /root/quern/models/gpt-oss-20b-BF16/model-00004-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00005-of-00009.safetensors -> /root/quern/models/gpt-oss-20b-BF16/model-00005-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00006-of-00009.safetensors -> /root/quern/models/gpt-oss-20b-BF16/model-00006-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00007-of-00009.safetensors -> /root/quern/models/gpt-oss-20b-BF16/model-00007-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00008-of-00009.safetensors -> /root/quern/models/gpt-oss-20b-BF16/model-00008-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00009-of-00009.safetensors -> /root/quern/models/gpt-oss-20b-BF16/model-00009-of-00009.safetensors
+fatto: modello pronto in /root/quern/models/gpt-oss-20b-BF16
+== Step 1: extract quern's own token ids for 'The quick brown fox' ==
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded bit-set v0.8.0
+  Downloaded chunked_transfer v1.5.0
+  Downloaded bit-vec v0.8.0
+  Downloaded cfg-if v1.0.5
+  Downloaded ascii v1.1.0
+  Downloaded itoa v1.0.19
+  Downloaded thread_local v1.1.10
+  Downloaded httpdate v1.0.4
+  Downloaded matchers v0.2.0
+  Downloaded tracing-serde v0.2.1
+  Downloaded lazy_static v1.5.1
+  Downloaded either v1.19.0
+  Downloaded zmij v1.0.23
+  Downloaded quote v1.0.47
+  Downloaded memmap2 v0.9.12
+  Downloaded nu-ansi-term v0.50.3
+  Downloaded crossbeam-deque v0.8.8
+  Downloaded once_cell v1.21.4
+  Downloaded crossbeam-utils v0.8.23
+  Downloaded pin-project-lite v0.2.19
+  Downloaded tracing-attributes v0.1.32
+  Downloaded minijinja-contrib v3.1.0
+  Downloaded smallvec v1.16.7
+  Downloaded tracing-log v0.2.0
+  Downloaded unicode-ident v1.0.27
+  Downloaded log v0.4.35
+  Downloaded crossbeam-epoch v0.9.21
+  Downloaded tracing-core v0.1.37
+  Downloaded sharded-slab v0.1.7
+  Downloaded tiny_http v0.12.0
+  Downloaded proc-macro2 v1.0.107
+  Downloaded serde_core v1.0.230
+  Downloaded rayon-core v1.13.0
+  Downloaded tracing v0.1.45
+  Downloaded serde v1.0.230
+  Downloaded memchr v2.8.4
+  Downloaded serde_json v1.0.157
+  Downloaded rayon v1.12.0
+  Downloaded aho-corasick v1.1.5
+  Downloaded minijinja v3.1.0
+  Downloaded tracing-subscriber v0.3.24
+  Downloaded fancy-regex v0.22.0
+  Downloaded syn v3.0.10
+  Downloaded sysinfo v0.40.5
+  Downloaded regex-syntax v0.8.12
+  Downloaded regex-automata v0.4.19
+  Downloaded libc v0.2.192
+   Compiling proc-macro2 v1.0.107
+   Compiling memchr v2.8.4
+   Compiling quote v1.0.47
+   Compiling serde_core v1.0.230
+   Compiling unicode-ident v1.0.27
+   Compiling crossbeam-utils v0.8.23
+   Compiling crossbeam-epoch v0.9.21
+   Compiling zmij v1.0.23
+   Compiling libc v0.2.192
+   Compiling tracing-core v0.1.37
+   Compiling regex-syntax v0.8.12
+   Compiling serde v1.0.230
+   Compiling crossbeam-deque v0.8.8
+   Compiling serde_json v1.0.157
+   Compiling rayon-core v1.13.0
+   Compiling log v0.4.35
+   Compiling pin-project-lite v0.2.19
+   Compiling once_cell v1.21.4
+   Compiling lazy_static v1.5.1
+   Compiling itoa v1.0.19
+   Compiling cfg-if v1.0.5
+   Compiling bit-vec v0.8.0
+   Compiling either v1.19.0
+   Compiling thread_local v1.1.10
+   Compiling sharded-slab v0.1.7
+   Compiling smallvec v1.16.7
+   Compiling httpdate v1.0.4
+   Compiling minijinja v3.1.0
+   Compiling nu-ansi-term v0.50.3
+   Compiling ascii v1.1.0
+   Compiling chunked_transfer v1.5.0
+   Compiling bit-set v0.8.0
+   Compiling tracing-log v0.2.0
+   Compiling tiny_http v0.12.0
+   Compiling aho-corasick v1.1.5
+   Compiling syn v3.0.10
+   Compiling sysinfo v0.40.5
+   Compiling memmap2 v0.9.12
+   Compiling rayon v1.12.0
+   Compiling regex-automata v0.4.19
+   Compiling tracing-serde v0.2.1
+   Compiling tracing-attributes v0.1.32
+   Compiling minijinja-contrib v3.1.0
+   Compiling tracing v0.1.45
+   Compiling matchers v0.2.0
+   Compiling fancy-regex v0.22.0
+   Compiling tracing-subscriber v0.3.24
+   Compiling quern v0.1.1 (/root/quern)
+    Finished `release` profile [optimized] target(s) in 16.60s
+     Running unittests src/main.rs (target/release/build/quern/f9bf772706f0fbd3/out/quern-f9bf772706f0fbd3)
+
+running 1 test
+test arch::gpt_oss::tests::logits_match_real_transformers_reference ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 201 filtered out; finished in 15.34s
+
+== Extracted token ids: 976,4853,19705,68347 ==
+== Step 2: installing torch + transformers (CPU, for scripts/reference_logits.py) ==
+WARNING: Running pip as the 'root' user can result in broken permissions and conflicting behaviour with the system package manager, possibly rendering your system unusable. It is recommended to use a virtual environment instead: https://pip.pypa.io/warnings/venv. Use the --root-user-action option if you know what you are doing and want to suppress this warning.
+== Step 3: computing real transformers reference logits (this loads ~84GB of f32 weights -- expect a while) ==
+Loading weights:   0%|          | 0/411 [00:00<?, ?it/s]Loading weights:   0%|          | 1/411 [00:00<02:46,  2.46it/s]Loading weights:   1%|          | 4/411 [00:01<01:38,  4.13it/s]Loading weights:   1%|▏         | 6/411 [00:01<01:12,  5.61it/s]Loading weights:   5%|▌         | 21/411 [00:03<00:50,  7.66it/s]Loading weights:   6%|▌         | 23/411 [00:03<00:53,  7.20it/s]Loading weights:  10%|▉         | 40/411 [00:05<00:46,  7.95it/s]Loading weights:  14%|█▍        | 57/411 [00:06<00:32, 10.93it/s]Loading weights:  18%|█▊        | 74/411 [00:07<00:28, 12.02it/s]Loading weights:  22%|██▏       | 91/411 [00:09<00:30, 10.43it/s]Loading weights:  30%|███       | 125/411 [00:11<00:22, 12.71it/s]Loading weights:  34%|███▍      | 140/411 [00:11<00:16, 16.00it/s]Loading weights:  35%|███▌      | 144/411 [00:12<00:17, 15.22it/s]Loading weights:  38%|███▊      | 157/411 [00:12<00:15, 16.03it/s]Loading weights:  39%|███▉      | 160/411 [00:14<00:23, 10.62it/s]Loading weights:  43%|████▎     | 176/411 [00:15<00:17, 13.08it/s]Loading weights:  47%|████▋     | 193/411 [00:16<00:19, 11.43it/s]Loading weights:  51%|█████     | 208/411 [00:17<00:13, 15.19it/s]Loading weights:  51%|█████▏    | 211/411 [00:18<00:17, 11.70it/s]Loading weights:  55%|█████▍    | 225/411 [00:18<00:10, 17.41it/s]Loading weights:  56%|█████▌    | 231/411 [00:19<00:13, 13.50it/s]Loading weights:  59%|█████▉    | 242/411 [00:19<00:09, 18.76it/s]Loading weights:  61%|██████    | 249/411 [00:21<00:17,  9.18it/s]Loading weights:  64%|██████▎   | 261/411 [00:22<00:17,  8.73it/s]Loading weights:  68%|██████▊   | 278/411 [00:23<00:10, 13.06it/s]Loading weights:  69%|██████▊   | 282/411 [00:23<00:09, 13.63it/s]Loading weights:  71%|███████▏  | 293/411 [00:23<00:07, 15.58it/s]Loading weights:  72%|███████▏  | 296/411 [00:24<00:09, 11.51it/s]Loading weights:  75%|███████▌  | 310/411 [00:25<00:06, 15.43it/s]Loading weights:  76%|███████▌  | 313/411 [00:26<00:10,  9.27it/s]Loading weights:  77%|███████▋  | 315/411 [00:26<00:09,  9.79it/s]Loading weights:  78%|███████▊  | 322/411 [00:26<00:06, 13.71it/s]Loading weights:  80%|████████  | 329/411 [00:28<00:09,  8.45it/s]Loading weights:  84%|████████▎ | 344/411 [00:28<00:04, 14.39it/s]Loading weights:  85%|████████▍ | 348/411 [00:29<00:05, 11.61it/s]Loading weights:  87%|████████▋ | 359/411 [00:29<00:02, 17.69it/s]Loading weights:  89%|████████▊ | 364/411 [00:31<00:06,  7.49it/s]Loading weights:  92%|█████████▏| 380/411 [00:31<00:02, 12.18it/s]Loading weights:  97%|█████████▋| 397/411 [00:31<00:00, 19.97it/s]Loading weights: 100%|██████████| 411/411 [00:31<00:00, 12.87it/s]
+(65613, 17.6498),
+(48704, 14.9755),
+(1, 13.3652),
+(672, 13.1481),
+(198, 13.1041),
+(3692, 12.7426),
+(1092, 12.7333),
+(3392, 12.3374),
+== Step 4: filling the real values into src/arch/gpt_oss.rs's test ==
+(65613, 17.6498),
+(48704, 14.9755),
+(1, 13.3652),
+(672, 13.1481),
+(198, 13.1041),
+(3692, 12.7426),
+(1092, 12.7333),
+(3392, 12.3374),
+== Step 5: rebuilding and verifying the filled-in test actually passes ==
+   Compiling quern v0.1.1 (/root/quern)
+    Finished `release` profile [optimized] target(s) in 4.30s
+   Compiling quern v0.1.1 (/root/quern)
+    Finished `release` profile [optimized] target(s) in 5.02s
+     Running unittests src/main.rs (target/release/build/quern/f9bf772706f0fbd3/out/quern-f9bf772706f0fbd3)
+
+running 1 test
+test arch::gpt_oss::tests::logits_match_real_transformers_reference ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 201 filtered out; finished in 15.62s
+
+== Step 6: saving the diff to bring home ==
+diff --git a/src/arch/gpt_oss.rs b/src/arch/gpt_oss.rs
+index 59b0643..1223231 100644
+--- a/src/arch/gpt_oss.rs
++++ b/src/arch/gpt_oss.rs
+@@ -1598,12 +1598,18 @@ mod tests {
+     /// checkpoint is actually fetched and the script run against it (see
+     /// issue #159's own established pattern for every other family).
+     #[test]
+-    #[ignore = "loads a full real model and needs reference_logits.py's real output filled in -- see this test's own doc comment"]
++    #[ignore = "loads a full real model -- run via `cargo test -- --ignored --test-threads=1`, see README's Testing section"]
+     fn logits_match_real_transformers_reference() {
+         let Some((model, bpe)) = load_real_model() else { return };
+         let toks: Vec<usize> = bpe.encode("The quick brown fox").into_iter().map(|t| t as usize).collect();
+         let mut cache = model.new_cache();
+         let logits = model.forward(&toks, 0, &mut cache);
+-        assert_eq!(logits.len(), model.cfg.vocab);
++
++        let reference: &[(usize, f32)] = &[(65613, 17.6498), (48704, 14.9755), (1, 13.3652), (672, 13.1481), (198, 13.1041), (3692, 12.7426), (1092, 12.7333), (3392, 12.3374),];
++        let argmax = (0..logits.len()).max_by(|&a, &b| logits[a].partial_cmp(&logits[b]).unwrap()).unwrap();
++        assert_eq!(argmax, reference[0].0, "argmax token id differs from the real reference implementation's");
++        for &(id, expected) in reference {
++            assert!((logits[id] - expected).abs() < 1e-2, "token {id}: quern={} reference={expected}", logits[id]);
++        }
+     }
+ }
+== RESULT_MARKER exit=0 ==

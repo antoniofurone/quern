@@ -1,0 +1,152 @@
+== 2026-12-29T17:25:49Z ==
+== Reference logits: ref=e0dc24a, model=unsloth/gpt-oss-20b-BF16 ==
+== free -h ==
+               total        used        free      shared  buff/cache   available
+Mem:           2.0Ti        58Gi        58Gi       191Mi       1.9Ti       1.9Ti
+Swap:             0B          0B          0B
+== Installing Rust (rustup, stable) ==
+rustc 1.101.0 (4fe83d837 2026-12-22)
+== Cloning e0dc24a ==
+e0dc24ac98486e16458571937b8b81eb318bdf55
+== Downloading unsloth/gpt-oss-20b-BF16 (~38GB) ==
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/config.json -> /root/models/gpt-oss-20b-BF16/config.json
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/tokenizer.json -> /root/models/gpt-oss-20b-BF16/tokenizer.json
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/tokenizer_config.json -> /root/models/gpt-oss-20b-BF16/tokenizer_config.json
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/chat_template.jinja -> /root/models/gpt-oss-20b-BF16/chat_template.jinja
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model.safetensors.index.json -> /root/models/gpt-oss-20b-BF16/model.safetensors.index.json
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00001-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00001-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00002-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00002-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00003-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00003-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00004-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00004-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00005-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00005-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00006-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00006-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00007-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00007-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00008-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00008-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00009-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00009-of-00009.safetensors
+fatto: modello pronto in /root/models/gpt-oss-20b-BF16
+== Step 1: extract quern's own token ids for 'The quick brown fox' ==
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded chunked_transfer v1.5.0
+  Downloaded crossbeam-utils v0.8.23
+  Downloaded bit-set v0.8.0
+  Downloaded lazy_static v1.5.1
+  Downloaded httpdate v1.0.4
+  Downloaded matchers v0.2.0
+  Downloaded cfg-if v1.0.5
+  Downloaded once_cell v1.21.4
+  Downloaded itoa v1.0.19
+  Downloaded thread_local v1.1.10
+  Downloaded tracing-serde v0.2.1
+  Downloaded bit-vec v0.8.0
+  Downloaded crossbeam-deque v0.8.8
+  Downloaded quote v1.0.47
+  Downloaded tracing-log v0.2.0
+  Downloaded nu-ansi-term v0.50.3
+  Downloaded tracing-attributes v0.1.32
+  Downloaded unicode-ident v1.0.27
+  Downloaded zmij v1.0.23
+  Downloaded ascii v1.1.0
+  Downloaded crossbeam-epoch v0.9.21
+  Downloaded either v1.19.0
+  Downloaded minijinja-contrib v3.1.0
+  Downloaded tiny_http v0.12.0
+  Downloaded tracing-core v0.1.37
+  Downloaded memmap2 v0.9.12
+  Downloaded pin-project-lite v0.2.19
+  Downloaded proc-macro2 v1.0.107
+  Downloaded rayon-core v1.13.0
+  Downloaded serde_core v1.0.230
+  Downloaded sharded-slab v0.1.7
+  Downloaded smallvec v1.16.7
+  Downloaded log v0.4.35
+  Downloaded serde v1.0.230
+  Downloaded tracing v0.1.45
+  Downloaded memchr v2.8.4
+  Downloaded serde_json v1.0.157
+  Downloaded aho-corasick v1.1.5
+  Downloaded tracing-subscriber v0.3.24
+  Downloaded rayon v1.12.0
+  Downloaded minijinja v3.1.0
+  Downloaded syn v3.0.10
+  Downloaded sysinfo v0.40.5
+  Downloaded fancy-regex v0.22.0
+  Downloaded regex-syntax v0.8.12
+  Downloaded regex-automata v0.4.19
+  Downloaded libc v0.2.192
+   Compiling proc-macro2 v1.0.107
+   Compiling memchr v2.8.4
+   Compiling unicode-ident v1.0.27
+   Compiling crossbeam-utils v0.8.23
+   Compiling quote v1.0.47
+   Compiling serde_core v1.0.230
+   Compiling crossbeam-epoch v0.9.21
+   Compiling tracing-core v0.1.37
+   Compiling libc v0.2.192
+   Compiling serde v1.0.230
+   Compiling regex-syntax v0.8.12
+   Compiling crossbeam-deque v0.8.8
+   Compiling zmij v1.0.23
+   Compiling log v0.4.35
+   Compiling serde_json v1.0.157
+   Compiling rayon-core v1.13.0
+   Compiling itoa v1.0.19
+   Compiling cfg-if v1.0.5
+   Compiling lazy_static v1.5.1
+   Compiling bit-vec v0.8.0
+   Compiling pin-project-lite v0.2.19
+   Compiling once_cell v1.21.4
+   Compiling thread_local v1.1.10
+   Compiling sharded-slab v0.1.7
+   Compiling chunked_transfer v1.5.0
+   Compiling either v1.19.0
+   Compiling nu-ansi-term v0.50.3
+   Compiling httpdate v1.0.4
+   Compiling minijinja v3.1.0
+   Compiling smallvec v1.16.7
+   Compiling ascii v1.1.0
+   Compiling bit-set v0.8.0
+   Compiling tracing-log v0.2.0
+   Compiling tiny_http v0.12.0
+   Compiling aho-corasick v1.1.5
+   Compiling syn v3.0.10
+   Compiling memmap2 v0.9.12
+   Compiling sysinfo v0.40.5
+   Compiling rayon v1.12.0
+   Compiling regex-automata v0.4.19
+   Compiling tracing-serde v0.2.1
+   Compiling minijinja-contrib v3.1.0
+   Compiling tracing-attributes v0.1.32
+   Compiling tracing v0.1.45
+   Compiling matchers v0.2.0
+   Compiling fancy-regex v0.22.0
+   Compiling tracing-subscriber v0.3.24
+   Compiling quern v0.1.1 (/root/quern)
+    Finished `release` profile [optimized] target(s) in 13.83s
+     Running unittests src/main.rs (target/release/build/quern/f9bf772706f0fbd3/out/quern-f9bf772706f0fbd3)
+
+running 6 tests
+test arch::gemma::tests::logits_match_real_transformers_reference ... skipping: models/gemma-2b not present (gated model, needs a Hugging Face token)
+ok
+test arch::gpt_oss::tests::logits_match_real_transformers_reference ... skipping: models/gpt-oss-20b-BF16 not present
+ok
+test arch::llama::tests::logits_match_real_transformers_reference ... skipping: models/Llama-3.2-1B not present (gated model, needs a Hugging Face token)
+ok
+test arch::model::tests::logits_match_real_transformers_reference ... 
+thread 'arch::model::tests::logits_match_real_transformers_reference' (2122) panicked at src/arch/model.rs:341:77:
+called `Result::unwrap()` on an `Err` value: "models/distilgpt2/config.json: No such file or directory (os error 2)"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+test arch::qwen2::tests::logits_match_real_transformers_reference ... skipping: models/Qwen2.5-0.5B not present
+ok
+test arch::qwen3::tests::logits_match_real_transformers_reference ... skipping: models/Qwen3-0.6B not present
+ok
+
+failures:
+
+failures:
+    arch::model::tests::logits_match_real_transformers_reference
+
+test result: FAILED. 5 passed; 1 failed; 0 ignored; 0 measured; 196 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--bin quern`
