@@ -691,13 +691,17 @@ impl GptOssModel {
     /// reasoning as `qwen3.rs`'s own (concurrent requests get real OS
     /// thread parallelism without batching; concatenating them onto one
     /// coordinator thread takes that away unless this loop asks for it
-    /// back explicitly). Doesn't replicate `qwen3.rs`'s own fine-grained
-    /// per-category (embed/attn/router/experts/lm_head) cache-miss and
-    /// timing breakdown -- that was accumulated over several follow-up
-    /// profiling issues (#103, #107) specific to diagnosing *that*
-    /// model's own measured bottlenecks, not a correctness requirement
-    /// for this method; a plain aggregate `forward_batch breakdown` line
-    /// is enough here unless a real profiling need for more shows up.
+    /// back explicitly). Now carries the same fine-grained per-category
+    /// (embed/attn/mlp_norm/router/experts/lm_head) cache-miss and
+    /// timing breakdown `qwen3.rs`'s own `forward_batch` has (issues
+    /// #103/#107) -- added once real RunPod numbers (still ~150-200x
+    /// off llama.cpp's own published decode speed even after the
+    /// batched-MoE-dispatch and cache-bypass fixes, issue #134's own
+    /// follow-up work) made "where does the time actually go" a real
+    /// question worth measuring instead of guessing at. One category
+    /// fewer than `qwen3.rs`'s own breakdown: no `Mlp::Dense` branch to
+    /// consider (every gpt-oss layer is MoE) and no QK-Norm category
+    /// (gpt-oss has none).
     pub fn forward_batch(&self, items: &mut [BatchItem]) -> Vec<Vec<f32>> {
         let d = self.cfg.d;
         let heads = self.cfg.heads;
@@ -714,7 +718,19 @@ impl GptOssModel {
             total_tn += tn;
         }
 
+        // Per-category cache-miss deltas (same "snapshot the cumulative
+        // process-wide counters immediately before and after a narrow
+        // region that only touches that category's own tensors" trick
+        // as `qwen3.rs`'s own `cache_snapshot` -- see its doc comment).
+        let cache_snapshot = |matmul: &gpu::Matmul, tensors: &ModelWeights| -> (u64, u64, u64, u64) {
+            let (gm, gb) = matmul.gpu_cache_stats().map(|(_, m, b)| (m, b)).unwrap_or((0, 0));
+            let (rm, rb) = tensors.ram_cache_stats().map(|(_, m, b)| (m, b)).unwrap_or((0, 0));
+            (gm, gb, rm, rb)
+        };
+
         let fwd_start = Instant::now();
+        let embed_start = Instant::now();
+        let (embed_gm0, embed_gb0, embed_rm0, embed_rb0) = cache_snapshot(&self.matmul, &self.tensors);
         let mut x = vec![0f32; total_tn * d];
         for (item, &off) in items.iter().zip(&offsets) {
             for (i, &tok) in item.new_toks.iter().enumerate() {
@@ -722,8 +738,25 @@ impl GptOssModel {
                 x[(off + i) * d..(off + i + 1) * d].copy_from_slice(&row);
             }
         }
+        let embed_ms = embed_start.elapsed().as_secs_f64() * 1000.0;
+        let (embed_gm1, embed_gb1, embed_rm1, embed_rb1) = cache_snapshot(&self.matmul, &self.tensors);
+        let embed_gpu_miss = embed_gm1 - embed_gm0;
+        let embed_gpu_miss_bytes = embed_gb1 - embed_gb0;
+        let embed_ram_miss = embed_rm1 - embed_rm0;
+        let embed_ram_miss_bytes = embed_rb1 - embed_rb0;
+
+        let mut attn_ms = 0.0f64;
+        let mut mlp_norm_ms = 0.0f64;
+        let mut router_ms = 0.0f64;
+        let mut experts_ms = 0.0f64;
+        let (mut attn_gpu_miss, mut attn_gpu_miss_bytes, mut attn_ram_miss, mut attn_ram_miss_bytes) = (0u64, 0u64, 0u64, 0u64);
+        let (mut mlp_norm_gpu_miss, mut mlp_norm_gpu_miss_bytes, mut mlp_norm_ram_miss, mut mlp_norm_ram_miss_bytes) = (0u64, 0u64, 0u64, 0u64);
+        let (mut router_gpu_miss, mut router_gpu_miss_bytes, mut router_ram_miss, mut router_ram_miss_bytes) = (0u64, 0u64, 0u64, 0u64);
+        let (mut experts_gpu_miss, mut experts_gpu_miss_bytes, mut experts_ram_miss, mut experts_ram_miss_bytes) = (0u64, 0u64, 0u64, 0u64);
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
+            let attn_start = Instant::now();
+            let (attn_gm0, attn_gb0, attn_rm0, attn_rb0) = cache_snapshot(&self.matmul, &self.tensors);
             // Attention block (pre-norm + residual). Norm and q/k/v/bias
             // run once, over every item's rows concatenated -- see this
             // method's doc comment.
@@ -780,6 +813,12 @@ impl GptOssModel {
             let mut proj = self.matmul.matmul_wt_cached_bf16_or_f32(&att, &layer.o_w, &|| self.tensor_int8_quantized(&layer.o_w), &|| self.tensor_bf16_bits(&layer.o_w), &|| self.tensor(&layer.o_w), total_tn, q_dim, d);
             add_bias(&mut proj, &self.tensor(&layer.o_b), total_tn, d);
             add_in_place(&mut x, &proj);
+            attn_ms += attn_start.elapsed().as_secs_f64() * 1000.0;
+            let (attn_gm1, attn_gb1, attn_rm1, attn_rb1) = cache_snapshot(&self.matmul, &self.tensors);
+            attn_gpu_miss += attn_gm1 - attn_gm0;
+            attn_gpu_miss_bytes += attn_gb1 - attn_gb0;
+            attn_ram_miss += attn_rm1 - attn_rm0;
+            attn_ram_miss_bytes += attn_rb1 - attn_rb0;
 
             // MLP block (pre-norm + residual): router, then every
             // token's own top-k experts. `total_tn == 1` (a lone decode
@@ -792,9 +831,29 @@ impl GptOssModel {
             // expert is already issue #99's own territory -- concatenating
             // items helps that grouping too, more tokens in one batch
             // means more chances several of them share an expert.
+            let mlp_norm_start = Instant::now();
+            let (mlp_norm_gm0, mlp_norm_gb0, mlp_norm_rm0, mlp_norm_rb0) = cache_snapshot(&self.matmul, &self.tensors);
             let h = self.matmul.rmsnorm(&x, total_tn, d, &self.tensor(&layer.ln2_w), self.cfg.eps, false);
+            mlp_norm_ms += mlp_norm_start.elapsed().as_secs_f64() * 1000.0;
+            let (mlp_norm_gm1, mlp_norm_gb1, mlp_norm_rm1, mlp_norm_rb1) = cache_snapshot(&self.matmul, &self.tensors);
+            mlp_norm_gpu_miss += mlp_norm_gm1 - mlp_norm_gm0;
+            mlp_norm_gpu_miss_bytes += mlp_norm_gb1 - mlp_norm_gb0;
+            mlp_norm_ram_miss += mlp_norm_rm1 - mlp_norm_rm0;
+            mlp_norm_ram_miss_bytes += mlp_norm_rb1 - mlp_norm_rb0;
+
+            let router_start = Instant::now();
+            let (router_gm0, router_gb0, router_rm0, router_rb0) = cache_snapshot(&self.matmul, &self.tensors);
             let mut router_logits = self.matmul.matmul_wt_cached_bf16_or_f32(&h, &layer.router_w, &|| self.tensor_int8_quantized(&layer.router_w), &|| self.tensor_bf16_bits(&layer.router_w), &|| self.tensor(&layer.router_w), total_tn, d, self.cfg.num_local_experts);
             add_bias(&mut router_logits, &self.tensor(&layer.router_b), total_tn, self.cfg.num_local_experts);
+            router_ms += router_start.elapsed().as_secs_f64() * 1000.0;
+            let (router_gm1, router_gb1, router_rm1, router_rb1) = cache_snapshot(&self.matmul, &self.tensors);
+            router_gpu_miss += router_gm1 - router_gm0;
+            router_gpu_miss_bytes += router_gb1 - router_gb0;
+            router_ram_miss += router_rm1 - router_rm0;
+            router_ram_miss_bytes += router_rb1 - router_rb0;
+
+            let experts_start = Instant::now();
+            let (experts_gm0, experts_gb0, experts_rm0, experts_rb0) = cache_snapshot(&self.matmul, &self.tensors);
             let moe_out = if total_tn == 1 {
                 match self.moe_single_token_batched_gpu(layer_idx, &h, &router_logits, layer) {
                     Some(out) => out,
@@ -803,9 +862,17 @@ impl GptOssModel {
             } else {
                 moe_dispatch_grouped_by_expert(&h, total_tn, d, &router_logits, self.cfg.num_local_experts, self.cfg.num_experts_per_tok, true, |expert_idx, gathered, rows| self.expert_mlp(layer_idx, expert_idx, gathered, rows, layer))
             };
+            experts_ms += experts_start.elapsed().as_secs_f64() * 1000.0;
+            let (experts_gm1, experts_gb1, experts_rm1, experts_rb1) = cache_snapshot(&self.matmul, &self.tensors);
+            experts_gpu_miss += experts_gm1 - experts_gm0;
+            experts_gpu_miss_bytes += experts_gb1 - experts_gb0;
+            experts_ram_miss += experts_rm1 - experts_rm0;
+            experts_ram_miss_bytes += experts_rb1 - experts_rb0;
             add_in_place(&mut x, &moe_out);
         }
 
+        let lm_head_start = Instant::now();
+        let (lm_head_gm0, lm_head_gb0, lm_head_rm0, lm_head_rb0) = cache_snapshot(&self.matmul, &self.tensors);
         let x = self.matmul.rmsnorm(&x, total_tn, d, &self.tensor("model.norm.weight"), self.cfg.eps, false);
 
         // Only each item's *last* row ever needs its logits (same
@@ -827,8 +894,33 @@ impl GptOssModel {
             d,
             self.cfg.vocab,
         );
+        let lm_head_ms = lm_head_start.elapsed().as_secs_f64() * 1000.0;
+        let (lm_head_gm1, lm_head_gb1, lm_head_rm1, lm_head_rb1) = cache_snapshot(&self.matmul, &self.tensors);
+        let lm_head_gpu_miss = lm_head_gm1 - lm_head_gm0;
+        let lm_head_gpu_miss_bytes = lm_head_gb1 - lm_head_gb0;
+        let lm_head_ram_miss = lm_head_rm1 - lm_head_rm0;
+        let lm_head_ram_miss_bytes = lm_head_rb1 - lm_head_rb0;
+
         let fwd_ms = fwd_start.elapsed().as_secs_f64() * 1000.0;
-        tracing::debug!(total_tn, batch_items = items.len(), fwd_ms, "gpt-oss forward_batch breakdown");
+        let (gh, gm, gb) = self.matmul.gpu_cache_stats().unwrap_or((0, 0, 0));
+        let (rh, rm, rb) = self.tensors.ram_cache_stats().unwrap_or((0, 0, 0));
+        let (upload_ns, gemm_ns, dtoh_ns, convert_ns) = self.matmul.gpu_timing_stats().unwrap_or((0, 0, 0, 0));
+        let (decode_ns, lock_ns) = self.tensors.ram_timing_stats().unwrap_or((0, 0));
+        tracing::debug!(
+            total_tn, batch_items = items.len(), fwd_ms,
+            embed_ms, attn_ms, mlp_norm_ms, router_ms, experts_ms, lm_head_ms,
+            gpu_cache_hits = gh, gpu_cache_misses = gm, gpu_cache_miss_bytes = gb,
+            ram_cache_hits = rh, ram_cache_misses = rm, ram_cache_miss_bytes = rb,
+            gpu_upload_ns = upload_ns, gpu_gemm_ns = gemm_ns, gpu_dtoh_ns = dtoh_ns, gpu_convert_ns = convert_ns,
+            ram_decode_ns = decode_ns, ram_lock_ns = lock_ns,
+            embed_gpu_miss, embed_gpu_miss_bytes, embed_ram_miss, embed_ram_miss_bytes,
+            attn_gpu_miss, attn_gpu_miss_bytes, attn_ram_miss, attn_ram_miss_bytes,
+            mlp_norm_gpu_miss, mlp_norm_gpu_miss_bytes, mlp_norm_ram_miss, mlp_norm_ram_miss_bytes,
+            router_gpu_miss, router_gpu_miss_bytes, router_ram_miss, router_ram_miss_bytes,
+            experts_gpu_miss, experts_gpu_miss_bytes, experts_ram_miss, experts_ram_miss_bytes,
+            lm_head_gpu_miss, lm_head_gpu_miss_bytes, lm_head_ram_miss, lm_head_ram_miss_bytes,
+            "gpt-oss forward_batch breakdown"
+        );
 
         logits.chunks(self.cfg.vocab).map(<[f32]>::to_vec).collect()
     }

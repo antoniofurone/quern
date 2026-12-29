@@ -278,13 +278,85 @@ Two real bugs were caught and fixed by this run, neither gpt-oss-specific:
 test still needs its reference logits filled in from a real
 `transformers` run (issue #159's established pattern) — not yet done.
 Real MXFP4 decode of the official (non-mirror) checkpoint remains a
-separate, not-yet-opened follow-up. **Performance**: both the CPU and
-`--gpu` runs decoded at the same ~0.08 tok/s, and `--gpu`'s own GPU
-utilization stayed at 12–15% throughout — strong evidence the bottleneck
-isn't the GPU matmuls at all, but `GptOssModel::expert_mlp`'s per-call,
-single-threaded CPU transpose of each touched (layer, expert) pair's
-fused weight slice (up to ~66MB for `gate_up_proj`, ~33MB for
-`down_proj`) before it ever reaches `matmul_wt_cached_bf16_or_f32`. This
-was always documented as a v1 tradeoff (see "MoE" above), not a
-correctness bug — performance work on it is tracked directly in issue
-#134, not deferred to a follow-up.
+separate, not-yet-opened follow-up.
+
+## Performance: still far short of the real target, work ongoing in #134
+
+The initial v1 above decoded at ~0.08 tok/s on both CPU and `--gpu`
+(RTX 4090), with `--gpu`'s own GPU utilization stuck at 12–15% — clear
+evidence the GPU matmuls themselves weren't the bottleneck. The real
+targets this work is measured against are published third-party
+numbers, not just this project's own before/after deltas: llama.cpp
+decodes gpt-oss-20b (native MXFP4) at **~222–225 tok/s on an RTX 4090**,
+and vLLM reaches **~310 tok/s/user on an H100**. Four root-cause fixes
+have landed on top of the v1 above, each verified on real RunPod
+hardware (same branch, same `unsloth/gpt-oss-20b-BF16` checkpoint,
+`"The capital of France is"` / 16 tokens / seed 42 / temp 0 unless noted):
+
+1. **Parallel CPU transpose** (`rayon`, `transpose_expert_slice`): the
+   CPU-only path's per-expert transpose was single-threaded; parallelizing
+   it took CPU decode from 0.08 → 0.19 tok/s on a 128-core RTX 4090 pod.
+2. **GPU weight cache was f32-only for MoE experts.** `--gpu` was
+   *slower* than CPU after fix 1 (0.12 tok/s) despite low GPU
+   utilization — root cause: expert weight slices were cached only as
+   f32 (never bf16), so with up to 768 distinct (layer, expert) pairs
+   possible and a cache budget well under the full f32 corpus, the cache
+   thrashed continuously for the whole generation. Added a bf16 cache
+   path for expert slices (halves the per-entry footprint).
+3. **Batched MoE GPU dispatch** (`moe_single_token_batched_gpu`,
+   mirroring Qwen3's own issue #101 pattern): single-token decode was
+   issuing one cuBLAS call per selected expert (up to 8 per layer per
+   step) instead of one batched call for all of them. On RTX 4090: GPU
+   decode 0.12 → 0.37 tok/s (3×).
+4. **Two dispatch bugs, found by reading the code, not just applying
+   suggested fixes blindly**: (a) the top-level GPU cache dispatcher
+   (`matmul_wt_cached_bf16_or_f32` and its batched sibling, `gpu.rs`)
+   called the caller's closure that decides *whether* a tensor has a
+   BF16 form **unconditionally on every call, even cache hits** — cheap
+   for every other family (a zero-copy view) but a real ~47.5MiB CPU
+   transpose for gpt-oss's fused expert tensors, paid every single
+   decode step regardless of cache warmth; fixed with a cache-peek that
+   skips the closure entirely on a hit. (b) gpt-oss's fused expert
+   tensors are stored on disk already in the layout `ops::matmul` (not
+   `ops::matmul_wt`) expects — the CPU-only path was transposing them
+   anyway, with no cache to amortize that cost against; fixed with a
+   CPU-only fast path that skips the transpose. Combined result on an
+   H100 80GB pod: GPU decode 0.37 → **1.52 tok/s** (another ~4×); same
+   code on a 24GB RTX 4090 pod: **1.16 tok/s**.
+
+**VRAM-capacity hypothesis tested and refuted as the dominant cause**:
+some RunPod RTX 4090 pods have only 24GB VRAM against this model's
+~40GB BF16 footprint, raising the question of whether cache eviction
+from insufficient VRAM — not the dispatch bugs above — was the real
+limit. Tested directly: fix 4's code on an 80GB H100 (the full model
+fits with room to spare) gave only ~1.3× over the same code on a 24GB
+RTX 4090 (1.52 vs. 1.16 tok/s) — far short of the 5–10×+ a
+VRAM-shortage-dominant explanation would predict. This confirms the
+dispatch bugs, not VRAM capacity, were the dominant cause; VRAM capacity
+still matters at the margin but isn't the main story.
+
+**Where this leaves things**: even after all four fixes, decode is
+still roughly 150–200× off llama.cpp's real RTX 4090 number — a gap this
+large won't close from a handful of targeted bug fixes alone (llama.cpp
+also benefits from native 4-bit MXFP4 weights, far less data to move,
+and dedicated batched-MoE CUDA kernels). Per-category profiling
+instrumentation (embed/attn/mlp_norm/router/experts/lm_head cache-miss
+and timing breakdown, mirroring Qwen3's own issues #103/#107 pattern)
+has been added to `forward_batch`'s `tracing::debug!` output so the next
+round of optimization is chosen from real measured data on where decode
+time actually goes, rather than further guessing — not yet run on real
+hardware. Also worth noting: quern's realistic deployment target
+includes plain **16GB, GPU-less machines**, so CPU-only throughput
+matters as much as `--gpu` throughput going forward, not just as a
+fallback path.
+
+None of the four fixes above apply to any other family today — checked
+explicitly both directions. Qwen3 (the only other MoE family) stores
+each expert as its own individually-named tensor, never fused/transposed,
+so its own weight-access closures are always cheap zero-copy views;
+neither bug's precondition exists there. The *pattern* each fix
+addresses (a cache dispatcher assuming a closure is free regardless of
+hit/miss; an unnecessary transpose for a layout a plain matmul already
+supports) is documented in the relevant code (`peek_bf16`'s doc comment
+in `gpu.rs`) for the next family that might share gpt-oss's fused-tensor
+layout.
