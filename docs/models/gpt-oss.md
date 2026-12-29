@@ -77,7 +77,7 @@ flowchart TD
         C5 --> C6(("x += attn_out (residual)"))
         C6 --> C7["RMSNorm(x) [post_attention_layernorm]"]
         C7 --> C8["router: h · router.weight^T + router.bias<br/>-> top-k (ops::moe_topk, norm_topk_prob=true)"]
-        C8 --> C9["each selected expert's own clamped-SwiGLU MLP<br/>(fused, un-transposed gate_up_proj/down_proj<br/>tensors, sliced + transposed per expert on demand),<br/>weighted-summed by router probability"]
+        C8 --> C9["each selected expert's own clamped-SwiGLU MLP<br/>(fused, un-transposed gate_up_proj/down_proj<br/>tensors, sliced per expert on demand -- CPU decodes<br/>BF16 to f32 inline during the matmul itself, never<br/>materializing a separate buffer), weighted-summed<br/>by router probability"]
         C9 --> C10(("x += mlp_out (residual)"))
     end
 
@@ -489,3 +489,89 @@ always-on like this module's other timing counters) classifier that
 tells the three apart, logged as three new cumulative fields on the
 existing `forward_batch` debug line. Measuring with it is the next
 profiling pass, not yet run on real hardware as of this writing.
+
+## Round 5: GPU miss classified, a CPU cache tried and reverted, then a direct BF16 kernel (the real CPU win)
+
+**The round-4 "open question" answered.** `MoeKeyDiag` ran for real on
+an RTX 4090: of the GPU cache's classified misses, `cross_layout` was
+already **0%** (round 3's layout-unification fix already shares one key
+between prefill and decode, as designed), and **84.1%** were genuine
+`eviction` -- confirming the 73.7% hit rate's shortfall is a real
+VRAM-budget question, not a dispatch-overhead one, same conclusion
+round 4 already reached by a different path. Locality was also measured
+directly: 46.1% of each decode step's expert picks were also picked by
+that same layer's immediately preceding step, across 415 distinct
+`(layer, expert)` pairs touched (of 768 possible). A trace-based replay
+of the exact same access sequence under LRU vs. LFU, same budget, found
+LFU ahead by only ~1 percentage point (61.5% vs. 60.5%) -- real
+locality, but not strong enough for a smarter eviction policy alone to
+be worth implementing; the eviction rate stays dominated by budget size
+against the MoE corpus, not by LRU being a poor policy choice here.
+
+**A CPU-side bounded cache of decoded expert rows was tried, and
+reverted.** The CPU-only path's per-call BF16->f32 decode (next
+paragraph covers its replacement) looked like an obvious target for a
+`BoundedCache<String, Arc<Vec<f32>>>` keyed per `(layer, expert,
+gate_up|down)`, with the RAM budget explicitly partitioned between it
+and the existing attention/lm_head decode cache. It measured a real
+62-81% hit rate depending on the run -- and was still a net *regression*
+on a same-pod A/B test (the only trustworthy kind, per the cross-pod
+variance problem noted throughout this file): minor page faults went
+from 0/step (no cache) to hundreds of thousands to millions/step (cache
+warm), from the allocator/mmap churn of keeping hundreds of large
+(63.3MiB/31.6MiB) `f32` buffers alive simultaneously instead of freeing
+each immediately after use -- an overhead that ate into, and on these
+short runs roughly canceled out, the benefit of the hits themselves.
+Worse, prefill (where every expert touch is by definition a first-ever
+cold miss, with no hits to offset the cache's own fill-in cost) got
+**3x slower** (1.15-1.16 -> 0.38-0.39 tok/s). Reverted in full,
+including the RAM-budget partition it introduced.
+
+**A direct BF16 matmul kernel instead -- no buffer, no cache, and a
+real win.** The actual problem the cache was trying to amortize wasn't
+decode happening *at all*, it was decoding into a full `f32` buffer
+*at all* -- so remove that buffer instead of caching it.
+`ops::matmul_bf16_native` (with its own `axpy_bf16`, mirroring
+`axpy`'s existing AVX2/NEON/scalar SIMD dispatch) decodes each BF16
+element to `f32` only as its own SIMD lanes consume it, one row at a
+time, during the same accumulation loop `ops::matmul` already runs --
+never materializing a separate decoded buffer, cached or not. Since
+BF16->f32 widening is exact and both walk the same `k` values into the
+same FMA chain, the two are provably bit-identical (unit-tested across
+SIMD-lane-boundary dimensions, both in row count and column count).
+Same-pod A/B on an H100 (CPU-only both sides, `--threads 4`,
+`--max-ram-pct 50`, run order before/after/after/before to control for
+page-cache warmup bias):
+
+| run | decode tok/s | prefill tok/s | peak RSS |
+| --- | --- | --- | --- |
+| before_1 | 0.47 | 0.82 | 48.19 GB |
+| after_1 | **2.82** | **2.90** | 48.19 GB |
+| after_2 | **2.13** | **2.74** | 48.19 GB |
+| before_2 | 0.56 | 0.97 | 48.19 GB |
+
+Decode **~4.3-6x faster**, prefill **~2.8-3.5x faster** -- beyond the
+~2.5x ceiling a simpler "just remove the conversion time" estimate
+predicted, plausibly because the fused kernel also reads half the bytes
+from memory (BF16, not a separate f32 copy) per element, not just one
+fewer pass over them. Peak RSS **unchanged** across all four runs
+(confirms no buffer is being materialized at all, the a cleaner signal
+than the reverted cache's own inflated RSS), and all four runs'
+generated text matched byte-for-byte. Not propagated to Qwen3: its
+experts are per-expert *named* tensors, not gpt-oss's fused layout, so
+they already go through the existing whole-tensor RAM decode cache
+(decoded once, not every call) -- the problem this kernel solves for
+gpt-oss a different way (never materializing at all) doesn't exist
+there.
+
+**Where CPU decode stands now**: ~2.1-2.8 tok/s on CPU, up from the
+original v1's 0.08 tok/s (~30x across this file's whole session) --
+`experts` is still the dominant cost (~60-65% of per-token time, now
+almost entirely the matmul's own FMA work rather than conversion
+overhead), with attention/`lm_head`/the rest making up the remaining
+~150ms/step. Still nowhere near llama.cpp's native-MXFP4 numbers (see
+above), and CPU-vs-GPU throughput is no longer as lopsided as the
+round-4 numbers suggested (GPU `experts` time is still dominated by
+`upload` for cache misses, per the eviction-rate finding above) -- the
+next profiling pass goes back to the GPU side with that in mind, not a
+CPU-only story anymore.
