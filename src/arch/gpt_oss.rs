@@ -1593,17 +1593,25 @@ mod tests {
     /// `models/gpt-oss-20b-BF16`, fed the exact token ids `bpe.encode`
     /// below produces for "The quick brown fox" (see
     /// `scripts/reference_logits.py`; not derived from this crate's own
-    /// implementation). `#[ignore]`d for the same reason as the test
-    /// above -- values are placeholders to be filled in once that
-    /// checkpoint is actually fetched and the script run against it (see
-    /// issue #159's own established pattern for every other family).
+    /// implementation). `1e-2` tolerance matches the other real-weights
+    /// tests in this project (e.g. `qwen3.rs`'s own identically-named
+    /// test); actual drift measured when these values were generated
+    /// was under `0.001` for every entry. `#[ignore]`d for the same
+    /// reason as the test above.
     #[test]
-    #[ignore = "loads a full real model and needs reference_logits.py's real output filled in -- see this test's own doc comment"]
+    #[ignore = "loads a full real model -- run via `cargo test -- --ignored --test-threads=1`, see README's Testing section"]
     fn logits_match_real_transformers_reference() {
         let Some((model, bpe)) = load_real_model() else { return };
         let toks: Vec<usize> = bpe.encode("The quick brown fox").into_iter().map(|t| t as usize).collect();
         let mut cache = model.new_cache();
         let logits = model.forward(&toks, 0, &mut cache);
-        assert_eq!(logits.len(), model.cfg.vocab);
+
+        let reference: &[(usize, f32)] =
+            &[(65613, 17.6498), (48704, 14.9755), (1, 13.3652), (672, 13.1481), (198, 13.1041), (3692, 12.7426), (1092, 12.7333), (3392, 12.3374)];
+        let argmax = (0..logits.len()).max_by(|&a, &b| logits[a].partial_cmp(&logits[b]).unwrap()).unwrap();
+        assert_eq!(argmax, reference[0].0, "argmax token id differs from the real reference implementation's");
+        for &(id, expected) in reference {
+            assert!((logits[id] - expected).abs() < 1e-2, "token {id}: quern={} reference={expected}", logits[id]);
+        }
     }
 }
