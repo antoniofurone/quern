@@ -339,16 +339,10 @@ still matters at the margin but isn't the main story.
 still roughly 150–200× off llama.cpp's real RTX 4090 number — a gap this
 large won't close from a handful of targeted bug fixes alone (llama.cpp
 also benefits from native 4-bit MXFP4 weights, far less data to move,
-and dedicated batched-MoE CUDA kernels). Per-category profiling
-instrumentation (embed/attn/mlp_norm/router/experts/lm_head cache-miss
-and timing breakdown, mirroring Qwen3's own issues #103/#107 pattern)
-has been added to `forward_batch`'s `tracing::debug!` output so the next
-round of optimization is chosen from real measured data on where decode
-time actually goes, rather than further guessing — not yet run on real
-hardware. Also worth noting: quern's realistic deployment target
-includes plain **16GB, GPU-less machines**, so CPU-only throughput
-matters as much as `--gpu` throughput going forward, not just as a
-fallback path.
+and dedicated batched-MoE CUDA kernels). Also worth noting: quern's
+realistic deployment target includes plain **16GB, GPU-less machines**,
+so CPU-only throughput matters as much as `--gpu` throughput going
+forward, not just as a fallback path.
 
 None of the four fixes above apply to any other family today — checked
 explicitly both directions. Qwen3 (the only other MoE family) stores
@@ -360,3 +354,69 @@ hit/miss; an unnecessary transpose for a layout a plain matmul already
 supports) is documented in the relevant code (`peek_bf16`'s doc comment
 in `gpu.rs`) for the next family that might share gpt-oss's fused-tensor
 layout.
+
+## Per-category profiling, round 1 (2026-12-29, RTX 4090 24GB / 251GB host)
+
+Per-category profiling instrumentation (embed/attn/mlp_norm/router/
+experts/lm_head cache-miss and timing breakdown, mirroring Qwen3's own
+issues #103/#107 pattern, plus a new `prep_ns` GPU timer -- see below)
+was added to `forward_batch`'s `tracing::debug!` output and run for real
+(`cloud/runpod/run_gpt_oss_profile_single_token_decode_qualification.sh`,
+20 decode tokens, same pod for both CPU and `--gpu`, deterministic
+prompt/seed/temp). Two genuinely new findings, independent of the four
+fixes above:
+
+**Finding 1: the CPU path's RAM decode cache was thrashing at a
+confirmed 0% hit rate.** `experts` still dominates CPU decode time
+(57.8% of the 0.12 tok/s run) and, as already documented above,
+intentionally bypasses this cache by design -- but `attn`/`lm_head`
+(19.7%/22.4%) should *not* have, since the same weights repeat
+identically on every decode step. They did anyway: every single
+attention/router/norm/`lm_head` tensor access across the whole
+generation was a cache miss (`ram_cache_stats` showed 0 hits, 5966+
+misses). Root cause, read directly from the run's own trace: the pod's
+*cgroup* RAM limit was only 7.58GB (`cgroup_available_mb` in the log),
+far below its 251GB host total -- an unpredictable-per-pod RunPod trait
+this project has already hit once before (`qwen3_moe_check.sh`'s own
+comment). `--max-ram-pct`'s default (50%) therefore produced a **3.79GB**
+decode-cache budget, smaller than one single forward pass's own combined
+attention (~2.55GB across 24 layers) + `lm_head.weight` (~2.32GB, always
+its own separate tensor here) working set of ~4.9GB -- guaranteeing the
+cache fully evicts and refills every step. `hw::warn_if_ram_budget_thrashes`
+already exists for exactly this scenario, but stayed silent: its
+working-set estimate counted attention only, never `lm_head` (true of
+`qwen3.rs`'s own estimate too -- fixed in both, see `hw::lm_head_f32_bytes`).
+Fixing the warning's accuracy doesn't by itself fix the thrashing (that
+still needs either a pod with a less restrictive cgroup limit, or a
+higher `--max-ram-pct`, weighed against how much RAM the rest of the
+process -- buffers, mmap'd pages, the OS -- genuinely needs, not a blanket
+"raise it to 100%" rule); the warning now at least fires accurately so
+this isn't silently invisible again.
+
+**Finding 2: a `--gpu` decode's own measured GPU timers
+(`upload_ns`/`gemm_ns`/`dtoh_ns`/`convert_ns`) only accounted for a
+fraction of `experts_ms`'s own wall-clock time.** On this same RTX 4090
+run, steady-state `experts_ms` averaged ~2187ms/step, but the four GPU
+timers summed to only ~455ms/step (~21%) -- leaving ~79% of that
+category's own measured time with no attributed cause at all. The
+likely explanation, confirmed by reading the code rather than assumed:
+`try_matmul_wt_batched_cached_bf16_or_f32`'s per-index loop calls the
+caller's `bf16_w_batch[i]()` closure directly on a genuine cache miss,
+and for gpt-oss that closure does real CPU work (fetch the raw BF16
+bits, then transpose up to ~47.5MiB) -- entirely before any of the four
+timed GPU phases begin, so none of them ever counted it. Added a fifth
+counter, `prep_ns`, timing exactly this closure call at both the
+single-call and batched dispatchers (`gpu.rs`) -- near-zero for every
+other family's own zero-copy closures, real for gpt-oss's. Not yet
+re-run on real hardware to confirm `prep_ns` actually closes that ~79%
+gap; that's the next profiling pass, not assumed from this reasoning
+alone.
+
+GPU `experts` time is still real eviction, separately from the above:
+`gpu_cache` hit rate was 75.2% (1474 misses across 19 decode steps),
+and the measured upload/gemm/convert/dtoh split skews heavily toward
+`upload` -- but that split is a share of those four timers' own sum,
+*not* a share of `experts_ms`'s real wall-clock time (a framing error
+caught during review of this round's own results, now fixed in both
+`analyze_gpt_oss_breakdown.py` and `analyze_breakdown.py`'s printed
+output).

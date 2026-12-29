@@ -894,7 +894,10 @@ impl Matmul {
     {
         #[cfg(feature = "gpu")]
         if let Some(gpu) = &self.gpu {
-            if let Some((data, scales)) = int8_w() {
+            let prep_start = std::time::Instant::now();
+            let int8_result = int8_w();
+            gpu.prep_ns.fetch_add(prep_start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            if let Some((data, scales)) = int8_result {
                 match gpu.matmul_wt_int8_cached(a, key, &data, &scales, t, n, m) {
                     Ok(y) => return y,
                     Err(e) => tracing::warn!(error = %e, "GPU int8 matmul failed for this call; falling back to the GPU f32 path"),
@@ -905,10 +908,15 @@ impl Matmul {
                     Ok(y) => return y,
                     Err(e) => tracing::warn!(error = %e, "GPU bf16 matmul failed for this call; falling back to the GPU f32 path"),
                 }
-            } else if let Some(bits) = bf16_w() {
-                match gpu.matmul_wt_bf16_cached(a, key, &|| &*bits, t, n, m) {
-                    Ok(y) => return y,
-                    Err(e) => tracing::warn!(error = %e, "GPU bf16 matmul failed for this call; falling back to the GPU f32 path"),
+            } else {
+                let prep_start = std::time::Instant::now();
+                let bf16_result = bf16_w();
+                gpu.prep_ns.fetch_add(prep_start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                if let Some(bits) = bf16_result {
+                    match gpu.matmul_wt_bf16_cached(a, key, &|| &*bits, t, n, m) {
+                        Ok(y) => return y,
+                        Err(e) => tracing::warn!(error = %e, "GPU bf16 matmul failed for this call; falling back to the GPU f32 path"),
+                    }
                 }
             }
             match gpu.matmul_wt_cached(a, key, f32_w, t, n, m) {
@@ -1008,12 +1016,12 @@ impl Matmul {
         }
     }
 
-    /// Cumulative `(upload_ns, gemm_ns, dtoh_ns, convert_ns)` on the GPU
-    /// path, or `None` on the CPU path (issue #103, `convert_ns` added
-    /// by #111) -- see `GpuMatmul::timing_stats`'s own doc comment for
-    /// what each phase covers and why it isn't a clean split of "real"
-    /// compute time.
-    pub fn gpu_timing_stats(&self) -> Option<(u64, u64, u64, u64)> {
+    /// Cumulative `(upload_ns, gemm_ns, dtoh_ns, convert_ns, prep_ns)` on
+    /// the GPU path, or `None` on the CPU path (issue #103, `convert_ns`
+    /// added by #111, `prep_ns` by #134) -- see `GpuMatmul::timing_stats`'s
+    /// own doc comment for what each phase covers and why it isn't a
+    /// clean split of "real" compute time.
+    pub fn gpu_timing_stats(&self) -> Option<(u64, u64, u64, u64, u64)> {
         #[cfg(feature = "gpu")]
         {
             self.gpu.as_deref().map(GpuMatmul::timing_stats)
@@ -1181,6 +1189,27 @@ pub struct GpuMatmul {
     /// `gemm_ns`'s own wait (the very next op on the same stream) rather
     /// than counted here.
     convert_ns: std::sync::atomic::AtomicU64,
+    /// Cumulative nanoseconds spent calling a caller's own `bf16_w`/
+    /// `int8_w` closure on a genuine cache miss (issue #134's RunPod
+    /// profiling session, 2026-12-29) -- for most families that closure
+    /// is a cheap zero-copy view (near-zero here), but for one whose
+    /// closure does real CPU work instead (gpt-oss's fused per-expert
+    /// tensors: fetch the raw BF16 bits, then transpose them, up to
+    /// ~47.5MiB per miss), this was previously part of the unaccounted
+    /// "whatever's left over" `upload_ns`/`gemm_ns`/`dtoh_ns`/
+    /// `convert_ns`'s own doc comment already warned about, not
+    /// measured at all -- found by profiling gpt-oss's single-token GPU
+    /// decode and seeing `experts_ms` far exceed the sum of those four
+    /// counters (on an RTX 4090 pod: ~2187ms/step measured `experts_ms`
+    /// against only ~455ms/step across all four, leaving ~79% of that
+    /// category's own time completely unaccounted until this field was
+    /// added). Only wraps the two call sites a real miss can reach
+    /// (`matmul_wt_cached_bf16_or_f32`'s single-call `bf16_w()`/
+    /// `matmul_wt_batched_cached_bf16_or_f32`'s per-index
+    /// `bf16_w_batch[i]()`/`int8_w_batch[i]()`) -- a cache *hit* never
+    /// calls the closure at all (see `peek_bf16`'s own doc comment), so
+    /// this is genuinely miss-only work, same contract as `upload_ns`.
+    prep_ns: std::sync::atomic::AtomicU64,
     /// Compiled once, lazily tolerant of failure, at construction time
     /// (issue #111, see this module's own doc comment) -- `None` when
     /// `nvrtc` itself, or compiling/loading/looking up this specific
@@ -1359,6 +1388,7 @@ impl GpuMatmul {
             gemm_ns: std::sync::atomic::AtomicU64::new(0),
             dtoh_ns: std::sync::atomic::AtomicU64::new(0),
             convert_ns: std::sync::atomic::AtomicU64::new(0),
+            prep_ns: std::sync::atomic::AtomicU64::new(0),
             bf16_to_f32,
             int8_to_f32,
             causal_gqa_attention,
@@ -1377,12 +1407,13 @@ impl GpuMatmul {
         (self.cache_hits.load(Relaxed), self.cache_misses.load(Relaxed), self.cache_miss_bytes.load(Relaxed))
     }
 
-    /// Cumulative `(upload_ns, gemm_ns, dtoh_ns, convert_ns)` since this
-    /// `GpuMatmul` was constructed (issue #103, `convert_ns` added by
-    /// #111) -- see the fields' own doc comment for what each covers.
-    pub fn timing_stats(&self) -> (u64, u64, u64, u64) {
+    /// Cumulative `(upload_ns, gemm_ns, dtoh_ns, convert_ns, prep_ns)`
+    /// since this `GpuMatmul` was constructed (issue #103, `convert_ns`
+    /// added by #111, `prep_ns` added by #134's RunPod profiling
+    /// session) -- see the fields' own doc comment for what each covers.
+    pub fn timing_stats(&self) -> (u64, u64, u64, u64, u64) {
         use std::sync::atomic::Ordering::Relaxed;
-        (self.upload_ns.load(Relaxed), self.gemm_ns.load(Relaxed), self.dtoh_ns.load(Relaxed), self.convert_ns.load(Relaxed))
+        (self.upload_ns.load(Relaxed), self.gemm_ns.load(Relaxed), self.dtoh_ns.load(Relaxed), self.convert_ns.load(Relaxed), self.prep_ns.load(Relaxed))
     }
 
     /// The byte budget `weight_cache`, `weight_cache_bf16` and (issue
@@ -2039,8 +2070,16 @@ impl GpuMatmul {
                 w_dev.push(dev);
                 continue;
             }
-            let int8_widened = self.int8_to_f32.as_ref().and_then(|int8_to_f32| int8_w_batch[i]().map(|(data, scales)| self.upload_and_widen_int8(&stream, int8_to_f32, keys[i], &data, &scales, row_width, m, numel)));
-            let bf16_widened = || self.bf16_to_f32.as_ref().and_then(|bf16_to_f32| bf16_w_batch[i]().map(|bits| self.upload_and_widen_bf16(&stream, bf16_to_f32, keys[i], &|| &*bits, numel)));
+            let prep_start = std::time::Instant::now();
+            let int8_result = int8_w_batch[i]();
+            self.prep_ns.fetch_add(prep_start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            let int8_widened = self.int8_to_f32.as_ref().and_then(|int8_to_f32| int8_result.map(|(data, scales)| self.upload_and_widen_int8(&stream, int8_to_f32, keys[i], &data, &scales, row_width, m, numel)));
+            let bf16_widened = || {
+                let prep_start = std::time::Instant::now();
+                let bf16_result = bf16_w_batch[i]();
+                self.prep_ns.fetch_add(prep_start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                self.bf16_to_f32.as_ref().and_then(|bf16_to_f32| bf16_result.map(|bits| self.upload_and_widen_bf16(&stream, bf16_to_f32, keys[i], &|| &*bits, numel)))
+            };
             let dev = match int8_widened.or_else(bf16_widened) {
                 Some(Ok(w)) => w,
                 Some(Err(e)) => {

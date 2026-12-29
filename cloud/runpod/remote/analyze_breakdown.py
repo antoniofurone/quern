@@ -36,7 +36,7 @@ PER_CALL_FIELDS = [
 CUMULATIVE_FIELDS = [
     "gpu_cache_hits", "gpu_cache_misses", "gpu_cache_miss_bytes",
     "ram_cache_hits", "ram_cache_misses", "ram_cache_miss_bytes",
-    "gpu_upload_ns", "gpu_gemm_ns", "gpu_dtoh_ns",
+    "gpu_upload_ns", "gpu_gemm_ns", "gpu_dtoh_ns", "gpu_convert_ns", "gpu_prep_ns",
     "ram_decode_ns", "ram_lock_ns",
 ]
 FIELD_RE = {name: re.compile(rf'"{name}":(-?[\d.]+)') for name in PER_CALL_FIELDS + CUMULATIVE_FIELDS}
@@ -141,23 +141,32 @@ for cat in ("embed", "attn", "mlp_norm", "router", "experts", "lm_head"):
     rb = sum(r.get(f"{cat}_ram_miss_bytes", 0) for r in steady)
     print(f"{cat:>10}  {gm:>10}  {gb/1e6:>10.1f}  {rm:>10}  {rb/1e6:>10.1f}")
 
-# GPU-side upload/gemm/dtoh split (see `GpuMatmul`'s own doc comment on
-# `gemm_ns`/`dtoh_ns`: cuBLAS dispatches asynchronously, so `gemm_ns`
-# mostly measures *launch* overhead and the actual device compute time
-# is folded into `dtoh_ns`, which must wait for the kernel -- reported
-# as measured, not relabeled to look like a clean 3-way split of real
-# compute time it isn't).
+# GPU-side upload/gemm/dtoh/convert/prep split (see `GpuMatmul`'s own
+# doc comment on `gemm_ns`/`dtoh_ns`: cuBLAS dispatches asynchronously,
+# so `gemm_ns` mostly measures *launch* overhead and the actual device
+# compute time is folded into `dtoh_ns`, which must wait for the kernel
+# -- reported as measured, not relabeled to look like a clean split of
+# real compute time it isn't). `prep_ns` (issue #134) times the
+# caller's own `bf16_w`/`int8_w` closure on a genuine cache miss --
+# near-zero for Qwen3's own zero-copy closures, but see `prep_ns`'s own
+# doc comment in `gpu.rs` for why it was added (gpt-oss's fused-tensor
+# closures do real CPU work there). The "share" below is a share of
+# these 5 measured timers only, NOT of real wall-clock `moe_ms` (or
+# whichever category); they can legitimately sum to much less than that
+# -- compare each against `moe_ms`'s own average above too.
 if "gpu_upload_ns" in decode[-1] and "gpu_upload_ns" in prefill:
     steady_prev = decode[warmup - 1] if warmup > 0 else prefill
     upload_ns = decode[-1]["gpu_upload_ns"] - steady_prev["gpu_upload_ns"]
     gemm_ns = decode[-1]["gpu_gemm_ns"] - steady_prev["gpu_gemm_ns"]
     dtoh_ns = decode[-1]["gpu_dtoh_ns"] - steady_prev["gpu_dtoh_ns"]
-    total_ns = upload_ns + gemm_ns + dtoh_ns
+    convert_ns = decode[-1].get("gpu_convert_ns", 0) - steady_prev.get("gpu_convert_ns", 0)
+    prep_ns = decode[-1].get("gpu_prep_ns", 0) - steady_prev.get("gpu_prep_ns", 0)
+    total_ns = upload_ns + gemm_ns + dtoh_ns + convert_ns + prep_ns
     print("")
-    print(f"GPU time split over the {m} steady-state steps (upload_ns is cache-miss uploads only; gemm_ns is launch overhead, not kernel time -- see comment above):")
-    print(f"  upload={upload_ns/1e6:.2f}ms  gemm={gemm_ns/1e6:.2f}ms  dtoh(includes device compute)={dtoh_ns/1e6:.2f}ms")
+    print(f"GPU time split over the {m} steady-state steps, share of these 5 measured timers only -- see comment above (upload_ns is cache-miss uploads only; gemm_ns is launch overhead, not kernel time; convert_ns is the BF16->F32 widen kernel; prep_ns is the caller's closure on a miss):")
+    print(f"  upload={upload_ns/1e6:.2f}ms  gemm={gemm_ns/1e6:.2f}ms  convert={convert_ns/1e6:.2f}ms  dtoh(includes device compute)={dtoh_ns/1e6:.2f}ms  prep={prep_ns/1e6:.2f}ms  (sum={total_ns/1e6:.2f}ms)")
     if total_ns > 0:
-        print(f"  share: upload={100*upload_ns/total_ns:.1f}%  gemm={100*gemm_ns/total_ns:.1f}%  dtoh={100*dtoh_ns/total_ns:.1f}%")
+        print(f"  share of measured: upload={100*upload_ns/total_ns:.1f}%  gemm={100*gemm_ns/total_ns:.1f}%  convert={100*convert_ns/total_ns:.1f}%  dtoh={100*dtoh_ns/total_ns:.1f}%  prep={100*prep_ns/total_ns:.1f}%")
 
 if "ram_decode_ns" in decode[-1] and "ram_decode_ns" in prefill:
     steady_prev = decode[warmup - 1] if warmup > 0 else prefill

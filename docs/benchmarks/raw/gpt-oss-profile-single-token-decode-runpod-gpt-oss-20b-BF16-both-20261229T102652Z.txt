@@ -1,0 +1,179 @@
+== 2026-12-29T10:27:05Z ==
+== Profiling: unsloth/gpt-oss-20b-BF16 @ branch issue-134-gpt-oss-20b, mode=both ==
+== nvidia-smi ==
+Tue Dec 29 10:27:05 2026       
++-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 595.112.13             Driver Version: 595.112.13     CUDA Version: 13.2     |
++-----------------------------------------+------------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|                                         |                        |               MIG M. |
+|=========================================+========================+======================|
+|   0  NVIDIA GeForce RTX 4090        On  |   00000000:B2:00.0 Off |                  Off |
+|  0%   43C    P8             32W /  450W |       1MiB /  24564MiB |      0%      Default |
+|                                         |                        |                  N/A |
++-----------------------------------------+------------------------+----------------------+
+
++-----------------------------------------------------------------------------------------+
+| Processes:                                                                              |
+|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |
+|        ID   ID                                                               Usage      |
+|=========================================================================================|
+|  No running processes found                                                             |
++-----------------------------------------------------------------------------------------+
+== free -h ==
+               total        used        free      shared  buff/cache   available
+Mem:           251Gi        41Gi       103Gi       112Mi       106Gi       209Gi
+Swap:             0B          0B          0B
+== df -h (disk) ==
+Filesystem      Size  Used Avail Use% Mounted on
+overlay         100G   16M  100G   1% /
+== Checking for cuBLAS runtime (matches quern's pinned cuda-12000 feature) ==
+libcublas.so already present -- skipping install
+== Installing Rust (rustup, stable) ==
+rustc 1.101.0 (4fe83d837 2026-12-22)
+== Cloning quern @ issue-134-gpt-oss-20b ==
+aa5ec1faecdaa32833e72e31c5a859ed8968f65a
+== cargo build --release --features gpu (one binary serves both the CPU and --gpu modes) ==
+   Compiling nu-ansi-term v0.50.3
+   Compiling smallvec v1.16.7
+   Compiling minijinja v3.1.0
+   Compiling httpdate v1.0.4
+   Compiling ascii v1.1.0
+   Compiling syn v3.0.10
+   Compiling tiny_http v0.12.0
+   Compiling memmap2 v0.9.12
+   Compiling sysinfo v0.40.5
+   Compiling regex-automata v0.4.19
+   Compiling rayon v1.12.0
+   Compiling tracing-serde v0.2.1
+   Compiling minijinja-contrib v3.1.0
+   Compiling tracing-attributes v0.1.32
+   Compiling matchers v0.2.0
+   Compiling fancy-regex v0.22.0
+   Compiling tracing v0.1.45
+   Compiling tracing-subscriber v0.3.24
+   Compiling quern v0.1.1 (/root/quern)
+    Finished `release` profile [optimized] target(s) in 21.55s
+== Downloading unsloth/gpt-oss-20b-BF16 (sharded, ~38GB) ==
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/config.json -> /root/models/gpt-oss-20b-BF16/config.json
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/tokenizer.json -> /root/models/gpt-oss-20b-BF16/tokenizer.json
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/tokenizer_config.json -> /root/models/gpt-oss-20b-BF16/tokenizer_config.json
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/chat_template.jinja -> /root/models/gpt-oss-20b-BF16/chat_template.jinja
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model.safetensors.index.json -> /root/models/gpt-oss-20b-BF16/model.safetensors.index.json
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00001-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00001-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00002-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00002-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00003-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00003-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00004-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00004-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00005-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00005-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00006-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00006-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00007-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00007-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00008-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00008-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00009-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00009-of-00009.safetensors
+fatto: modello pronto in /root/models/gpt-oss-20b-BF16
+== Generation (20 tokens, mode=cpu, RUST_LOG=debug) ==
+== Generated text (mode=cpu) ==
+ which{"timestamp":"2026-12-29T10:34:11.392450Z","level":"DEBUG","fields":{"message":"gpt-oss forward_batch breakdown","total_tn":1,"batch_items":1,"fwd_ms":7914.394417,"embed_ms":0.023304,"attn_ms":1572.6784340000004,"mlp_norm_ms":0.397634,"router_ms":5.516801000000002,"experts_ms":4380.449017,"lm_head_ms":1955.103542,"gpu_cache_hits":0,"gpu_cache_misses":0,"gpu_cache_miss_bytes":0,"ram_cache_hits":312,"ram_cache_misses":5655,"ram_cache_miss_bytes":92378803968,"gpu_upload_ns":0,"gpu_gemm_ns":0,"gpu_dtoh_ns":0,"gpu_convert_ns":0,"ram_decode_ns":61880494098,"ram_lock_ns":5956626532,"embed_gpu_miss":0,"embed_gpu_miss_bytes":0,"embed_ram_miss":0,"embed_ram_miss_bytes":0,"attn_gpu_miss":0,"attn_gpu_miss_bytes":0,"attn_ram_miss":240,"attn_ram_miss_bytes":2549090304,"mlp_norm_gpu_miss":0,"mlp_norm_gpu_miss_bytes":0,"mlp_norm_ram_miss":24,"mlp_norm_ram_miss_bytes":276480,"router_gpu_miss":0,"router_gpu_miss_bytes":0,"router_ram_miss":48,"router_ram_miss_bytes":8850432,"experts_gpu_miss":0,"experts_gpu_miss_bytes":0,"experts_ram_miss":0,"experts_ram_miss_bytes":0,"lm_head_gpu_miss":0,"lm_head_gpu_miss_bytes":0,"lm_head_ram_miss":2,"lm_head_ram_miss_bytes":2316545280},"target":"quern::arch::gpt_oss"}
+ is{"timestamp":"2026-12-29T10:34:19.564392Z","level":"DEBUG","fields":{"message":"gpt-oss forward_batch breakdown","total_tn":1,"batch_items":1,"fwd_ms":8170.989097,"embed_ms":0.013736,"attn_ms":1625.712707,"mlp_norm_ms":0.396655,"router_ms":5.974840000000001,"experts_ms":4752.209003,"lm_head_ms":1786.532581,"gpu_cache_hits":0,"gpu_cache_misses":0,"gpu_cache_miss_bytes":0,"ram_cache_hits":312,"ram_cache_misses":5969,"ram_cache_miss_bytes":97253566464,"gpu_upload_ns":0,"gpu_gemm_ns":0,"gpu_dtoh_ns":0,"gpu_convert_ns":0,"ram_decode_ns":64736221939,"ram_lock_ns":6284456608,"embed_gpu_miss":0,"embed_gpu_miss_bytes":0,"embed_ram_miss":0,"embed_ram_miss_bytes":0,"attn_gpu_miss":0,"attn_gpu_miss_bytes":0,"attn_ram_miss":240,"attn_ram_miss_bytes":2549090304,"mlp_norm_gpu_miss":0,"mlp_norm_gpu_miss_bytes":0,"mlp_norm_ram_miss":24,"mlp_norm_ram_miss_bytes":276480,"router_gpu_miss":0,"router_gpu_miss_bytes":0,"router_ram_miss":48,"router_ram_miss_bytes":8850432,"experts_gpu_miss":0,"experts_gpu_miss_bytes":0,"experts_ram_miss":0,"experts_ram_miss_bytes":0,"lm_head_gpu_miss":0,"lm_head_gpu_miss_bytes":0,"lm_head_ram_miss":2,"lm_head_ram_miss_bytes":2316545280},"target":"quern::arch::gpt_oss"}
+ due{"timestamp":"2026-12-29T10:34:26.879722Z","level":"DEBUG","fields":{"message":"gpt-oss forward_batch breakdown","total_tn":1,"batch_items":1,"fwd_ms":7314.219644999999,"embed_ms":0.009055,"attn_ms":1436.7635950000001,"mlp_norm_ms":0.3060670000000001,"router_ms":2.4522479999999995,"experts_ms":4040.5143190000003,"lm_head_ms":1834.01726,"gpu_cache_hits":0,"gpu_cache_misses":0,"gpu_cache_miss_bytes":0,"ram_cache_hits":312,"ram_cache_misses":6283,"ram_cache_miss_bytes":102128328960,"gpu_upload_ns":0,"gpu_gemm_ns":0,"gpu_dtoh_ns":0,"gpu_convert_ns":0,"ram_decode_ns":67531094715,"ram_lock_ns":6565434696,"embed_gpu_miss":0,"embed_gpu_miss_bytes":0,"embed_ram_miss":0,"embed_ram_miss_bytes":0,"attn_gpu_miss":0,"attn_gpu_miss_bytes":0,"attn_ram_miss":240,"attn_ram_miss_bytes":2549090304,"mlp_norm_gpu_miss":0,"mlp_norm_gpu_miss_bytes":0,"mlp_norm_ram_miss":24,"mlp_norm_ram_miss_bytes":276480,"router_gpu_miss":0,"router_gpu_miss_bytes":0,"router_ram_miss":48,"router_ram_miss_bytes":8850432,"experts_gpu_miss":0,"experts_gpu_miss_bytes":0,"experts_ram_miss":0,"experts_ram_miss_bytes":0,"lm_head_gpu_miss":0,"lm_head_gpu_miss_bytes":0,"lm_head_ram_miss":2,"lm_head_ram_miss_bytes":2316545280},"target":"quern::arch::gpt_oss"}
+ to{"timestamp":"2026-12-29T10:34:26.880409Z","level":"INFO","fields":{"message":"generation complete","prefill_tokens":10,"prefix_cache_hit_tokens":0,"prefill_ms":27024.62,"prefill_tokens_per_sec":0.37,"decode_tokens":20,"decode_ms":164730.62,"decode_tokens_per_sec":0.12,"context_len":29,"finish_reason":"length","context_truncated":false},"target":"quern::generate"}
+
+== Per-decode-step breakdown, mode=cpu (prefill excluded) ==
+n=19 decode steps
+
+        step       attn_ms   mlp_norm_ms     router_ms    experts_ms      embed_ms    lm_head_ms   gpu_gemm_ns   gpu_dtoh_ns      gpu_miss      ram_miss
+           1       2235.71         0.524         5.755       6748.65         0.092       2025.65             0             0             0           314
+           2       1998.42         0.479         6.094       5981.56         0.021       1851.83             0             0             0           314
+           3       2035.94         0.350         5.286       6275.20         0.020       1834.81             0             0             0           314
+           4       1957.81         0.379         5.642       5816.66         0.026       1877.96             0             0             0           314
+           5       1938.18         0.446         5.671       5851.96         0.023       2177.85             0             0             0           314
+           6       1924.15         0.373         5.935       5843.23         0.021       1844.97             0             0             0           314
+           7       1814.73         0.400         4.376       5560.58         0.014       1814.09             0             0             0           314
+           8       1614.48         0.420         1.927       4773.88         0.019       1900.39             0             0             0           314
+           9       1562.71         0.409         2.832       4604.92         0.010       1824.93             0             0             0           314
+          10       1661.06         0.380         5.053       4866.45         0.017       1885.99             0             0             0           314
+          11       1707.80         0.474         5.396       5019.91         0.013       1916.30             0             0             0           314
+          12       1616.60         0.417         5.816       4638.96         0.021       1862.32             0             0             0           314
+          13       1554.73         0.443         6.594       4568.92         0.014       1842.33             0             0             0           314
+          14       1509.92         0.327         5.479       4533.50         0.020       1839.37             0             0             0           314
+          15       1444.25         0.334         2.175       3981.72         0.011       1814.90             0             0             0           314
+          16       1389.13         0.334         1.813       4103.29         0.009       1773.05             0             0             0           314
+          17       1572.68         0.398         5.517       4380.45         0.023       1955.10             0             0             0           314
+          18       1625.71         0.397         5.975       4752.21         0.014       1786.53             0             0             0           314
+          19       1436.76         0.306         2.452       4040.51         0.009       1834.02             0             0             0           314
+
+Steady-state average over the last 16 of 19 decode steps (first 3 skipped as cold-cache warm-up):
+  embed_ms=0.016  attn_ms=1645.67  mlp_norm_ms=0.390  router_ms=4.541  experts_ms=4833.57  lm_head_ms=1871.88  (sum=8356.07)
+  share: embed=0.0%  attn=19.7%  mlp_norm=0.0%  router=0.1%  experts=57.8%  lm_head=22.4%
+
+Per-category cache misses, summed over the same 16 steady-state steps:
+  category    gpu_miss      gpu_MB    ram_miss      ram_MB
+     embed           0         0.0           0         0.0
+      attn           0         0.0        3840     40785.4
+  mlp_norm           0         0.0         384         4.4
+    router           0         0.0         768       141.6
+   experts           0         0.0           0         0.0
+   lm_head           0         0.0          32     37064.7
+
+GPU time split over the 16 steady-state steps (upload_ns is cache-miss uploads only; gemm_ns is launch overhead, not kernel time; convert_ns is the BF16->F32 widen kernel):
+  upload=0.00ms  gemm=0.00ms  convert=0.00ms  dtoh(includes device compute)=0.00ms
+
+Host-RAM decode-cache time split over the 16 steady-state steps (decode_ns is BF16->F32 conversion on a miss; lock_ns is every Mutex acquisition on this cache, hit or miss, including the O(n) LRU-eviction scan):
+  decode=47938.48ms  lock=5075.20ms
+
+GPU weight cache over all 19 decode steps (cumulative, not just steady-state): hits=0 misses=0 hit_rate=nan% miss_bytes=0 (0.0 MB decoded+uploaded on misses)
+Host-RAM weight cache over all 19 decode steps (cumulative): hits=0 misses=5966 hit_rate=0.0% miss_bytes=92620487424 (92620.5 MB decoded on misses)
+== Generation (20 tokens, mode=gpu, RUST_LOG=debug) ==
+== Generated text (mode=gpu) ==
+ which{"timestamp":"2026-12-29T10:36:04.210465Z","level":"DEBUG","fields":{"message":"gpt-oss forward_batch breakdown","total_tn":1,"batch_items":1,"fwd_ms":1620.1770980000001,"embed_ms":0.011114,"attn_ms":13.593533000000003,"mlp_norm_ms":0.9512239999999998,"router_ms":1.3018960000000004,"experts_ms":1594.494242,"lm_head_ms":9.727646,"gpu_cache_hits":3967,"gpu_cache_misses":2247,"gpu_cache_miss_bytes":54405181440,"ram_cache_hits":3473,"ram_cache_misses":316,"ram_cache_miss_bytes":7191307776,"gpu_upload_ns":14706971231,"gpu_gemm_ns":264273002,"gpu_dtoh_ns":604028713,"gpu_convert_ns":53922098,"ram_decode_ns":6499815952,"ram_lock_ns":413801519,"embed_gpu_miss":0,"embed_gpu_miss_bytes":0,"embed_ram_miss":0,"embed_ram_miss_bytes":0,"attn_gpu_miss":0,"attn_gpu_miss_bytes":0,"attn_ram_miss":0,"attn_ram_miss_bytes":0,"mlp_norm_gpu_miss":0,"mlp_norm_gpu_miss_bytes":0,"mlp_norm_ram_miss":0,"mlp_norm_ram_miss_bytes":0,"router_gpu_miss":0,"router_gpu_miss_bytes":0,"router_ram_miss":0,"router_ram_miss_bytes":0,"experts_gpu_miss":56,"experts_gpu_miss_bytes":1393459200,"experts_ram_miss":0,"experts_ram_miss_bytes":0,"lm_head_gpu_miss":0,"lm_head_gpu_miss_bytes":0,"lm_head_ram_miss":0,"lm_head_ram_miss_bytes":0},"target":"quern::arch::gpt_oss"}
+ is{"timestamp":"2026-12-29T10:36:05.282378Z","level":"DEBUG","fields":{"message":"gpt-oss forward_batch breakdown","total_tn":1,"batch_items":1,"fwd_ms":1071.342578,"embed_ms":0.011477999999999999,"attn_ms":13.800038999999998,"mlp_norm_ms":0.975332,"router_ms":1.2618460000000002,"experts_ms":1045.481501,"lm_head_ms":9.720929,"gpu_cache_hits":4246,"gpu_cache_misses":2281,"gpu_cache_miss_bytes":55251210240,"ram_cache_hits":3666,"ram_cache_misses":316,"ram_cache_miss_bytes":7191307776,"gpu_upload_ns":14886815438,"gpu_gemm_ns":267054246,"gpu_dtoh_ns":643561455,"gpu_convert_ns":54992343,"ram_decode_ns":6499815952,"ram_lock_ns":413882085,"embed_gpu_miss":0,"embed_gpu_miss_bytes":0,"embed_ram_miss":0,"embed_ram_miss_bytes":0,"attn_gpu_miss":0,"attn_gpu_miss_bytes":0,"attn_ram_miss":0,"attn_ram_miss_bytes":0,"mlp_norm_gpu_miss":0,"mlp_norm_gpu_miss_bytes":0,"mlp_norm_ram_miss":0,"mlp_norm_ram_miss_bytes":0,"router_gpu_miss":0,"router_gpu_miss_bytes":0,"router_ram_miss":0,"router_ram_miss_bytes":0,"experts_gpu_miss":34,"experts_gpu_miss_bytes":846028800,"experts_ram_miss":0,"experts_ram_miss_bytes":0,"lm_head_gpu_miss":0,"lm_head_gpu_miss_bytes":0,"lm_head_ram_miss":0,"lm_head_ram_miss_bytes":0},"target":"quern::arch::gpt_oss"}
+ due{"timestamp":"2026-12-29T10:36:07.932246Z","level":"DEBUG","fields":{"message":"gpt-oss forward_batch breakdown","total_tn":1,"batch_items":1,"fwd_ms":2649.3104590000003,"embed_ms":0.010463,"attn_ms":14.396334000000001,"mlp_norm_ms":0.948736,"router_ms":1.391428,"experts_ms":2622.512299,"lm_head_ms":9.948689,"gpu_cache_hits":4473,"gpu_cache_misses":2367,"gpu_cache_miss_bytes":57391165440,"ram_cache_hits":3859,"ram_cache_misses":316,"ram_cache_miss_bytes":7191307776,"gpu_upload_ns":15349713983,"gpu_gemm_ns":270851767,"gpu_dtoh_ns":676070279,"gpu_convert_ns":56342981,"ram_decode_ns":6499815952,"ram_lock_ns":413982801,"embed_gpu_miss":0,"embed_gpu_miss_bytes":0,"embed_ram_miss":0,"embed_ram_miss_bytes":0,"attn_gpu_miss":0,"attn_gpu_miss_bytes":0,"attn_ram_miss":0,"attn_ram_miss_bytes":0,"mlp_norm_gpu_miss":0,"mlp_norm_gpu_miss_bytes":0,"mlp_norm_ram_miss":0,"mlp_norm_ram_miss_bytes":0,"router_gpu_miss":0,"router_gpu_miss_bytes":0,"router_ram_miss":0,"router_ram_miss_bytes":0,"experts_gpu_miss":86,"experts_gpu_miss_bytes":2139955200,"experts_ram_miss":0,"experts_ram_miss_bytes":0,"lm_head_gpu_miss":0,"lm_head_gpu_miss_bytes":0,"lm_head_ram_miss":0,"lm_head_ram_miss_bytes":0},"target":"quern::arch::gpt_oss"}
+ to{"timestamp":"2026-12-29T10:36:07.932826Z","level":"INFO","fields":{"message":"generation complete","prefill_tokens":10,"prefix_cache_hit_tokens":0,"prefill_ms":34063.87,"prefill_tokens_per_sec":0.29,"decode_tokens":20,"decode_ms":48057.8,"decode_tokens_per_sec":0.42,"context_len":29,"finish_reason":"length","context_truncated":false},"target":"quern::generate"}
+
+== Per-decode-step breakdown, mode=gpu (prefill excluded) ==
+n=19 decode steps
+
+        step       attn_ms   mlp_norm_ms     router_ms    experts_ms      embed_ms    lm_head_ms   gpu_gemm_ns   gpu_dtoh_ns      gpu_miss      ram_miss
+           1        237.51         2.182         5.575       3908.56         0.015          9.75       7746713      29767352           175             0
+           2         20.23         1.772         2.587       5315.58         0.029         11.17       6687389      27088256           153             0
+           3         21.38         1.965         3.035       2946.25         0.020         10.80       7085347      29343019            82             0
+           4         21.23         1.923         2.760       2087.06         0.024         10.96       6485393      31063752            56             0
+           5         20.97         1.906         2.513       2025.21         0.029         10.57       5895660      33045167            52             0
+           6         21.31         1.832         2.783       1478.56         0.024         11.24       6021926      32699120            40             0
+           7         21.81         2.013         2.964       1641.94         0.019         10.12       6494142      31756406            42             0
+           8         20.42         1.766         2.667       3305.32         0.022         11.63       6559279      28504551            96             0
+           9         21.04         1.809         2.740       2260.00         0.025         11.32       6410808      31723678            62             0
+          10         21.84         1.931         2.942       2715.10         0.030         11.28       6972259      29934030            78             0
+          11         21.63         1.549         2.278       3351.30         0.026         11.08       5883343      29533277            98             0
+          12         19.65         1.679         2.445       1930.26         0.022          9.95       6153045      30636848            58             0
+          13         14.30         1.057         1.495       1645.05         0.015         46.97       3521902      35730553            52             0
+          14         13.90         0.993         1.354       2397.14         0.026         10.05       3608464      32971874            82             0
+          15         13.82         1.007         1.312       1721.04         0.011          9.90       3395298      34246781            60             0
+          16         14.47         1.025         1.343       3167.07         0.015         10.32       3836661      32226629           112             0
+          17         13.59         0.951         1.302       1594.49         0.011          9.73       3032834      35959454            56             0
+          18         13.80         0.975         1.262       1045.48         0.011          9.72       2781244      39532742            34             0
+          19         14.40         0.949         1.391       2622.51         0.010          9.95       3797521      32508824            86             0
+
+Steady-state average over the last 16 of 19 decode steps (first 3 skipped as cold-cache warm-up):
+  embed_ms=0.020  attn_ms=18.01  mlp_norm_ms=1.460  router_ms=2.097  experts_ms=2186.72  lm_head_ms=12.80  (sum=2221.11)
+  share: embed=0.0%  attn=0.8%  mlp_norm=0.1%  router=0.1%  experts=98.5%  lm_head=0.6%
+
+Per-category cache misses, summed over the same 16 steady-state steps:
+  category    gpu_miss      gpu_MB    ram_miss      ram_MB
+     embed           0         0.0           0         0.0
+      attn           0         0.0           0         0.0
+  mlp_norm           0         0.0           0         0.0
+    router           0         0.0           0         0.0
+   experts        1064     26475.7           0         0.0
+   lm_head           0         0.0           0         0.0
+
+GPU time split over the 16 steady-state steps (upload_ns is cache-miss uploads only; gemm_ns is launch overhead, not kernel time; convert_ns is the BF16->F32 widen kernel):
+  upload=6648.57ms  gemm=80.85ms  convert=33.17ms  dtoh(includes device compute)=522.07ms
+  share: upload=91.3%  gemm=1.1%  convert=0.5%  dtoh=7.2%
+
+Host-RAM decode-cache time split over the 16 steady-state steps (decode_ns is BF16->F32 conversion on a miss; lock_ns is every Mutex acquisition on this cache, hit or miss, including the O(n) LRU-eviction scan):
+  decode=0.00ms  lock=2.19ms
+
+GPU weight cache over all 19 decode steps (cumulative, not just steady-state): hits=4473 misses=1474 hit_rate=75.2% miss_bytes=35744624640 (35744.6 MB decoded+uploaded on misses)
+Host-RAM weight cache over all 19 decode steps (cumulative): hits=3667 misses=0 hit_rate=100.0% miss_bytes=0 (0.0 MB decoded on misses)
+== RESULT_MARKER exit=0 ==

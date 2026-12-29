@@ -80,6 +80,27 @@ pub fn moe_mlp_layer_f32_bytes(d: usize, moe_ff: usize, num_experts_per_tok: usi
     (3 * moe_ff * d * num_experts_per_tok) as u64 * 4
 }
 
+/// Bytes `lm_head.weight` (or, when tied, `model.embed_tokens.weight`)
+/// takes up once decoded to `f32` -- see `attn_layer_f32_bytes`'s doc
+/// comment for the working-set estimate this feeds into. Deliberately
+/// *not* added automatically inside that estimate: a caller includes
+/// this only when its own `lm_head` really goes through the whole-tensor
+/// RAM decode cache (`tensor`/`get_f32_view`), not when it's read one
+/// row at a time (`tensor_row`/`get_f32_row`, which bypasses that cache
+/// entirely -- same reasoning as the embedding lookup during decode).
+///
+/// Found missing from both `gpt_oss.rs`'s and `qwen3.rs`'s own estimates
+/// (issue #134's RunPod profiling session, 2026-12-29): on gpt-oss-20b,
+/// this alone is ~2.3GB (`vocab=201088`, `d=2880`) -- large enough that
+/// omitting it let `warn_if_ram_budget_thrashes` stay silent on a real
+/// RunPod pod whose cgroup RAM limit made the actual (attn + lm_head)
+/// working set exceed the cache budget, even though attention weights
+/// alone fit under it. The RAM decode cache then thrashed to a
+/// confirmed 0% hit rate for the rest of the generation.
+pub fn lm_head_f32_bytes(vocab: usize, d: usize) -> u64 {
+    (vocab * d) as u64 * 4
+}
+
 /// Warns, but doesn't refuse to start, when `ram_budget_bytes` is smaller
 /// than `working_set_bytes`: below that floor, the lazy BF16->F32 RAM
 /// decode cache (`weights::safetensors::ModelWeights::cache_bf16_lazily`)
@@ -314,6 +335,12 @@ mod tests {
     fn mlp_layer_f32_bytes_matches_hand_computed_element_count() {
         // ff=32, d=16: 3*32*16 = 1536 elems.
         assert_eq!(mlp_layer_f32_bytes(16, 32), 1536 * 4);
+    }
+
+    #[test]
+    fn lm_head_f32_bytes_matches_hand_computed_element_count() {
+        // vocab=100, d=16: 100*16 = 1600 elems.
+        assert_eq!(lm_head_f32_bytes(100, 16), 1600 * 4);
     }
 
     #[test]

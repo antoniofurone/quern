@@ -301,14 +301,29 @@ impl GptOssModel {
         let ram_budget = hw::ram_budget_bytes(max_ram_pct);
         let tensors = ModelWeights::load_dir(dir, ram_budget, quantize)?;
         if tensors.ram_cache_stats().is_some() {
-            // Only the attention tensors ever go through the lazy
+            // Attention tensors (every layer) plus `lm_head.weight`
+            // (always its own, separate tensor here -- see this module's
+            // doc comment's "lm_head.weight is its own tensor, never
+            // tied") are the only things that ever go through the lazy
             // BF16->F32 RAM decode cache this budget governs -- the MoE
             // expert tensors never do (see `expert_mlp`'s own doc
-            // comment: `tensor_row`/`get_f32_row` always bypasses it), so
-            // they're deliberately left out of this estimate, unlike
-            // `qwen3.rs`'s own (which includes its per-expert tensors
-            // because those *do* go through `tensor`/`get_f32_view`).
-            let working_set = layers_n as u64 * hw::attn_layer_f32_bytes(d, heads * head_dim, kv_heads * head_dim);
+            // comment: `tensor_row`/`get_f32_row` always bypasses it), nor
+            // does `model.embed_tokens.weight` during decode (read one
+            // row at a time, same reason), so both are deliberately left
+            // out of this estimate.
+            //
+            // `lm_head.weight` was missing from this estimate until a
+            // real RunPod profiling session (issue #134, 2026-12-29)
+            // caught it: on gpt-oss-20b it alone is ~2.3GB
+            // (`hw::lm_head_f32_bytes`'s own doc comment has the full
+            // story), large enough that omitting it let this warning
+            // stay silent on a pod whose cgroup RAM limit made the real
+            // (attn + lm_head) working set exceed the cache budget even
+            // though attention weights alone fit under it -- the RAM
+            // decode cache then measurably thrashed to a confirmed 0%
+            // hit rate for the whole generation.
+            let working_set =
+                layers_n as u64 * hw::attn_layer_f32_bytes(d, heads * head_dim, kv_heads * head_dim) + hw::lm_head_f32_bytes(vocab, d);
             hw::warn_if_ram_budget_thrashes(ram_budget, working_set);
         }
 
@@ -904,14 +919,14 @@ impl GptOssModel {
         let fwd_ms = fwd_start.elapsed().as_secs_f64() * 1000.0;
         let (gh, gm, gb) = self.matmul.gpu_cache_stats().unwrap_or((0, 0, 0));
         let (rh, rm, rb) = self.tensors.ram_cache_stats().unwrap_or((0, 0, 0));
-        let (upload_ns, gemm_ns, dtoh_ns, convert_ns) = self.matmul.gpu_timing_stats().unwrap_or((0, 0, 0, 0));
+        let (upload_ns, gemm_ns, dtoh_ns, convert_ns, prep_ns) = self.matmul.gpu_timing_stats().unwrap_or((0, 0, 0, 0, 0));
         let (decode_ns, lock_ns) = self.tensors.ram_timing_stats().unwrap_or((0, 0));
         tracing::debug!(
             total_tn, batch_items = items.len(), fwd_ms,
             embed_ms, attn_ms, mlp_norm_ms, router_ms, experts_ms, lm_head_ms,
             gpu_cache_hits = gh, gpu_cache_misses = gm, gpu_cache_miss_bytes = gb,
             ram_cache_hits = rh, ram_cache_misses = rm, ram_cache_miss_bytes = rb,
-            gpu_upload_ns = upload_ns, gpu_gemm_ns = gemm_ns, gpu_dtoh_ns = dtoh_ns, gpu_convert_ns = convert_ns,
+            gpu_upload_ns = upload_ns, gpu_gemm_ns = gemm_ns, gpu_dtoh_ns = dtoh_ns, gpu_convert_ns = convert_ns, gpu_prep_ns = prep_ns,
             ram_decode_ns = decode_ns, ram_lock_ns = lock_ns,
             embed_gpu_miss, embed_gpu_miss_bytes, embed_ram_miss, embed_ram_miss_bytes,
             attn_gpu_miss, attn_gpu_miss_bytes, attn_ram_miss, attn_ram_miss_bytes,

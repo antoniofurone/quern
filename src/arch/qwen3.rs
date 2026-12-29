@@ -342,6 +342,19 @@ impl Qwen3Model {
                 mlp,
             });
         }
+        // `lm_head` (whether its own `lm_head.weight` or, when tied, the
+        // same `model.embed_tokens.weight` tensor reused for logits) is
+        // read through the whole-tensor RAM decode cache either way
+        // (`tensor`/`get_f32_view`, see the call below) -- its `vocab x
+        // d` f32 size belongs in this working-set estimate regardless of
+        // which name it resolves to (the embedding *lookup* during
+        // decode is a separate, row-at-a-time access that bypasses this
+        // cache entirely, so it's left out, same reasoning as
+        // `gpt_oss.rs`'s own). Missing from this estimate until a real
+        // RunPod profiling session on gpt-oss (issue #134, 2026-12-29)
+        // caught the same gap there -- `hw::lm_head_f32_bytes`'s own doc
+        // comment has the full story.
+        working_set += hw::lm_head_f32_bytes(vocab, d);
         if tensors.ram_cache_stats().is_some() {
             hw::warn_if_ram_budget_thrashes(ram_budget, working_set);
         }
@@ -984,13 +997,13 @@ impl Qwen3Model {
         // isn't there.
         let (gh, gm, gb) = self.matmul.gpu_cache_stats().unwrap_or((0, 0, 0));
         let (rh, rm, rb) = self.tensors.ram_cache_stats().unwrap_or((0, 0, 0));
-        let (upload_ns, gemm_ns, dtoh_ns, convert_ns) = self.matmul.gpu_timing_stats().unwrap_or((0, 0, 0, 0));
+        let (upload_ns, gemm_ns, dtoh_ns, convert_ns, prep_ns) = self.matmul.gpu_timing_stats().unwrap_or((0, 0, 0, 0, 0));
         let (decode_ns, lock_ns) = self.tensors.ram_timing_stats().unwrap_or((0, 0));
         tracing::debug!(
             total_tn, embed_ms, attn_ms, moe_ms, lm_head_ms,
             gpu_cache_hits = gh, gpu_cache_misses = gm, gpu_cache_miss_bytes = gb,
             ram_cache_hits = rh, ram_cache_misses = rm, ram_cache_miss_bytes = rb,
-            gpu_upload_ns = upload_ns, gpu_gemm_ns = gemm_ns, gpu_dtoh_ns = dtoh_ns, gpu_convert_ns = convert_ns,
+            gpu_upload_ns = upload_ns, gpu_gemm_ns = gemm_ns, gpu_dtoh_ns = dtoh_ns, gpu_convert_ns = convert_ns, gpu_prep_ns = prep_ns,
             ram_decode_ns = decode_ns, ram_lock_ns = lock_ns,
             embed_gpu_miss, embed_gpu_miss_bytes, embed_ram_miss, embed_ram_miss_bytes,
             attn_gpu_miss, attn_gpu_miss_bytes, attn_ram_miss, attn_ram_miss_bytes,
