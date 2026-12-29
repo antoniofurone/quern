@@ -619,18 +619,29 @@ impl GptOssModel {
 
         let a_batch: Vec<&[f32]> = picks.iter().map(|_| h_row).collect();
 
-        let gu_keys: Vec<String> = picks.iter().map(|&(e, _)| format!("{layer_idx}.mlp.experts.gate_up_proj#{e}")).collect();
+        // `.native` keys (issue #134, from real `prep_ns` profiling
+        // data -- see `GpuMatmul::run_batched_sgemm`'s own doc comment):
+        // these closures hand back `tensor_bf16_bits_row`/`tensor_row`'s
+        // own raw, *un*-transposed bytes directly -- no
+        // `transpose_expert_slice`/`transpose_expert_slice_bf16` call at
+        // all -- since this method's own GPU call now tells cuBLAS to
+        // read gpt-oss's native on-disk layout as-is
+        // (`native_layout: true`). Must not share a cache key with
+        // `expert_mlp`'s single-call path just below (`total_tn > 1`,
+        // same tensors, but still the transposed layout every other
+        // family's weights use) -- the `.native` suffix keeps the two
+        // layouts' cached bytes from ever colliding under the same key,
+        // even across a prefill call and the decode calls that follow it
+        // in the same generation.
+        let gu_keys: Vec<String> = picks.iter().map(|&(e, _)| format!("{layer_idx}.mlp.experts.gate_up_proj#{e}.native")).collect();
         let gu_key_refs: Vec<&str> = gu_keys.iter().map(String::as_str).collect();
         let gu_int8: Vec<Int8Closure<'s>> = picks.iter().map(|_| Box::new(|| None) as Int8Closure<'s>).collect();
         let gu_bf16: Vec<Bf16Closure<'s>> = picks
             .iter()
-            .map(|&(e, _)| Box::new(move || self.tensor_bf16_bits_row(&layer.gate_up_w, e, d * 2 * ff).map(|fused| Self::transpose_expert_slice_bf16(&fused, d, 2 * ff))) as Bf16Closure<'s>)
+            .map(|&(e, _)| Box::new(move || self.tensor_bf16_bits_row(&layer.gate_up_w, e, d * 2 * ff).map(std::borrow::Cow::into_owned)) as Bf16Closure<'s>)
             .collect();
-        let gu_f32: Vec<F32Closure<'s>> = picks
-            .iter()
-            .map(|&(e, _)| Box::new(move || Self::transpose_expert_slice(&self.tensor_row(&layer.gate_up_w, e, d * 2 * ff), d, 2 * ff)) as F32Closure<'s>)
-            .collect();
-        let mut gate_up = self.matmul.try_matmul_wt_batched_cached_bf16_or_f32(&a_batch, &gu_key_refs, &gu_int8, &gu_bf16, &gu_f32, 1, d, 2 * ff)?;
+        let gu_f32: Vec<F32Closure<'s>> = picks.iter().map(|&(e, _)| Box::new(move || self.tensor_row(&layer.gate_up_w, e, d * 2 * ff).to_vec()) as F32Closure<'s>).collect();
+        let mut gate_up = self.matmul.try_matmul_wt_batched_cached_bf16_or_f32(&a_batch, &gu_key_refs, &gu_int8, &gu_bf16, &gu_f32, 1, d, 2 * ff, true)?;
 
         let limit = self.cfg.swiglu_limit;
         let alpha = self.cfg.swiglu_alpha;
@@ -650,19 +661,16 @@ impl GptOssModel {
             })
             .collect();
 
-        let down_keys: Vec<String> = picks.iter().map(|&(e, _)| format!("{layer_idx}.mlp.experts.down_proj#{e}")).collect();
+        let down_keys: Vec<String> = picks.iter().map(|&(e, _)| format!("{layer_idx}.mlp.experts.down_proj#{e}.native")).collect();
         let down_key_refs: Vec<&str> = down_keys.iter().map(String::as_str).collect();
         let down_int8: Vec<Int8Closure<'s>> = picks.iter().map(|_| Box::new(|| None) as Int8Closure<'s>).collect();
         let down_bf16: Vec<Bf16Closure<'s>> = picks
             .iter()
-            .map(|&(e, _)| Box::new(move || self.tensor_bf16_bits_row(&layer.down_w, e, ff * d).map(|fused| Self::transpose_expert_slice_bf16(&fused, ff, d))) as Bf16Closure<'s>)
+            .map(|&(e, _)| Box::new(move || self.tensor_bf16_bits_row(&layer.down_w, e, ff * d).map(std::borrow::Cow::into_owned)) as Bf16Closure<'s>)
             .collect();
-        let down_f32: Vec<F32Closure<'s>> = picks
-            .iter()
-            .map(|&(e, _)| Box::new(move || Self::transpose_expert_slice(&self.tensor_row(&layer.down_w, e, ff * d), ff, d)) as F32Closure<'s>)
-            .collect();
+        let down_f32: Vec<F32Closure<'s>> = picks.iter().map(|&(e, _)| Box::new(move || self.tensor_row(&layer.down_w, e, ff * d).to_vec()) as F32Closure<'s>).collect();
         let fused_slices: Vec<&[f32]> = fused.iter().map(|v| v.as_slice()).collect();
-        let mut down = self.matmul.try_matmul_wt_batched_cached_bf16_or_f32(&fused_slices, &down_key_refs, &down_int8, &down_bf16, &down_f32, 1, ff, d)?;
+        let mut down = self.matmul.try_matmul_wt_batched_cached_bf16_or_f32(&fused_slices, &down_key_refs, &down_int8, &down_bf16, &down_f32, 1, ff, d, true)?;
 
         let mut out = vec![0f32; d];
         for (i, &(e, weight)) in picks.iter().enumerate() {

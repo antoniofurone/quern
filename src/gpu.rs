@@ -967,6 +967,16 @@ impl Matmul {
     // closure, just a pair instead of a single value (int8 needs both
     // the data and its per-row scales), not a sign this needs factoring
     // into a named type for two call sites.
+    //
+    // `native_layout`: see `GpuMatmul::run_batched_sgemm`'s own doc
+    // comment. Every pre-#134 caller passes `false` (no behavior
+    // change); gpt-oss's `moe_single_token_batched_gpu` is the one
+    // `true` caller, and must use a cache key distinct from any other
+    // call site that might cache the *same* underlying tensor under
+    // `false` (e.g. its own `expert_mlp`'s single-call path, for
+    // `total_tn > 1`) -- the two layouts are not interchangeable bytes,
+    // and this dispatcher's cache doesn't know which layout a given key
+    // was last populated under.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub fn try_matmul_wt_batched_cached_bf16_or_f32<Wf, Wb, Wi, Ws>(
         &self,
@@ -978,6 +988,7 @@ impl Matmul {
         t: usize,
         n: usize,
         m: usize,
+        native_layout: bool,
     ) -> Option<Vec<Vec<f32>>>
     where
         Wf: std::ops::Deref<Target = [f32]>,
@@ -987,14 +998,14 @@ impl Matmul {
     {
         #[cfg(feature = "gpu")]
         if let Some(gpu) = &self.gpu {
-            match gpu.matmul_wt_batched_cached_bf16_or_f32(a_batch, keys, int8_w_batch, bf16_w_batch, f32_w_batch, t, n, m) {
+            match gpu.matmul_wt_batched_cached_bf16_or_f32(a_batch, keys, int8_w_batch, bf16_w_batch, f32_w_batch, t, n, m, native_layout) {
                 Ok(y) => return Some(y),
                 Err(e) => tracing::warn!(error = %e, "GPU batched int8/bf16/f32 matmul failed for this call; falling back to the CPU per-item path"),
             }
         }
         #[cfg(not(feature = "gpu"))]
         {
-            let _ = (a_batch, keys, int8_w_batch, bf16_w_batch, f32_w_batch, t, n, m);
+            let _ = (a_batch, keys, int8_w_batch, bf16_w_batch, f32_w_batch, t, n, m, native_layout);
         }
         None
     }
@@ -2006,7 +2017,16 @@ impl GpuMatmul {
     /// distinguishing identity from equality for caching purposes, see
     /// `matmul_wt_cached`'s own doc comment on `qwen3.rs`'s `tensor()`
     /// returning a fresh allocation each call under RAM pressure).
-    // 9 parameters, same clippy allowance and the same reasoning as
+    /// `native_layout` is forwarded verbatim to
+    /// [`GpuMatmul::run_batched_sgemm`] -- see that method's own doc
+    /// comment for what it selects and why. When `true`, every closure
+    /// here (and whatever this instance's BF16 cache already holds
+    /// under `keys[i]`, on a cache hit) must hand back the weight's
+    /// *raw*, un-transposed bytes, not `matmul_wt`-shaped
+    /// out-features-major ones -- the caller's responsibility, not
+    /// this method's, same as every other layout assumption this
+    /// dispatcher trusts its closures to uphold.
+    // 10 parameters, same clippy allowance and the same reasoning as
     // `Matmul::matmul_wt_cached_bf16_or_f32`'s own, plus the same
     // `int8_w_batch` type-complexity allowance as
     // `Matmul::try_matmul_wt_batched_cached_bf16_or_f32`'s own (this is
@@ -2022,6 +2042,7 @@ impl GpuMatmul {
         t: usize,
         n: usize,
         m: usize,
+        native_layout: bool,
     ) -> Result<Vec<Vec<f32>>, String>
     where
         Wf: std::ops::Deref<Target = [f32]>,
@@ -2090,7 +2111,7 @@ impl GpuMatmul {
             };
             w_dev.push(dev);
         }
-        self.run_batched_sgemm(&stream, a_batch, w_dev, t, n, m)
+        self.run_batched_sgemm(&stream, a_batch, w_dev, t, n, m, native_layout)
     }
 
     /// Uploads `key`'s raw BF16 bits (via [`GpuMatmul::cached_upload_bf16`],
@@ -2171,7 +2192,33 @@ impl GpuMatmul {
     /// original `f32`-only version, folded into #116's version instead
     /// of kept alongside it) doesn't have to duplicate everything from
     /// here on.
-    fn run_batched_sgemm(&self, stream: &Arc<CudaStream>, a_batch: &[&[f32]], w_dev: Vec<Arc<CudaSlice<f32>>>, t: usize, n: usize, m: usize) -> Result<Vec<Vec<f32>>, String> {
+    ///
+    /// `native_layout` (issue #134, from real profiling data: see
+    /// `GptOssModel::transpose_expert_slice`'s own doc comment) selects
+    /// which of two *already on-device, bit-identical-either-way*
+    /// `w_dev` buffer layouts cuBLAS is told to expect, with no device
+    /// work of its own:
+    /// - `false` (every family before gpt-oss, and gpt-oss's own
+    ///   single-call `expert_mlp` path): `w_dev` holds each weight
+    ///   *out-features-major* (`[m, n]` row-major, i.e. the standard HF
+    ///   `nn.Linear` layout) -- `transa=CUBLAS_OP_T, lda=n`, matching
+    ///   `matmul_wt`'s own documented row-major-as-column-major-
+    ///   transpose identity.
+    /// - `true` (gpt-oss's fused expert tensors, when the caller's own
+    ///   closures hand this method their *raw*, un-transposed bytes):
+    ///   `w_dev` holds each weight *in-features-major* (`[n, m]` row-
+    ///   major -- gpt-oss's own on-disk layout, unchanged) --
+    ///   `transa=CUBLAS_OP_N, lda=m`. A `[n, m]` row-major buffer is
+    ///   bit-identical to an `(m, n)` column-major buffer with `lda=m`
+    ///   (same identity `matmul_wt`'s comment already relies on, just
+    ///   with the dimensions swapped), so cuBLAS reads exactly the
+    ///   right `m`x`n` operand straight from the untouched upload --
+    ///   skipping `transpose_expert_slice`/`transpose_expert_slice_bf16`
+    ///   entirely, which real RunPod profiling (issue #134's
+    ///   `prep_ns` counter) found was ~80% of this family's own
+    ///   `experts_ms` wall-clock time on the batched decode path.
+    #[allow(clippy::too_many_arguments)]
+    fn run_batched_sgemm(&self, stream: &Arc<CudaStream>, a_batch: &[&[f32]], w_dev: Vec<Arc<CudaSlice<f32>>>, t: usize, n: usize, m: usize, native_layout: bool) -> Result<Vec<Vec<f32>>, String> {
         let batch_size = w_dev.len();
 
         // Upload each distinct `a` slice (by host pointer identity) once,
@@ -2258,18 +2305,23 @@ impl GpuMatmul {
         // call's `m`/`n`/`k` imply. `records` (held alive above, not yet
         // dropped) keeps every one of those addresses valid for the
         // duration of this call.
+        let (weight_transa, weight_lda) = if native_layout {
+            (cublasOperation_t::CUBLAS_OP_N, m as i32)
+        } else {
+            (cublasOperation_t::CUBLAS_OP_T, n as i32)
+        };
         let gemm_start = std::time::Instant::now();
         let status = unsafe {
             cublasSgemmBatched(
                 *self.blas.handle(),
-                cublasOperation_t::CUBLAS_OP_T,
+                weight_transa,
                 cublasOperation_t::CUBLAS_OP_N,
                 m as i32,
                 t as i32,
                 n as i32,
                 &alpha as *const f32,
                 weight_arr_addr as *const *const f32,
-                n as i32,
+                weight_lda,
                 act_arr_addr as *const *const f32,
                 n as i32,
                 &beta as *const f32,
@@ -3203,7 +3255,7 @@ mod tests {
         let f32_closures: Vec<Box<dyn Fn() -> Vec<f32>>> = w_f32.iter().cloned().map(|w| Box::new(move || w.clone()) as Box<dyn Fn() -> Vec<f32>>).collect();
 
         let actual = gpu
-            .matmul_wt_batched_cached_bf16_or_f32(&a_batch, &key_refs, &int8_closures, &bf16_closures, &f32_closures, t, n, m)
+            .matmul_wt_batched_cached_bf16_or_f32(&a_batch, &key_refs, &int8_closures, &bf16_closures, &f32_closures, t, n, m, false)
             .expect("batched widen+gemm should succeed on a real device");
 
         assert_eq!(actual.len(), expected.len());
@@ -3257,14 +3309,120 @@ mod tests {
             })
             .collect();
 
-        gpu.matmul_wt_batched_cached_bf16_or_f32(&a_batch, &key_refs, &int8_closures, &counting_bf16_closures, &f32_closures, t, n, m)
+        gpu.matmul_wt_batched_cached_bf16_or_f32(&a_batch, &key_refs, &int8_closures, &counting_bf16_closures, &f32_closures, t, n, m, false)
             .expect("batched widen+gemm should succeed on a real device");
         assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), batch_size as u64, "first call: every index is a miss, so every bf16_w_batch[i] must run exactly once");
 
         for _ in 0..3 {
-            gpu.matmul_wt_batched_cached_bf16_or_f32(&a_batch, &key_refs, &int8_closures, &counting_bf16_closures, &f32_closures, t, n, m)
+            gpu.matmul_wt_batched_cached_bf16_or_f32(&a_batch, &key_refs, &int8_closures, &counting_bf16_closures, &f32_closures, t, n, m, false)
                 .expect("batched widen+gemm should succeed on a real device");
         }
         assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), batch_size as u64, "every later call is a GPU cache hit for every index, so bf16_w_batch[i] must never run again");
+    }
+
+    /// `native_layout: true` (issue #134, from real `prep_ns` profiling
+    /// data -- see `GpuMatmul::run_batched_sgemm`'s own doc comment):
+    /// gpt-oss's `moe_single_token_batched_gpu` hands this dispatcher
+    /// raw, un-transposed `[n, m]` row-major bytes directly, so the
+    /// correct CPU reference is `ops::matmul` (the native-layout
+    /// contract), not `ops::matmul_wt` (every other call's own
+    /// out-features-major contract, exercised by
+    /// `matmul_wt_batched_cached_bf16_or_f32_matches_cpu_on_a_mixed_batch`
+    /// above). Deliberately non-square (`n != m`) -- a transposed-vs-
+    /// native `lda`/`transa` mixup would silently read past one
+    /// dimension's own bytes and into the next weight's (or past the
+    /// buffer's own end) the moment the two dimensions differ, where a
+    /// square matrix would hide the bug. Covers both `t == 1` (decode,
+    /// `moe_single_token_batched_gpu`'s own real shape) and `t > 1`
+    /// (batch) in one test, each under its own keys so neither call
+    /// can accidentally reuse the other's cached bytes.
+    #[test]
+    #[cfg(feature = "gpu")]
+    #[allow(clippy::type_complexity)]
+    fn matmul_wt_batched_cached_bf16_or_f32_native_layout_matches_cpu_matmul_for_decode_and_batch() {
+        if !available() {
+            eprintln!("skipping: no CUDA device available");
+            return;
+        }
+        let (n, m) = (5, 7);
+        let mut rng = crate::rng::Rng::new(134);
+        let batch_size = 3;
+
+        for (label, t) in [("decode", 1usize), ("batch", 4usize)] {
+            let a: Vec<f32> = (0..t * n).map(|_| rng.uniform() * 2.0 - 1.0).collect();
+            let a_batch: Vec<&[f32]> = (0..batch_size).map(|_| a.as_slice()).collect();
+            // Index 0 is BF16-on-disk (truncated, so the CPU reference
+            // matches exactly what the widen kernel reconstructs);
+            // index 1 is f32-on-disk; index 2 is BF16 again -- same
+            // "don't always pick the same path" alternation as the
+            // mixed-batch test above.
+            let mut w_native: Vec<Vec<f32>> = Vec::with_capacity(batch_size);
+            let mut w_bits: Vec<Vec<u16>> = Vec::with_capacity(batch_size);
+            let mut expected: Vec<Vec<f32>> = Vec::with_capacity(batch_size);
+            for i in 0..batch_size {
+                // Native, un-transposed layout: `[n, m]` row-major, the
+                // same shape `ops::matmul`'s own `w` parameter expects.
+                let raw: Vec<f32> = (0..n * m).map(|_| rng.uniform() * 2.0 - 1.0).collect();
+                if i == 1 {
+                    expected.push(crate::ops::matmul(&a, &raw, t, n, m));
+                    w_native.push(raw);
+                    w_bits.push(Vec::new());
+                } else {
+                    let bits: Vec<u16> = raw.iter().map(|f| (f.to_bits() >> 16) as u16).collect();
+                    let truncated: Vec<f32> = bits.iter().map(|&b| f32::from_bits((b as u32) << 16)).collect();
+                    expected.push(crate::ops::matmul(&a, &truncated, t, n, m));
+                    w_bits.push(bits);
+                    w_native.push(Vec::new());
+                }
+            }
+
+            let gpu = GpuMatmul::new(DEFAULT_MAX_VRAM_PCT).expect("device available per the check above");
+            let keys: Vec<String> = (0..batch_size).map(|i| format!("native.{label}.weight.{i}")).collect();
+            let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+            let int8_closures: Vec<Box<dyn Fn() -> Option<(Vec<i8>, Vec<f32>)>>> = (0..batch_size).map(|_| Box::new(|| None) as Box<dyn Fn() -> Option<(Vec<i8>, Vec<f32>)>>).collect();
+            let calls = std::sync::atomic::AtomicU64::new(0);
+            let bf16_closures: Vec<Box<dyn Fn() -> Option<Vec<u16>>>> = w_bits
+                .iter()
+                .cloned()
+                .map(|bits| {
+                    let calls = &calls;
+                    Box::new(move || {
+                        if bits.is_empty() {
+                            None
+                        } else {
+                            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            Some(bits.clone())
+                        }
+                    }) as Box<dyn Fn() -> Option<Vec<u16>>>
+                })
+                .collect();
+            let f32_closures: Vec<Box<dyn Fn() -> Vec<f32>>> = w_native.iter().cloned().map(|w| Box::new(move || w.clone()) as Box<dyn Fn() -> Vec<f32>>).collect();
+
+            let actual = gpu
+                .matmul_wt_batched_cached_bf16_or_f32(&a_batch, &key_refs, &int8_closures, &bf16_closures, &f32_closures, t, n, m, true)
+                .unwrap_or_else(|e| panic!("[{label}] native-layout batched widen+gemm should succeed on a real device: {e}"));
+            assert_eq!(actual.len(), expected.len(), "[{label}]");
+            for (i, (e, g)) in expected.iter().zip(actual.iter()).enumerate() {
+                for (ev, gv) in e.iter().zip(g.iter()) {
+                    assert!((ev - gv).abs() < 1e-3, "[{label}] batch index {i}: expected {ev}, got {gv}");
+                }
+            }
+            assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 2, "[{label}] first call: both BF16 indices are a miss, so each bf16_w_batch[i] runs exactly once");
+
+            // Cache-hit repeat: `peek_bf16`'s widen-on-hit path never
+            // calls `bf16_w_batch[i]()` again, but must still produce
+            // the exact same `native_layout` result -- confirms the
+            // layout choice isn't somehow only correct on the fresh-
+            // upload path.
+            let actual_again = gpu
+                .matmul_wt_batched_cached_bf16_or_f32(&a_batch, &key_refs, &int8_closures, &bf16_closures, &f32_closures, t, n, m, true)
+                .unwrap_or_else(|e| panic!("[{label}] native-layout batched widen+gemm (cache hit) should succeed on a real device: {e}"));
+            assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 2, "[{label}] second call: every index is a GPU cache hit, so bf16_w_batch[i] must not run again");
+            for (i, (e, g)) in expected.iter().zip(actual_again.iter()).enumerate() {
+                for (ev, gv) in e.iter().zip(g.iter()) {
+                    assert!((ev - gv).abs() < 1e-3, "[{label}] (cache hit) batch index {i}: expected {ev}, got {gv}");
+                }
+            }
+        }
     }
 }

@@ -572,7 +572,7 @@ impl Qwen3Model {
                 Box::new(move || self.tensor(name)) as Box<dyn Fn() -> TensorView<'s> + 's>
             })
             .collect();
-        let mut gate = self.matmul.try_matmul_wt_batched_cached_bf16_or_f32(&a_batch, &gate_keys, &gate_int8_closures, &gate_bf16_closures, &gate_f32_closures, 1, d, ff)?;
+        let mut gate = self.matmul.try_matmul_wt_batched_cached_bf16_or_f32(&a_batch, &gate_keys, &gate_int8_closures, &gate_bf16_closures, &gate_f32_closures, 1, d, ff, false)?;
 
         let up_keys: Vec<&str> = picks.iter().map(|&(e, _)| experts[e].up_w.as_str()).collect();
         let up_int8_closures: Vec<Int8QuantizedClosure<'s>> = picks
@@ -596,7 +596,7 @@ impl Qwen3Model {
                 Box::new(move || self.tensor(name)) as Box<dyn Fn() -> TensorView<'s> + 's>
             })
             .collect();
-        let up = self.matmul.try_matmul_wt_batched_cached_bf16_or_f32(&a_batch, &up_keys, &up_int8_closures, &up_bf16_closures, &up_f32_closures, 1, d, ff)?;
+        let up = self.matmul.try_matmul_wt_batched_cached_bf16_or_f32(&a_batch, &up_keys, &up_int8_closures, &up_bf16_closures, &up_f32_closures, 1, d, ff, false)?;
 
         let fused: Vec<Vec<f32>> = gate
             .iter_mut()
@@ -632,7 +632,7 @@ impl Qwen3Model {
             })
             .collect();
         let fused_slices: Vec<&[f32]> = fused.iter().map(|v| v.as_slice()).collect();
-        let down = self.matmul.try_matmul_wt_batched_cached_bf16_or_f32(&fused_slices, &down_keys, &down_int8_closures, &down_bf16_closures, &down_f32_closures, 1, ff, d)?;
+        let down = self.matmul.try_matmul_wt_batched_cached_bf16_or_f32(&fused_slices, &down_keys, &down_int8_closures, &down_bf16_closures, &down_f32_closures, 1, ff, d, false)?;
 
         Some(down)
     }
