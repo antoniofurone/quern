@@ -73,6 +73,12 @@ source "$HOME/.cargo/env"
 rustc --version | tee -a "$RESULT_FILE"
 
 command -v python3 >/dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq python3; }
+# GNU time (not bash's own builtin `time`, which can't report RSS) --
+# issue #134's expert-row-cache follow-up: peak RAM is the one figure
+# this script couldn't report before, needed to confirm the new cache's
+# explicit budget partition (GptOssModel::load's own moe_cache_budget)
+# doesn't push real usage over --max-ram-pct's limit.
+command -v /usr/bin/time >/dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq time; }
 
 echo "== Cloning quern @ $BRANCH ==" | tee -a "$RESULT_FILE"
 git clone --quiet --branch "$BRANCH" --depth 1 https://github.com/antoniofurone/quern.git "$HOME/quern"
@@ -112,6 +118,7 @@ for RUN_MODE in "${MODES_TO_RUN[@]}"; do
     GPU_FLAG="--gpu"
   fi
   LOG_FILE="$HOME/quern-gpt-oss-profile-run-$RUN_MODE.log"
+  TIME_FILE="$HOME/quern-gpt-oss-profile-time-$RUN_MODE.log"
 
   echo "== Generation ($MAX_TOKENS tokens, mode=$RUN_MODE, RUST_LOG=debug) ==" | tee -a "$RESULT_FILE"
   set +e
@@ -120,7 +127,11 @@ for RUN_MODE in "${MODES_TO_RUN[@]}"; do
   # reaches the diagnostic code at all), and only an extra GPU-cache
   # lock peek per expert lookup on the --gpu path -- acceptable for a
   # single diagnostic run like this one, not left on by default.
-  QUERN_LOG_FORMAT=json RUST_LOG=debug QUERN_GPT_OSS_MOE_KEY_DIAG=1 "$HOME/quern/target/release/quern" --model-dir "$MODEL_DIR" --seed 42 --temp 0 --max "$MAX_TOKENS" $GPU_FLAG "$PROMPT" \
+  # `/usr/bin/time -v -o "$TIME_FILE"` writes *its own* report to a
+  # separate file (not stderr), so it never mixes into the
+  # RUST_LOG=debug JSON lines the analyzer below parses out of
+  # LOG_FILE.
+  /usr/bin/time -v -o "$TIME_FILE" -- env QUERN_LOG_FORMAT=json RUST_LOG=debug QUERN_GPT_OSS_MOE_KEY_DIAG=1 "$HOME/quern/target/release/quern" --model-dir "$MODEL_DIR" --seed 42 --temp 0 --max "$MAX_TOKENS" $GPU_FLAG "$PROMPT" \
     </dev/null >"$LOG_FILE" 2>&1
   RUN_EXIT=$?
   set -e
@@ -132,6 +143,8 @@ for RUN_MODE in "${MODES_TO_RUN[@]}"; do
   fi
   echo "== Generated text (mode=$RUN_MODE) ==" | tee -a "$RESULT_FILE"
   grep -v '"message":"forward' "$LOG_FILE" | tail -5 | tee -a "$RESULT_FILE"
+  echo "== Peak RSS, mode=$RUN_MODE (issue #134's expert-row-cache RAM-pressure check) ==" | tee -a "$RESULT_FILE"
+  grep "Maximum resident set size" "$TIME_FILE" | tee -a "$RESULT_FILE"
 
   echo "== Per-decode-step breakdown, mode=$RUN_MODE (prefill excluded) ==" | tee -a "$RESULT_FILE"
   python3 "$HOME/quern/cloud/runpod/remote/analyze_gpt_oss_breakdown.py" "$LOG_FILE" | tee -a "$RESULT_FILE"
