@@ -50,9 +50,27 @@ CUMULATIVE_FIELDS = [
     # counterpart to gpu_prep_ns, see GptOssModel::cpu_moe_decode_ns's
     # own doc comment -- both stay 0 for the lifetime of a --gpu run.
     "cpu_moe_decode_ns", "cpu_moe_matmul_ns",
+    # Per-thread (RUSAGE_THREAD) minor/major page-fault deltas across
+    # the same tensor_row calls cpu_moe_decode_ns times -- separates
+    # real disk I/O (major) from in-memory BF16->F32 conversion that
+    # merely touched an already-resident page (minor).
+    "cpu_moe_decode_minflt", "cpu_moe_decode_majflt",
+    # Snapshot, not additive (GpuMatmul::weight_cache_bf16_budget_bytes
+    # -- see its own doc comment): read the last record's own value as
+    # an absolute figure, never subtract between records.
+    "gpu_cache_bf16_budget_bytes",
 ]
 FIELD_RE = {name: re.compile(rf'"{name}":(-?[\d.]+)') for name in PER_CALL_FIELDS + CUMULATIVE_FIELDS}
-WINDOW = 1600
+# moe_trace_delta is a string field (MoeKeyDiag::trace_delta_str), not
+# numeric -- its own regex, and a much wider WINDOW than the numeric
+# fields need: at up to ~192 record() calls per decode step (4 experts
+# x 2 projections x 24 layers), each trace entry ~40-50 chars, a single
+# busy step's own delta can run well past the original 1600-char window
+# this script used before this field existed, which would silently cut
+# off whatever field happened to be declared after it in the same
+# tracing::debug! call (gpu_cache_bf16_budget_bytes).
+TRACE_DELTA_RE = re.compile(r'"moe_trace_delta":"([^"]*)"')
+WINDOW = 65536
 
 records = []
 for m in re.finditer(r'"message":"gpt-oss forward_batch breakdown"', text):
@@ -63,6 +81,8 @@ for m in re.finditer(r'"message":"gpt-oss forward_batch breakdown"', text):
         if fm:
             val = fm.group(1)
             fields[name] = float(val) if "." in val else int(val)
+    tm = TRACE_DELTA_RE.search(window)
+    fields["moe_trace_delta"] = tm.group(1) if tm else ""
     if "total_tn" in fields and "attn_ms" in fields and "experts_ms" in fields:
         records.append(fields)
 
@@ -182,6 +202,9 @@ if "cpu_moe_decode_ns" in decode[-1] and "cpu_moe_decode_ns" in prefill:
     print(f"  decode={cpu_decode_ns/1e6:.2f}ms  matmul={cpu_matmul_ns/1e6:.2f}ms  (sum={cpu_total_ns/1e6:.2f}ms)")
     if cpu_total_ns > 0:
         print(f"  share: decode={100*cpu_decode_ns/cpu_total_ns:.1f}%  matmul={100*cpu_matmul_ns/cpu_total_ns:.1f}%")
+    minflt = decode[-1].get("cpu_moe_decode_minflt", 0) - steady_prev.get("cpu_moe_decode_minflt", 0)
+    majflt = decode[-1].get("cpu_moe_decode_majflt", 0) - steady_prev.get("cpu_moe_decode_majflt", 0)
+    print(f"  page faults during that decode_ns window: minor(already in page cache)={minflt}  major(real disk read)={majflt} -- RUSAGE_THREAD, this thread only")
 
 if "gpu_cache_hits" in decode[-1] and "gpu_cache_hits" in prefill:
     hits = decode[-1]["gpu_cache_hits"] - prefill["gpu_cache_hits"]
@@ -227,3 +250,122 @@ if "moe_total_picks" in decode[-1]:
     if total_picks:
         print(f"  reused_from_prev_step={reused}/{total_picks} ({100*reused/total_picks:.1f}%) -- of each step's picks, how many were also picked by that same layer's immediately preceding step")
     print(f"  distinct_(layer,expert)_pairs_touched={distinct}  max_picks_for_a_single_pair={max_picks} -- concentration: how few pairs account for how many picks overall")
+
+# Trace-based cache-policy simulation (issue #134's follow-up to the
+# 46.1% step-to-step reuse figure above: that number shows locality
+# exists, but not that a different eviction policy than plain LRU would
+# actually turn more of it into real hits -- replay the real access
+# sequence, in order, under a couple of policies at the *same* byte
+# budget the real run used, and compare). Only meaningful for a --gpu
+# run with QUERN_GPT_OSS_MOE_KEY_DIAG set -- every record's own
+# moe_trace_delta is "" otherwise, so `trace` ends up empty below and
+# this whole section is skipped.
+trace = []
+for rec in records:
+    delta = rec.get("moe_trace_delta", "")
+    if not delta:
+        continue
+    for entry in delta.split(";"):
+        key, byte_len, hit = entry.rsplit(",", 2)
+        trace.append((key, int(byte_len), hit == "1"))
+
+if trace:
+    budget = next((rec["gpu_cache_bf16_budget_bytes"] for rec in reversed(records) if rec.get("gpu_cache_bf16_budget_bytes", 0) > 0), 0)
+    real_hits = sum(1 for _, _, hit in trace if hit)
+    print("")
+    print(f"Trace-based cache-policy simulation over all {len(trace)} recorded accesses (real hit_rate={100*real_hits/len(trace):.1f}%, budget={budget/1e6:.1f} MB from the run's own gpu_cache_bf16_budget_bytes):")
+
+    def simulate_lru(trace, budget):
+        order = []  # key, most-recently-used at the end
+        sizes = {}
+        used = 0
+        hits = 0
+        for key, byte_len, _real_hit in trace:
+            if key in sizes:
+                hits += 1
+                order.remove(key)
+                order.append(key)
+                continue
+            while used + byte_len > budget and order:
+                evicted = order.pop(0)
+                used -= sizes.pop(evicted)
+            if byte_len <= budget:
+                sizes[key] = byte_len
+                used += byte_len
+                order.append(key)
+        return hits
+
+    def simulate_lfu(trace, budget):
+        freq = {}
+        sizes = {}
+        last_used = {}
+        used = 0
+        hits = 0
+        clock = 0
+        for key, byte_len, _real_hit in trace:
+            clock += 1
+            if key in sizes:
+                hits += 1
+                freq[key] += 1
+                last_used[key] = clock
+                continue
+            while used + byte_len > budget and sizes:
+                victim = min(sizes, key=lambda k: (freq[k], last_used[k]))
+                used -= sizes.pop(victim)
+                del freq[victim]
+                del last_used[victim]
+            if byte_len <= budget:
+                sizes[key] = byte_len
+                used += byte_len
+                freq[key] = 1
+                last_used[key] = clock
+        return hits
+
+    if budget > 0:
+        lru_hits = simulate_lru(trace, budget)
+        lfu_hits = simulate_lfu(trace, budget)
+        print(f"  simulated LRU: {lru_hits}/{len(trace)} ({100*lru_hits/len(trace):.1f}%) -- sanity check against the real hit_rate above (the real cache evicts across this *and* two other, mostly-idle-for-gpt-oss caches sharing one combined budget, so an exact match isn't guaranteed)")
+        print(f"  simulated LFU: {lfu_hits}/{len(trace)} ({100*lfu_hits/len(trace):.1f}%) -- same trace, same budget, frequency+recency eviction instead of pure recency")
+        if lfu_hits > lru_hits:
+            print(f"  -> LFU beats LRU by {lfu_hits - lru_hits} hits ({100*(lfu_hits-lru_hits)/len(trace):.1f} pp) on this real trace: a smarter policy would help, not just a bigger budget")
+        elif lfu_hits < lru_hits:
+            print(f"  -> LRU beats LFU by {lru_hits - lfu_hits} hits ({100*(lru_hits-lfu_hits)/len(trace):.1f} pp) on this real trace")
+        else:
+            print("  -> no difference between the two policies on this real trace")
+    else:
+        print("  (no nonzero gpu_cache_bf16_budget_bytes found in the log -- skipping the simulation)")
+
+    # Reuse distance (stack distance): for each access after the first
+    # to a given key, how many *distinct* other keys were accessed since
+    # the previous access to this same key -- 0 means it was the very
+    # last thing accessed (perfect temporal locality for this key), a
+    # large number means something closer to uniform-random reuse.
+    last_seen_at = {}
+    distances = []
+    distinct_seen = []  # distinct_seen[i] = number of distinct keys seen by access i (exclusive)
+    seen_so_far = set()
+    for i, (key, _byte_len, _hit) in enumerate(trace):
+        distinct_seen.append(len(seen_so_far))
+        seen_so_far.add(key)
+        if key in last_seen_at:
+            prev_i = last_seen_at[key]
+            distances.append(distinct_seen[i] - distinct_seen[prev_i])
+        last_seen_at[key] = i
+    if distances:
+        distances.sort()
+
+
+        def pct(p):
+            idx = min(len(distances) - 1, int(p * len(distances)))
+            return distances[idx]
+
+        buckets = [(0, 10), (10, 50), (50, 200), (200, None)]
+        print(f"  reuse distance (distinct keys seen between two accesses of the same key), over {len(distances)} re-accesses: median={pct(0.5)}  p90={pct(0.9)}  max={distances[-1]}")
+        for lo, hi in buckets:
+            if hi is None:
+                count = sum(1 for d in distances if d >= lo)
+                label = f">={lo}"
+            else:
+                count = sum(1 for d in distances if lo <= d < hi)
+                label = f"{lo}-{hi}"
+            print(f"    distance {label}: {count} ({100*count/len(distances):.1f}%)")

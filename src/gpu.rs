@@ -1063,6 +1063,20 @@ impl Matmul {
         }
     }
 
+    /// The BF16 weight cache's own currently-configured byte budget, or
+    /// `None` on the CPU path -- see `GpuMatmul::weight_cache_bf16_budget_bytes`'s
+    /// own doc comment.
+    pub fn gpu_cache_bf16_budget_bytes(&self) -> Option<u64> {
+        #[cfg(feature = "gpu")]
+        {
+            self.gpu.as_deref().map(GpuMatmul::weight_cache_bf16_budget_bytes)
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            None
+        }
+    }
+
     /// GPU/CPU dispatcher for `ops::causal_gqa_attention` (issue #153,
     /// see this module's own doc comment) -- every arch module's
     /// `forward`/`forward_batch` calls this instead of
@@ -1445,6 +1459,23 @@ impl GpuMatmul {
     pub fn timing_stats(&self) -> (u64, u64, u64, u64, u64) {
         use std::sync::atomic::Ordering::Relaxed;
         (self.upload_ns.load(Relaxed), self.gemm_ns.load(Relaxed), self.dtoh_ns.load(Relaxed), self.convert_ns.load(Relaxed), self.prep_ns.load(Relaxed))
+    }
+
+    /// `weight_cache_bf16`'s own currently-configured byte budget
+    /// (issue #134's locality-diagnostic follow-up: a trace-based
+    /// policy simulation needs the *same* budget the real cache
+    /// enforced to be a fair comparison). Not `weight_cache`'s or
+    /// `weight_cache_int8`'s own budget -- gpt-oss's MoE experts live
+    /// exclusively in the BF16 cache, never the F32 or INT8 ones (see
+    /// `expert_mlp`/`moe_single_token_batched_gpu`'s own calls, which
+    /// only ever pass a BF16 closure for the weight that matters here).
+    /// This is the budget as last set by `set_budget_bytes` on an
+    /// insert, not necessarily identical to what
+    /// `live_combined_budget_bytes` would compute for this exact
+    /// instant -- close enough for a diagnostic snapshot, not meant to
+    /// be read on every call the way the cache's own live recompute is.
+    pub fn weight_cache_bf16_budget_bytes(&self) -> u64 {
+        self.weight_cache_bf16.lock().unwrap().budget_bytes()
     }
 
     /// The byte budget `weight_cache`, `weight_cache_bf16` and (issue

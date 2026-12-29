@@ -200,6 +200,33 @@ pub struct GptOssModel {
     /// `MoeKeyDiag`.
     cpu_moe_decode_ns: std::sync::atomic::AtomicU64,
     cpu_moe_matmul_ns: std::sync::atomic::AtomicU64,
+    /// Per-thread (`RUSAGE_THREAD`, not `RUSAGE_SELF` -- a Copilot-review
+    /// request on the first version of this profiling pass: separate
+    /// out real disk I/O from pure in-memory BF16->F32 conversion, which
+    /// `cpu_moe_decode_ns` alone can't tell apart) minor/major page-fault
+    /// deltas across the same `tensor_row` calls `cpu_moe_decode_ns`
+    /// times: a minor fault means the page was already in the OS page
+    /// cache, just not yet mapped into this process; a major fault means
+    /// a real read from disk. `RUSAGE_THREAD`, not the process-wide
+    /// `RUSAGE_SELF`, so this stays meaningful even if `quern serve
+    /// --max-concurrent` runs more than one request's own forward pass
+    /// at once on this model -- still only correct for a single-
+    /// sequence, single-shot profiling run like this diagnostic is meant
+    /// for, same caveat as `MoeKeyDiag`'s own.
+    cpu_moe_decode_minflt: std::sync::atomic::AtomicU64,
+    cpu_moe_decode_majflt: std::sync::atomic::AtomicU64,
+}
+
+/// `(minor, major)` page-fault counts for the calling thread so far
+/// (`getrusage(RUSAGE_THREAD, ...)`), for `cpu_moe_decode_minflt`/
+/// `cpu_moe_decode_majflt` to diff across a `tensor_row` call.
+fn thread_page_faults() -> (u64, u64) {
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut usage) };
+    if rc != 0 {
+        return (0, 0);
+    }
+    (usage.ru_minflt as u64, usage.ru_majflt as u64)
 }
 
 /// Opt-in (env var `QUERN_GPT_OSS_MOE_KEY_DIAG`, checked once at
@@ -267,6 +294,21 @@ struct MoeKeyDiag {
     /// locality," not just "is routing concentrated on a few experts
     /// overall" (`selection_counts` answers that second question).
     reused_from_prev_step: std::sync::atomic::AtomicU64,
+    /// The full ordered sequence of `record` calls -- `(key, byte_len,
+    /// was_hit)`, in call order, every one of them, not just the
+    /// misses -- so a real run's cache behavior can be replayed offline
+    /// against a *different* eviction policy at the *same* budget
+    /// (issue #134's follow-up to the locality fields above: a 46.1%
+    /// step-to-step reuse rate shows locality exists, but not that any
+    /// particular alternative to plain LRU would actually turn more of
+    /// it into hits -- that needs a real trace-based simulation, not a
+    /// guess). `trace_log_pos` tracks how much of this `Vec` the
+    /// caller's own debug-log line has already emitted, so each
+    /// `forward_batch` call logs only the entries added since the
+    /// previous one (same delta-logging shape as every other
+    /// per-call field in this module), not the whole trace over again.
+    access_trace: std::sync::Mutex<Vec<(String, u64, bool)>>,
+    trace_log_pos: std::sync::atomic::AtomicUsize,
 }
 
 impl MoeKeyDiag {
@@ -282,6 +324,7 @@ impl MoeKeyDiag {
     /// see the cache already updated by that call and misclassify
     /// every miss as a hit.
     fn record(&self, key: &str, logical: (usize, bool, usize), byte_len: u64, resident: bool) {
+        self.access_trace.lock().unwrap().push((key.to_string(), byte_len, resident));
         if resident {
             return;
         }
@@ -362,6 +405,25 @@ impl MoeKeyDiag {
         let max_count = counts.values().copied().max().unwrap_or(0);
         (self.total_picks.load(Relaxed), self.reused_from_prev_step.load(Relaxed), distinct, max_count)
     }
+
+    /// Every `(key, byte_len, was_hit)` entry `record` has pushed to
+    /// `access_trace` since the last call to this method, formatted as
+    /// `key,byte_len,hit;key,byte_len,hit;...` (`hit` is `1`/`0`) --
+    /// `;`/`,` never appear in a real cache key (see this module's own
+    /// `#{expert}.native`-style key format), so no escaping is needed.
+    /// Empty string if nothing new since the last call. Advances
+    /// `trace_log_pos` as a side effect -- call once per `forward_batch`
+    /// invocation, same as every other delta-logged field here, not
+    /// from more than one place.
+    fn trace_delta_str(&self) -> String {
+        use std::sync::atomic::Ordering::Relaxed;
+        let trace = self.access_trace.lock().unwrap();
+        let pos = self.trace_log_pos.load(Relaxed);
+        let delta = &trace[pos.min(trace.len())..];
+        let s = delta.iter().map(|(k, b, hit)| format!("{k},{b},{}", u8::from(*hit))).collect::<Vec<_>>().join(";");
+        self.trace_log_pos.store(trace.len(), Relaxed);
+        s
+    }
 }
 
 #[cfg(test)]
@@ -421,6 +483,22 @@ mod moe_key_diag_tests {
         // (0,1):1 (0,2):2 (0,3):2 (0,4):1 (1,1):1 (1,2):1 (1,3):1 -- 7 distinct pairs.
         assert_eq!(distinct, 7);
         assert_eq!(max_count, 2, "(0,2) and (0,3) were each picked twice");
+    }
+
+    /// Two `record` calls (a resident hit, then a real miss), one
+    /// `trace_delta_str` call in between to confirm it only emits
+    /// what's new since the *previous* call (the resident hit is
+    /// included too -- the trace is every call, not just misses), then
+    /// a second, empty call after no new activity.
+    #[test]
+    fn trace_delta_str_emits_only_what_is_new_since_the_last_call() {
+        let diag = MoeKeyDiag::default();
+        diag.record("a.native", (0, false, 1), 10, true);
+        assert_eq!(diag.trace_delta_str(), "a.native,10,1");
+        assert_eq!(diag.trace_delta_str(), "", "nothing new since the previous call");
+        diag.record("b.native", (0, true, 2), 20, false);
+        diag.record("a.native", (0, false, 1), 10, false);
+        assert_eq!(diag.trace_delta_str(), "b.native,20,0;a.native,10,0");
     }
 }
 
@@ -635,6 +713,8 @@ impl GptOssModel {
             moe_key_diag,
             cpu_moe_decode_ns: std::sync::atomic::AtomicU64::new(0),
             cpu_moe_matmul_ns: std::sync::atomic::AtomicU64::new(0),
+            cpu_moe_decode_minflt: std::sync::atomic::AtomicU64::new(0),
+            cpu_moe_decode_majflt: std::sync::atomic::AtomicU64::new(0),
         };
 
         let bpe = Bpe::load_gpt_oss(&join(dir, "tokenizer.json"))?;
@@ -747,16 +827,24 @@ impl GptOssModel {
         if !self.matmul.is_gpu_active() {
             use std::sync::atomic::Ordering::Relaxed;
             let t0 = Instant::now();
+            let (minflt0, majflt0) = thread_page_faults();
             let gate_up_fused = self.tensor_row(&layer.gate_up_w, expert_idx, d * 2 * ff);
+            let (minflt1, majflt1) = thread_page_faults();
             self.cpu_moe_decode_ns.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+            self.cpu_moe_decode_minflt.fetch_add(minflt1.saturating_sub(minflt0), Relaxed);
+            self.cpu_moe_decode_majflt.fetch_add(majflt1.saturating_sub(majflt0), Relaxed);
             let t1 = Instant::now();
             let mut gate_up = crate::ops::matmul(gathered, &gate_up_fused, rows, d, 2 * ff);
             self.cpu_moe_matmul_ns.fetch_add(t1.elapsed().as_nanos() as u64, Relaxed);
             add_bias(&mut gate_up, &self.tensor_row(&layer.gate_up_b, expert_idx, 2 * ff), rows, 2 * ff);
             let fused = Self::clamped_swiglu(&gate_up, rows, ff, self.cfg.swiglu_limit, self.cfg.swiglu_alpha);
             let t2 = Instant::now();
+            let (minflt2, majflt2) = thread_page_faults();
             let down_fused = self.tensor_row(&layer.down_w, expert_idx, ff * d);
+            let (minflt3, majflt3) = thread_page_faults();
             self.cpu_moe_decode_ns.fetch_add(t2.elapsed().as_nanos() as u64, Relaxed);
+            self.cpu_moe_decode_minflt.fetch_add(minflt3.saturating_sub(minflt2), Relaxed);
+            self.cpu_moe_decode_majflt.fetch_add(majflt3.saturating_sub(majflt2), Relaxed);
             let t3 = Instant::now();
             let mut down = crate::ops::matmul(&fused, &down_fused, rows, ff, d);
             self.cpu_moe_matmul_ns.fetch_add(t3.elapsed().as_nanos() as u64, Relaxed);
@@ -831,14 +919,19 @@ impl GptOssModel {
         down
     }
 
-    /// `(cpu_moe_decode_ns, cpu_moe_matmul_ns)`, cumulative since this
-    /// model was loaded -- see `cpu_moe_decode_ns`'s own doc comment on
-    /// `GptOssModel`. Both stay `0` for the lifetime of a `--gpu` run,
-    /// since `expert_mlp`'s CPU-only branch they time is never reached
-    /// then.
-    fn cpu_moe_timing_stats(&self) -> (u64, u64) {
+    /// `(cpu_moe_decode_ns, cpu_moe_matmul_ns, cpu_moe_decode_minflt,
+    /// cpu_moe_decode_majflt)`, cumulative since this model was loaded
+    /// -- see `cpu_moe_decode_ns`'s own doc comment on `GptOssModel`.
+    /// All four stay `0` for the lifetime of a `--gpu` run, since
+    /// `expert_mlp`'s CPU-only branch they time is never reached then.
+    fn cpu_moe_timing_stats(&self) -> (u64, u64, u64, u64) {
         use std::sync::atomic::Ordering::Relaxed;
-        (self.cpu_moe_decode_ns.load(Relaxed), self.cpu_moe_matmul_ns.load(Relaxed))
+        (
+            self.cpu_moe_decode_ns.load(Relaxed),
+            self.cpu_moe_matmul_ns.load(Relaxed),
+            self.cpu_moe_decode_minflt.load(Relaxed),
+            self.cpu_moe_decode_majflt.load(Relaxed),
+        )
     }
 
     /// For a single token (`tn == 1` in `forward`'s own MoE block): runs
@@ -909,9 +1002,22 @@ impl GptOssModel {
             .map(|&(e, _)| Box::new(move || self.tensor_bf16_bits_row(&layer.gate_up_w, e, d * 2 * ff)) as Bf16Closure<'s>)
             .collect();
         let gu_f32: Vec<F32Closure<'s>> = picks.iter().map(|&(e, _)| Box::new(move || self.tensor_row(&layer.gate_up_w, e, d * 2 * ff).to_vec()) as F32Closure<'s>).collect();
-        if let Some(diag) = &self.moe_key_diag {
-            for (key, &(e, _)) in gu_key_refs.iter().zip(picks.iter()) {
-                diag.record(key, (layer_idx, false, e), (d * 2 * ff * 2) as u64, self.matmul.gpu_cache_contains_bf16(key));
+        // `is_gpu_active()` guard (issue #134 bug fix, found via a real
+        // CPU-mode profiling run reporting a nonsense 415-cold/1409-
+        // eviction classification): this whole method runs on *every*
+        // single-token decode step regardless of GPU activity -- it
+        // only falls back to `None`, via `?` below, once the batched
+        // call itself discovers there's no GPU. Without this guard,
+        // `gpu_cache_contains_bf16` always answers "not resident" on a
+        // CPU-only run (there is no GPU cache to be resident in), so
+        // every one of these calls got classified as a real miss
+        // (cold or eviction) even though no actual GPU cache was ever
+        // touched.
+        if self.matmul.is_gpu_active() {
+            if let Some(diag) = &self.moe_key_diag {
+                for (key, &(e, _)) in gu_key_refs.iter().zip(picks.iter()) {
+                    diag.record(key, (layer_idx, false, e), (d * 2 * ff * 2) as u64, self.matmul.gpu_cache_contains_bf16(key));
+                }
             }
         }
         let mut gate_up = self.matmul.try_matmul_wt_batched_cached_bf16_or_f32(&a_batch, &gu_key_refs, &gu_int8, &gu_bf16, &gu_f32, 1, d, 2 * ff, true)?;
@@ -942,9 +1048,12 @@ impl GptOssModel {
             .map(|&(e, _)| Box::new(move || self.tensor_bf16_bits_row(&layer.down_w, e, ff * d)) as Bf16Closure<'s>)
             .collect();
         let down_f32: Vec<F32Closure<'s>> = picks.iter().map(|&(e, _)| Box::new(move || self.tensor_row(&layer.down_w, e, ff * d).to_vec()) as F32Closure<'s>).collect();
-        if let Some(diag) = &self.moe_key_diag {
-            for (key, &(e, _)) in down_key_refs.iter().zip(picks.iter()) {
-                diag.record(key, (layer_idx, true, e), (ff * d * 2) as u64, self.matmul.gpu_cache_contains_bf16(key));
+        // Same `is_gpu_active()` guard as the gate_up block above.
+        if self.matmul.is_gpu_active() {
+            if let Some(diag) = &self.moe_key_diag {
+                for (key, &(e, _)) in down_key_refs.iter().zip(picks.iter()) {
+                    diag.record(key, (layer_idx, true, e), (ff * d * 2) as u64, self.matmul.gpu_cache_contains_bf16(key));
+                }
             }
         }
         let fused_slices: Vec<&[f32]> = fused.iter().map(|v| v.as_slice()).collect();
@@ -1214,7 +1323,16 @@ impl GptOssModel {
             self.moe_key_diag.as_ref().map_or((0, 0, 0, 0, 0, 0), |d| d.snapshot());
         let (moe_total_picks, moe_reused_from_prev_step, moe_distinct_experts_touched, moe_max_expert_picks) =
             self.moe_key_diag.as_ref().map_or((0, 0, 0, 0), |d| d.locality_snapshot());
-        let (cpu_moe_decode_ns, cpu_moe_matmul_ns) = self.cpu_moe_timing_stats();
+        // String, not a numeric field: see `MoeKeyDiag::trace_delta_str`'s
+        // own doc comment -- only this call's own new entries, for an
+        // offline cache-policy simulation to concatenate across every
+        // `forward_batch` call's own log line, in order, back into the
+        // full trace. `gpu_cache_bf16_budget_bytes` is logged every
+        // call too (cheap, a single lock+load), not just once, so the
+        // simulation has it even if it only reads the very last line.
+        let moe_trace_delta = self.moe_key_diag.as_ref().map_or_else(String::new, |d| d.trace_delta_str());
+        let gpu_cache_bf16_budget_bytes = self.matmul.gpu_cache_bf16_budget_bytes().unwrap_or(0);
+        let (cpu_moe_decode_ns, cpu_moe_matmul_ns, cpu_moe_decode_minflt, cpu_moe_decode_majflt) = self.cpu_moe_timing_stats();
         tracing::debug!(
             total_tn, batch_items = items.len(), fwd_ms,
             embed_ms, attn_ms, mlp_norm_ms, router_ms, experts_ms, lm_head_ms,
@@ -1222,7 +1340,7 @@ impl GptOssModel {
             ram_cache_hits = rh, ram_cache_misses = rm, ram_cache_miss_bytes = rb,
             gpu_upload_ns = upload_ns, gpu_gemm_ns = gemm_ns, gpu_dtoh_ns = dtoh_ns, gpu_convert_ns = convert_ns, gpu_prep_ns = prep_ns,
             ram_decode_ns = decode_ns, ram_lock_ns = lock_ns,
-            cpu_moe_decode_ns, cpu_moe_matmul_ns,
+            cpu_moe_decode_ns, cpu_moe_matmul_ns, cpu_moe_decode_minflt, cpu_moe_decode_majflt,
             embed_gpu_miss, embed_gpu_miss_bytes, embed_ram_miss, embed_ram_miss_bytes,
             attn_gpu_miss, attn_gpu_miss_bytes, attn_ram_miss, attn_ram_miss_bytes,
             mlp_norm_gpu_miss, mlp_norm_gpu_miss_bytes, mlp_norm_ram_miss, mlp_norm_ram_miss_bytes,
@@ -1231,6 +1349,7 @@ impl GptOssModel {
             lm_head_gpu_miss, lm_head_gpu_miss_bytes, lm_head_ram_miss, lm_head_ram_miss_bytes,
             moe_cold_misses, moe_cold_miss_bytes, moe_cross_layout_misses, moe_cross_layout_miss_bytes, moe_eviction_misses, moe_eviction_miss_bytes,
             moe_total_picks, moe_reused_from_prev_step, moe_distinct_experts_touched, moe_max_expert_picks,
+            moe_trace_delta, gpu_cache_bf16_budget_bytes,
             "gpt-oss forward_batch breakdown"
         );
 

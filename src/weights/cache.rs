@@ -216,13 +216,16 @@ impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
         self.budget_bytes = budget_bytes;
     }
 
-    /// This cache's own current byte budget -- test-only, to confirm a
-    /// caller computed the right *per-cache* figure (e.g. a combined
-    /// multi-cache budget minus the other cache's own `used_bytes()`,
-    /// issue #111's own double-booking bug) rather than asserting on
-    /// `used_bytes()`/eviction behavior alone, which a wrong budget can
-    /// still pass under light enough load to not yet overflow real VRAM.
-    #[cfg(test)]
+    /// This cache's own current byte budget -- originally test-only, to
+    /// confirm a caller computed the right *per-cache* figure (e.g. a
+    /// combined multi-cache budget minus the other cache's own
+    /// `used_bytes()`, issue #111's own double-booking bug) rather than
+    /// asserting on `used_bytes()`/eviction behavior alone, which a
+    /// wrong budget can still pass under light enough load to not yet
+    /// overflow real VRAM. Also a real (non-test) caller now, issue
+    /// #134's `GpuMatmul::weight_cache_bf16_budget_bytes`, for a
+    /// trace-based cache-policy simulation that needs the real budget
+    /// the cache enforced, not a guess.
     pub(crate) fn budget_bytes(&self) -> u64 {
         self.budget_bytes
     }
