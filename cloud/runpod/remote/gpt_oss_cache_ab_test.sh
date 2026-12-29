@@ -47,7 +47,13 @@ source "$HOME/.cargo/env"
 rustc --version | tee -a "$RESULT_FILE"
 
 echo "== Cloning $AFTER_REF once, just to fetch the model + get this A/B's own analyzer script ==" | tee -a "$RESULT_FILE"
-git clone --quiet --branch "$AFTER_REF" --depth 1 https://github.com/antoniofurone/quern.git "$HOME/quern-after"
+# `--branch` only resolves a branch/tag name, not an arbitrary commit
+# SHA -- same reasoning as `$BEFORE_REF`'s identical fallback just
+# below (a bug fixed here to match it: this clone used to lack it,
+# and failed outright whenever `$AFTER_REF` was a raw SHA rather than
+# a branch name).
+git clone --quiet --branch "$AFTER_REF" --depth 1 https://github.com/antoniofurone/quern.git "$HOME/quern-after" 2>/dev/null || \
+  (git clone --quiet https://github.com/antoniofurone/quern.git "$HOME/quern-after" && cd "$HOME/quern-after" && git checkout --quiet "$AFTER_REF")
 (cd "$HOME/quern-after" && git rev-parse HEAD) | tee -a "$RESULT_FILE"
 
 echo "== Downloading $MODEL_REPO once (sharded, ~38GB; shared by every build below) ==" | tee -a "$RESULT_FILE"
