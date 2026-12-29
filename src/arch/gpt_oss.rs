@@ -215,6 +215,51 @@ pub struct GptOssModel {
     /// for, same caveat as `MoeKeyDiag`'s own.
     cpu_moe_decode_minflt: std::sync::atomic::AtomicU64,
     cpu_moe_decode_majflt: std::sync::atomic::AtomicU64,
+    /// CPU-only-path cache of already-decoded F32 expert rows (issue
+    /// #134, the follow-up to the `cpu_moe_decode_ns`/`_minflt` profiling
+    /// above, which found this decode is 68.6% of `expert_mlp`'s own CPU
+    /// time): keyed by `"{layer_idx}:{expert_idx}:gu"` /
+    /// `"{layer_idx}:{expert_idx}:down"`, value is the decoded row
+    /// itself. `Arc<Vec<f32>>` (not a plain `Vec<f32>`) so a cache hit is
+    /// a cheap refcount bump (`BoundedCache::get` clones `V`), not a
+    /// 63.3MiB (gate_up) / 31.6MiB (down) copy -- these are F32 byte
+    /// sizes, double the BF16 figures `tensor_row`'s own doc comment
+    /// quotes for the *source* decode, a distinction a Copilot review of
+    /// this cache's first version caught. `BoundedCache` (not a second,
+    /// bespoke LRU) is the same generic type `weights::cache`'s own doc
+    /// comment already anticipated for exactly this ("a future host-RAM
+    /// decoded-weight cache... `V = Arc<Vec<f32>>`") before this issue
+    /// ever needed it.
+    ///
+    /// Its budget is `load()`'s own `moe_cache_budget`, explicitly
+    /// partitioned out of `--max-ram-pct`'s total -- see `load`'s own
+    /// comment for why summing this cache's size into
+    /// `hw::warn_if_ram_budget_thrashes`'s *estimate* alone (an earlier,
+    /// Copilot-flagged draft of this change) doesn't actually coordinate
+    /// the two caches' real allocations, only the warning's math.
+    /// Insertion at the call site (`expert_mlp`) is guarded against ever
+    /// exceeding this cache's own configured budget in one shot (a
+    /// single row bigger than the whole budget, or a budget of exactly
+    /// 0) -- `BoundedCache::insert_if_idle`'s own doc comment confirms it
+    /// inserts anyway and overshoots when there's nothing left to evict,
+    /// a correctness gap this struct's own `Mutex`-guarded field doesn't
+    /// close for its caller, so the caller closes it instead.
+    expert_row_cache: std::sync::Mutex<crate::weights::cache::BoundedCache<String, std::sync::Arc<Vec<f32>>>>,
+    /// Byte-weighted hit/miss counts, split `gate_up`/`down` (a Copilot
+    /// review point: the two differ enough in size, 63.3MiB vs 31.6MiB,
+    /// that a combined count alone would hide which one actually
+    /// dominates bytes saved vs. bytes still paid for on a miss).
+    /// `_hits`/`_misses` are call counts; `_hit_bytes`/`_miss_bytes` are
+    /// this row's own F32 byte length, attributed to whichever outcome
+    /// actually happened for that call.
+    expert_cache_hits_gu: std::sync::atomic::AtomicU64,
+    expert_cache_hit_bytes_gu: std::sync::atomic::AtomicU64,
+    expert_cache_misses_gu: std::sync::atomic::AtomicU64,
+    expert_cache_miss_bytes_gu: std::sync::atomic::AtomicU64,
+    expert_cache_hits_down: std::sync::atomic::AtomicU64,
+    expert_cache_hit_bytes_down: std::sync::atomic::AtomicU64,
+    expert_cache_misses_down: std::sync::atomic::AtomicU64,
+    expert_cache_miss_bytes_down: std::sync::atomic::AtomicU64,
 }
 
 /// `(minor, major)` page-fault counts for the calling thread so far
@@ -639,33 +684,67 @@ impl GptOssModel {
         }
 
         let ram_budget = hw::ram_budget_bytes(max_ram_pct);
+        // `ModelWeights::load_dir` still gets the *whole*, unmodified
+        // `ram_budget` -- not a pre-shrunk slice of it -- because this
+        // same value also governs an unrelated decision inside it (each
+        // shard file's eager-load-vs-mmap threshold, `SafeTensors::load`'s
+        // own `file_len <= ram_budget_bytes` check), shared by every
+        // family, not just this one. Shrinking it here to make room for
+        // `moe_cache_budget` below would silently push shard files that
+        // used to load eagerly into mmap instead, a side effect on
+        // generic, cross-family loading code this issue has no business
+        // causing. The partition below works around that without ever
+        // touching this call.
         let tensors = ModelWeights::load_dir(dir, ram_budget, quantize)?;
-        if tensors.ram_cache_stats().is_some() {
-            // Attention tensors (every layer) plus `lm_head.weight`
-            // (always its own, separate tensor here -- see this module's
-            // doc comment's "lm_head.weight is its own tensor, never
-            // tied") are the only things that ever go through the lazy
-            // BF16->F32 RAM decode cache this budget governs -- the MoE
-            // expert tensors never do (see `expert_mlp`'s own doc
-            // comment: `tensor_row`/`get_f32_row` always bypasses it), nor
-            // does `model.embed_tokens.weight` during decode (read one
-            // row at a time, same reason), so both are deliberately left
-            // out of this estimate.
-            //
-            // `lm_head.weight` was missing from this estimate until a
-            // real RunPod profiling session (issue #134, 2026-12-29)
-            // caught it: on gpt-oss-20b it alone is ~2.3GB
-            // (`hw::lm_head_f32_bytes`'s own doc comment has the full
-            // story), large enough that omitting it let this warning
-            // stay silent on a pod whose cgroup RAM limit made the real
-            // (attn + lm_head) working set exceed the cache budget even
-            // though attention weights alone fit under it -- the RAM
-            // decode cache then measurably thrashed to a confirmed 0%
-            // hit rate for the whole generation.
-            let working_set =
-                layers_n as u64 * hw::attn_layer_f32_bytes(d, heads * head_dim, kv_heads * head_dim) + hw::lm_head_f32_bytes(vocab, d);
+        // Attention tensors (every layer) plus `lm_head.weight` (always
+        // its own, separate tensor here -- see this module's doc
+        // comment's "lm_head.weight is its own tensor, never tied") are
+        // by far the biggest things that ever go through the lazy
+        // BF16->F32 RAM decode cache this budget governs -- the MoE
+        // expert tensors never do (see `expert_mlp`'s own doc comment:
+        // `tensor_row`/`get_f32_row` always bypasses it), nor does
+        // `model.embed_tokens.weight` during decode (read one row at a
+        // time, same reason). Per-layer router/norm/bias/sinks tensors
+        // *do* also go through it (`load`'s own validation loop resolves
+        // them via `get_f32_view`, same as attention) and this estimate
+        // still leaves them out -- but hand-computed against this
+        // model's real `config.json` shape (24 layers, d=2880,
+        // num_local_experts=32), their combined size is ~9.9MB against a
+        // ~4.86GB working set below -- under 0.2%, confirmed negligible
+        // here rather than just assumed, a Copilot review point that's
+        // worth recording even though it didn't change this estimate's
+        // formula.
+        //
+        // `lm_head.weight` was missing from this estimate until a real
+        // RunPod profiling session (issue #134, 2026-12-29) caught it:
+        // on gpt-oss-20b it alone is ~2.3GB (`hw::lm_head_f32_bytes`'s
+        // own doc comment has the full story), large enough that
+        // omitting it let this warning stay silent on a pod whose
+        // cgroup RAM limit made the real (attn + lm_head) working set
+        // exceed the cache budget even though attention weights alone
+        // fit under it -- the RAM decode cache then measurably thrashed
+        // to a confirmed 0% hit rate for the whole generation.
+        let working_set = layers_n as u64 * hw::attn_layer_f32_bytes(d, heads * head_dim, kv_heads * head_dim) + hw::lm_head_f32_bytes(vocab, d);
+        // Issue #134: how much of `ram_budget` is left, once the cache
+        // above has what it actually needs, to give the new
+        // `expert_row_cache` below instead of reserving an unused slice
+        // for it (an earlier draft of this change summed
+        // `expert_row_cache`'s own size into `working_set` above and fed
+        // that into the warning alone -- flagged by a Copilot review as
+        // not actually coordinating the two caches' real allocations,
+        // just the warning's math). Under `--quantize` (or an all-F32
+        // checkpoint), `ram_cache_stats()` is `None`: the lazy decode
+        // cache this `working_set` describes was never built at all, so
+        // none of `ram_budget` is really spoken for by it -- the whole
+        // thing is free for `expert_row_cache` instead of reserving an
+        // unused slice for a cache that doesn't exist in that mode.
+        let moe_cache_budget = if tensors.ram_cache_stats().is_some() {
             hw::warn_if_ram_budget_thrashes(ram_budget, working_set);
-        }
+            ram_budget.saturating_sub(working_set)
+        } else {
+            ram_budget
+        };
+        tracing::info!(moe_cache_budget_mb = moe_cache_budget / 1_000_000, "CPU-only expert-row cache budget (issue #134)");
 
         let mut layers = Vec::with_capacity(layers_n);
         for (l, lt) in layer_types.iter().enumerate() {
@@ -729,6 +808,15 @@ impl GptOssModel {
             cpu_moe_matmul_ns: std::sync::atomic::AtomicU64::new(0),
             cpu_moe_decode_minflt: std::sync::atomic::AtomicU64::new(0),
             cpu_moe_decode_majflt: std::sync::atomic::AtomicU64::new(0),
+            expert_row_cache: std::sync::Mutex::new(crate::weights::cache::BoundedCache::new(moe_cache_budget)),
+            expert_cache_hits_gu: std::sync::atomic::AtomicU64::new(0),
+            expert_cache_hit_bytes_gu: std::sync::atomic::AtomicU64::new(0),
+            expert_cache_misses_gu: std::sync::atomic::AtomicU64::new(0),
+            expert_cache_miss_bytes_gu: std::sync::atomic::AtomicU64::new(0),
+            expert_cache_hits_down: std::sync::atomic::AtomicU64::new(0),
+            expert_cache_hit_bytes_down: std::sync::atomic::AtomicU64::new(0),
+            expert_cache_misses_down: std::sync::atomic::AtomicU64::new(0),
+            expert_cache_miss_bytes_down: std::sync::atomic::AtomicU64::new(0),
         };
 
         let bpe = Bpe::load_gpt_oss(&join(dir, "tokenizer.json"))?;
@@ -816,6 +904,61 @@ impl GptOssModel {
         fused
     }
 
+    /// CPU-only-path cache lookup for one of the two big fused expert
+    /// tensors (`name` is `layer.gate_up_w`/`layer.down_w`, `kind` is
+    /// `"gu"`/`"down"` purely to key the cache and attribute the
+    /// byte-weighted counters correctly -- see `expert_row_cache`'s own
+    /// doc comment on `GptOssModel`). On a hit, returns a cheap `Arc`
+    /// clone with no decode at all, so `cpu_moe_decode_ns`/
+    /// `_minflt`/`_majflt` (which exist specifically to measure decode
+    /// work) correctly accrue nothing for that call -- a hit did none.
+    /// On a miss, decodes via `tensor_row` exactly as before this cache
+    /// existed, times and page-faults that exactly as before, then
+    /// inserts the result -- but only when this single row's own byte
+    /// size doesn't by itself already exceed the cache's configured
+    /// budget: `BoundedCache::insert_if_idle`'s own doc comment confirms
+    /// it inserts anyway and overshoots the budget when there's nothing
+    /// left to evict (an empty cache, or a budget of exactly 0, both
+    /// real cases here under a tight `--max-ram-pct`), a correctness gap
+    /// a Copilot review caught that this guard closes at the call site
+    /// instead of inside `BoundedCache` itself.
+    fn cached_expert_row_f32(&self, name: &str, layer_idx: usize, expert_idx: usize, row_len: usize, kind: &str) -> std::sync::Arc<Vec<f32>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let key = format!("{layer_idx}:{expert_idx}:{kind}");
+        if let Some(cached) = self.expert_row_cache.lock().unwrap().get(&key) {
+            let bytes = (cached.len() * 4) as u64;
+            if kind == "gu" {
+                self.expert_cache_hits_gu.fetch_add(1, Relaxed);
+                self.expert_cache_hit_bytes_gu.fetch_add(bytes, Relaxed);
+            } else {
+                self.expert_cache_hits_down.fetch_add(1, Relaxed);
+                self.expert_cache_hit_bytes_down.fetch_add(bytes, Relaxed);
+            }
+            return cached;
+        }
+        let t0 = Instant::now();
+        let (minflt0, majflt0) = thread_page_faults();
+        let row = self.tensor_row(name, expert_idx, row_len).into_owned();
+        let (minflt1, majflt1) = thread_page_faults();
+        self.cpu_moe_decode_ns.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+        self.cpu_moe_decode_minflt.fetch_add(minflt1.saturating_sub(minflt0), Relaxed);
+        self.cpu_moe_decode_majflt.fetch_add(majflt1.saturating_sub(majflt0), Relaxed);
+        let bytes = (row.len() * 4) as u64;
+        if kind == "gu" {
+            self.expert_cache_misses_gu.fetch_add(1, Relaxed);
+            self.expert_cache_miss_bytes_gu.fetch_add(bytes, Relaxed);
+        } else {
+            self.expert_cache_misses_down.fetch_add(1, Relaxed);
+            self.expert_cache_miss_bytes_down.fetch_add(bytes, Relaxed);
+        }
+        let arc = std::sync::Arc::new(row);
+        let mut cache = self.expert_row_cache.lock().unwrap();
+        if bytes <= cache.budget_bytes() {
+            cache.insert(key, arc.clone(), bytes);
+        }
+        arc
+    }
+
     fn expert_mlp<'s>(&'s self, layer_idx: usize, expert_idx: usize, gathered: &[f32], rows: usize, layer: &'s Layer) -> Vec<f32> {
         let d = self.cfg.d;
         let ff = self.cfg.ff;
@@ -824,41 +967,27 @@ impl GptOssModel {
         // stored *un*-transposed on disk (`[in_features, out_features]`
         // -- `ops::matmul`'s own weight layout, not `ops::matmul_wt`'s,
         // see this module's doc comment's "MoE" section), so
-        // `ops::matmul` can run directly against `tensor_row`'s raw
-        // result with no transpose at all -- the GPU path below now
-        // uses that same native layout too (issue #134's layout-
-        // unification fix), just through the GPU weight cache instead
-        // of straight from `tensors`. There is no equivalent cache on
-        // this CPU-only path: `tensor_row` (`ModelWeights::get_f32_row`)
-        // decodes this expert's whole BF16 row to F32 from scratch on
-        // every single call, every decode step, every layer -- for this
-        // model's real `d`/`ff` (2880 each), ~31.6MiB (gate_up) /
-        // ~15.8MiB (down) of that decode per call. `cpu_moe_decode_ns`/
-        // `cpu_moe_matmul_ns` time that decode separately from the
-        // `ops::matmul` call that follows it, to show how much of this
-        // path's own wall-clock time is which (issue #134's CPU
-        // profiling pass, the counterpart to the GPU path's `prep_ns`).
+        // `ops::matmul` can run directly against the decoded row with no
+        // transpose at all -- the GPU path below now uses that same
+        // native layout too (issue #134's layout-unification fix), just
+        // through the GPU weight cache instead of straight from
+        // `tensors`. `cached_expert_row_f32` is this path's own
+        // counterpart to that GPU cache -- see `expert_row_cache`'s own
+        // doc comment on `GptOssModel` for why a cache was added here at
+        // all (real CPU profiling found this decode alone is 68.6% of
+        // this whole method's CPU wall-clock time) and why it's a
+        // bounded cache, not an unconditionally-growing one.
+        // `cpu_moe_matmul_ns` still times the `ops::matmul` call that
+        // follows separately, same as before this cache existed.
         if !self.matmul.is_gpu_active() {
             use std::sync::atomic::Ordering::Relaxed;
-            let t0 = Instant::now();
-            let (minflt0, majflt0) = thread_page_faults();
-            let gate_up_fused = self.tensor_row(&layer.gate_up_w, expert_idx, d * 2 * ff);
-            let (minflt1, majflt1) = thread_page_faults();
-            self.cpu_moe_decode_ns.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
-            self.cpu_moe_decode_minflt.fetch_add(minflt1.saturating_sub(minflt0), Relaxed);
-            self.cpu_moe_decode_majflt.fetch_add(majflt1.saturating_sub(majflt0), Relaxed);
+            let gate_up_fused = self.cached_expert_row_f32(&layer.gate_up_w, layer_idx, expert_idx, d * 2 * ff, "gu");
             let t1 = Instant::now();
             let mut gate_up = crate::ops::matmul(gathered, &gate_up_fused, rows, d, 2 * ff);
             self.cpu_moe_matmul_ns.fetch_add(t1.elapsed().as_nanos() as u64, Relaxed);
             add_bias(&mut gate_up, &self.tensor_row(&layer.gate_up_b, expert_idx, 2 * ff), rows, 2 * ff);
             let fused = Self::clamped_swiglu(&gate_up, rows, ff, self.cfg.swiglu_limit, self.cfg.swiglu_alpha);
-            let t2 = Instant::now();
-            let (minflt2, majflt2) = thread_page_faults();
-            let down_fused = self.tensor_row(&layer.down_w, expert_idx, ff * d);
-            let (minflt3, majflt3) = thread_page_faults();
-            self.cpu_moe_decode_ns.fetch_add(t2.elapsed().as_nanos() as u64, Relaxed);
-            self.cpu_moe_decode_minflt.fetch_add(minflt3.saturating_sub(minflt2), Relaxed);
-            self.cpu_moe_decode_majflt.fetch_add(majflt3.saturating_sub(majflt2), Relaxed);
+            let down_fused = self.cached_expert_row_f32(&layer.down_w, layer_idx, expert_idx, ff * d, "down");
             let t3 = Instant::now();
             let mut down = crate::ops::matmul(&fused, &down_fused, rows, ff, d);
             self.cpu_moe_matmul_ns.fetch_add(t3.elapsed().as_nanos() as u64, Relaxed);
@@ -945,6 +1074,25 @@ impl GptOssModel {
             self.cpu_moe_matmul_ns.load(Relaxed),
             self.cpu_moe_decode_minflt.load(Relaxed),
             self.cpu_moe_decode_majflt.load(Relaxed),
+        )
+    }
+
+    /// `(hits_gu, hit_bytes_gu, misses_gu, miss_bytes_gu, hits_down,
+    /// hit_bytes_down, misses_down, miss_bytes_down)`, cumulative since
+    /// this model was loaded -- see `expert_row_cache`'s own doc comment
+    /// on `GptOssModel`. All eight stay `0` for the lifetime of a
+    /// `--gpu` run, same reasoning as `cpu_moe_timing_stats`'s own.
+    fn expert_cache_stats(&self) -> (u64, u64, u64, u64, u64, u64, u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.expert_cache_hits_gu.load(Relaxed),
+            self.expert_cache_hit_bytes_gu.load(Relaxed),
+            self.expert_cache_misses_gu.load(Relaxed),
+            self.expert_cache_miss_bytes_gu.load(Relaxed),
+            self.expert_cache_hits_down.load(Relaxed),
+            self.expert_cache_hit_bytes_down.load(Relaxed),
+            self.expert_cache_misses_down.load(Relaxed),
+            self.expert_cache_miss_bytes_down.load(Relaxed),
         )
     }
 
@@ -1347,6 +1495,8 @@ impl GptOssModel {
         let moe_trace_delta = self.moe_key_diag.as_ref().map_or_else(String::new, |d| d.trace_delta_str());
         let gpu_cache_bf16_budget_bytes = self.matmul.gpu_cache_bf16_budget_bytes().unwrap_or(0);
         let (cpu_moe_decode_ns, cpu_moe_matmul_ns, cpu_moe_decode_minflt, cpu_moe_decode_majflt) = self.cpu_moe_timing_stats();
+        let (expert_cache_hits_gu, expert_cache_hit_bytes_gu, expert_cache_misses_gu, expert_cache_miss_bytes_gu, expert_cache_hits_down, expert_cache_hit_bytes_down, expert_cache_misses_down, expert_cache_miss_bytes_down) =
+            self.expert_cache_stats();
         tracing::debug!(
             total_tn, batch_items = items.len(), fwd_ms,
             embed_ms, attn_ms, mlp_norm_ms, router_ms, experts_ms, lm_head_ms,
@@ -1355,6 +1505,8 @@ impl GptOssModel {
             gpu_upload_ns = upload_ns, gpu_gemm_ns = gemm_ns, gpu_dtoh_ns = dtoh_ns, gpu_convert_ns = convert_ns, gpu_prep_ns = prep_ns,
             ram_decode_ns = decode_ns, ram_lock_ns = lock_ns,
             cpu_moe_decode_ns, cpu_moe_matmul_ns, cpu_moe_decode_minflt, cpu_moe_decode_majflt,
+            expert_cache_hits_gu, expert_cache_hit_bytes_gu, expert_cache_misses_gu, expert_cache_miss_bytes_gu,
+            expert_cache_hits_down, expert_cache_hit_bytes_down, expert_cache_misses_down, expert_cache_miss_bytes_down,
             embed_gpu_miss, embed_gpu_miss_bytes, embed_ram_miss, embed_ram_miss_bytes,
             attn_gpu_miss, attn_gpu_miss_bytes, attn_ram_miss, attn_ram_miss_bytes,
             mlp_norm_gpu_miss, mlp_norm_gpu_miss_bytes, mlp_norm_ram_miss, mlp_norm_ram_miss_bytes,
