@@ -1,0 +1,127 @@
+== 2026-12-29T01:08:42Z ==
+== Testing: unsloth/gpt-oss-20b-BF16 @ branch issue-134-gpt-oss-20b ==
+== nvidia-smi ==
+Tue Dec 29 01:08:42 2026       
++-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 595.112.13             Driver Version: 595.112.13     CUDA Version: 13.2     |
++-----------------------------------------+------------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|                                         |                        |               MIG M. |
+|=========================================+========================+======================|
+|   0  NVIDIA GeForce RTX 4090        On  |   00000000:A1:00.0 Off |                  Off |
+|  0%   36C    P8             15W /  450W |       1MiB /  24564MiB |      0%      Default |
+|                                         |                        |                  N/A |
++-----------------------------------------+------------------------+----------------------+
+
++-----------------------------------------------------------------------------------------+
+| Processes:                                                                              |
+|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |
+|        ID   ID                                                               Usage      |
+|=========================================================================================|
+|  No running processes found                                                             |
++-----------------------------------------------------------------------------------------+
+== free -h ==
+               total        used        free      shared  buff/cache   available
+Mem:           503Gi        50Gi       143Gi       2.5Gi       313Gi       453Gi
+Swap:             0B          0B          0B
+== df -h (disk) ==
+Filesystem      Size  Used Avail Use% Mounted on
+overlay         100G   16M  100G   1% /
+== Checking for cuBLAS runtime (matches quern's pinned cuda-12000 feature) ==
+libcublas.so already present -- skipping install
+== Installing Rust (rustup, stable) ==
+rustc 1.101.0 (4fe83d837 2026-12-22)
+== Cloning quern @ issue-134-gpt-oss-20b ==
+b3c51c71156a3a25059c782895284c9a7f965082
+== cargo build --release --features gpu (one binary serves both the CPU and --gpu runs below) ==
+   Compiling either v1.19.0
+   Compiling minijinja v3.1.0
+   Compiling syn v3.0.10
+   Compiling httpdate v1.0.4
+   Compiling ascii v1.1.0
+   Compiling nu-ansi-term v0.50.3
+   Compiling tiny_http v0.12.0
+   Compiling sysinfo v0.40.5
+   Compiling memmap2 v0.9.12
+   Compiling rayon v1.12.0
+   Compiling regex-automata v0.4.19
+   Compiling tracing-serde v0.2.1
+   Compiling minijinja-contrib v3.1.0
+   Compiling tracing-attributes v0.1.32
+   Compiling matchers v0.2.0
+   Compiling fancy-regex v0.22.0
+   Compiling tracing v0.1.45
+   Compiling tracing-subscriber v0.3.24
+   Compiling quern v0.1.1 (/root/quern)
+    Finished `release` profile [optimized] target(s) in 11.57s
+== Downloading unsloth/gpt-oss-20b-BF16 (sharded, ~38GB -- see model.safetensors.index.json's own total_size) ==
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/config.json -> models/gpt-oss-20b-BF16/config.json
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/tokenizer.json -> models/gpt-oss-20b-BF16/tokenizer.json
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/tokenizer_config.json -> models/gpt-oss-20b-BF16/tokenizer_config.json
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/chat_template.jinja -> models/gpt-oss-20b-BF16/chat_template.jinja
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model.safetensors.index.json -> models/gpt-oss-20b-BF16/model.safetensors.index.json
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00001-of-00009.safetensors -> models/gpt-oss-20b-BF16/model-00001-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00002-of-00009.safetensors -> models/gpt-oss-20b-BF16/model-00002-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00003-of-00009.safetensors -> models/gpt-oss-20b-BF16/model-00003-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00004-of-00009.safetensors -> models/gpt-oss-20b-BF16/model-00004-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00005-of-00009.safetensors -> models/gpt-oss-20b-BF16/model-00005-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00006-of-00009.safetensors -> models/gpt-oss-20b-BF16/model-00006-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00007-of-00009.safetensors -> models/gpt-oss-20b-BF16/model-00007-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00008-of-00009.safetensors -> models/gpt-oss-20b-BF16/model-00008-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00009-of-00009.safetensors -> models/gpt-oss-20b-BF16/model-00009-of-00009.safetensors
+fatto: modello pronto in models/gpt-oss-20b-BF16
+download took 188s
+== du -sh (actual on-disk size after download) ==
+39G	models/gpt-oss-20b-BF16
+== free -h (after download, before load) ==
+               total        used        free      shared  buff/cache   available
+Mem:           503Gi        44Gi       108Gi       2.6Gi       353Gi       458Gi
+Swap:             0B          0B          0B
+== CLI run: CPU (no --gpu) ==
+exit=0
+ Paris."
+    },
+    {
+        "question": "What is the largest planet
+{"timestamp":"2026-12-29T01:12:38.661101Z","level":"INFO","fields":{"message":"model weights loaded","load_ms":27667.63},"target":"quern::generate"}
+{"timestamp":"2026-12-29T01:16:33.223996Z","level":"INFO","fields":{"message":"generation complete","prefill_tokens":5,"prefix_cache_hit_tokens":0,"prefill_ms":42282.22,"prefill_tokens_per_sec":0.12,"decode_tokens":16,"decode_ms":192277.4,"decode_tokens_per_sec":0.08,"context_len":20,"finish_reason":"length","context_truncated":false},"target":"quern::generate"}
+== CLI run: --gpu ==
+exit=0
+ Paris."
+    },
+    {
+        "question": "What is the largest planet
+{"timestamp":"2026-12-29T01:17:07.399136Z","level":"INFO","fields":{"message":"model weights loaded","load_ms":30286.31},"target":"quern::generate"}
+{"timestamp":"2026-12-29T01:20:59.189630Z","level":"INFO","fields":{"message":"generation complete","prefill_tokens":5,"prefix_cache_hit_tokens":0,"prefill_ms":39437.95,"prefill_tokens_per_sec":0.13,"decode_tokens":16,"decode_ms":192349.31,"decode_tokens_per_sec":0.08,"context_len":20,"finish_reason":"length","context_truncated":false},"target":"quern::generate"}
+== Checking the --gpu run actually activated the GPU (not a silent CPU fallback) ==
+CONFIRMED: --gpu run logged 'GPU active for matmul (cuBLAS)'
+== Token-for-token diff (CPU vs --gpu) ==
+Not necessarily an exact match: cuBLAS and the CPU/rayon path accumulate
+floating-point sums in a different order, so a late greedy-decode token
+*can* legitimately flip to a different (similarly-likely) argmax without
+indicating a bug -- same caveat as issue #77's/#65's own checks.
+MATCH: --gpu produced byte-identical output to CPU
+== qualify.py: CPU config ==
+starting: target/release/quern serve --model-dir models/gpt-oss-20b-BF16 --port 8099 (log: /root/quern-qualify-cpu.log)
+running: json_extraction ... None (0.0s)
+running: pii_substitution ... None (0.0s)
+running: json_array_extraction ... None (0.0s)
+running: logic_riddle ... None (0.0s)
+running: multi_type_pii_listing ... None (0.0s)
+running: tool_call_round_trip ... no tool call detected (0.0s)
+
+saved full report to /root/quern-qualify-cpu.json
+exit=0
+== qualify.py: --gpu config ==
+starting: target/release/quern serve --model-dir models/gpt-oss-20b-BF16 --port 8099 --gpu (log: /root/quern-qualify-gpu.log)
+running: json_extraction ... None (0.0s)
+running: pii_substitution ... None (0.0s)
+running: json_array_extraction ... None (0.0s)
+running: logic_riddle ... None (0.0s)
+running: multi_type_pii_listing ... None (0.0s)
+running: tool_call_round_trip ... no tool call detected (0.0s)
+
+saved full report to /root/quern-qualify-gpu.json
+exit=0
+== RESULT_MARKER exit=0 (cpu=0 gpu=0 gpu_activated=0 qualify_cpu=0 qualify_gpu=0) ==

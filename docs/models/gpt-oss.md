@@ -237,17 +237,54 @@ real regex (see above) and, when a real checkpoint is present at
 `models/gpt-oss-20b-BF16`, round-trips encode/decode against it too
 (`text::bpe::tests::encode_roundtrips_with_real_gpt_oss_tokenizer_and_prepends_no_bos`).
 
-**Still open** (this project's own dev machine can't hold a ~20B-param,
-~38GB BF16 checkpoint): no real end-to-end forward pass has been run
-yet. `arch/gpt_oss.rs` has the same `#[ignore]`d real-model tests every
-other family's own module does
-(`incremental_forward_matches_single_pass_forward`,
-`logits_match_real_transformers_reference`) — the latter still needs its
-reference logits filled in from a real `transformers` run, following
-issue #159's established pattern, once the BF16 mirror checkpoint is
-actually fetched. GPU correctness/qualification (CPU-vs-`--gpu` logits
-comparison, `scripts/qualify.py`) is tracked the same way every other
-`--gpu` family's was — on rented hardware (RunPod), not this machine —
-and hasn't been run yet either; results will land in `docs/benchmarks/`
-once they are. Real MXFP4 decode of the official (non-mirror) checkpoint
-remains a separate, not-yet-opened follow-up.
+**RunPod qualification (2026-12-29, RTX 4090, `unsloth/gpt-oss-20b-BF16`):
+passed.** Both a plain CPU run and a `--gpu` run produced the real
+expected completion (`"The capital of France is" -> " Paris."`), with
+`--gpu` confirmed to genuinely activate (`"GPU active for matmul
+(cuBLAS)"` in its log, not a silent fallback) and byte-identical output
+to the CPU run. `scripts/qualify.py`'s quality battery ran clean on both
+configs after the chat-template fix below. Full logs:
+`docs/benchmarks/raw/gpt-oss-check-runpod-gpt-oss-20b-BF16-20261229T010614Z.txt`.
+
+Two real bugs were caught and fixed by this run, neither gpt-oss-specific:
+
+- **`ChatTemplate::render` was missing `strftime_now`.** gpt-oss's real
+  `chat_template.jinja` (Harmony format) calls
+  `strftime_now("%Y-%m-%d")` for its "Current date:" line — a function
+  `transformers`' own `apply_chat_template` injects
+  (`lambda fmt: datetime.now().strftime(fmt)`) that minijinja doesn't
+  expose by default, same class of gap as the already-handled
+  `raise_exception`. Every `/v1/chat/completions` request failed
+  rendering with `"value of type undefined is not callable"`, which the
+  server correctly turned into an HTTP 400 — but the *qualify.py* bug
+  below hid the real message, so this first surfaced as an opaque wall
+  of `None (0.0s)` results. Fixed with a small, dependency-free
+  `strftime_now`/`civil_from_days` implementation in `src/serve/chat.rs`
+  (no `chrono`/`time` crate for a single date stamp), covered by a real
+  test against the actual downloaded template
+  (`chat::tests::renders_the_real_gpt_oss_template_without_error`).
+- **`scripts/qualify.py`'s `post_json` silently swallowed structured
+  HTTP error bodies.** On an HTTP error status, it tried `json.loads` on
+  the body and returned it as `parsed_body` with `error=None` whenever
+  that succeeded — but this server's own error responses are themselves
+  valid JSON (`{"error": {"message": ..., "type": ...}}`), so a real
+  failure always looked like an empty, undiagnosable result
+  (`content=None`, `error=None`), never a reported error. Fixed to
+  always treat an HTTP error status as an error and extract its real
+  `message`, restoring the function's own documented contract ("exactly
+  one of parsed_body/error is set").
+
+**Still open**: `arch/gpt_oss.rs`'s `logits_match_real_transformers_reference`
+test still needs its reference logits filled in from a real
+`transformers` run (issue #159's established pattern) — not yet done.
+Real MXFP4 decode of the official (non-mirror) checkpoint remains a
+separate, not-yet-opened follow-up. **Performance**: both the CPU and
+`--gpu` runs decoded at the same ~0.08 tok/s, and `--gpu`'s own GPU
+utilization stayed at 12–15% throughout — strong evidence the bottleneck
+isn't the GPU matmuls at all, but `GptOssModel::expert_mlp`'s per-call,
+single-threaded CPU transpose of each touched (layer, expert) pair's
+fused weight slice (up to ~66MB for `gate_up_proj`, ~33MB for
+`down_proj`) before it ever reaches `matmul_wt_cached_bf16_or_f32`. This
+was always documented as a v1 tradeoff (see "MoE" above), not a
+correctness bug — performance work on it is tracked directly in issue
+#134, not deferred to a follow-up.

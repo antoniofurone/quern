@@ -1,0 +1,72 @@
+{
+  "model_dir": "models/gpt-oss-20b-BF16",
+  "model_name": "gpt-oss-20b-BF16",
+  "timestamp": "2026-12-29T01:21:41",
+  "no_think": false,
+  "gpu": false,
+  "log_path": "/root/quern-qualify-cpu.log",
+  "results": [
+    {
+      "name": "json_extraction",
+      "elapsed_s": 0.0,
+      "http_status": 400,
+      "error": null,
+      "content": null,
+      "finish_reason": null,
+      "usage": null,
+      "server_metrics": null
+    },
+    {
+      "name": "pii_substitution",
+      "elapsed_s": 0.0,
+      "http_status": 400,
+      "error": null,
+      "content": null,
+      "finish_reason": null,
+      "usage": null,
+      "server_metrics": null
+    },
+    {
+      "name": "json_array_extraction",
+      "elapsed_s": 0.0,
+      "http_status": 400,
+      "error": null,
+      "content": null,
+      "finish_reason": null,
+      "usage": null,
+      "server_metrics": null
+    },
+    {
+      "name": "logic_riddle",
+      "elapsed_s": 0.0,
+      "http_status": 400,
+      "error": null,
+      "content": null,
+      "finish_reason": null,
+      "usage": null,
+      "server_metrics": null
+    },
+    {
+      "name": "multi_type_pii_listing",
+      "elapsed_s": 0.0,
+      "http_status": 400,
+      "error": null,
+      "content": null,
+      "finish_reason": null,
+      "usage": null,
+      "server_metrics": null
+    },
+    {
+      "name": "tool_call_round_trip",
+      "elapsed_s": 0.0,
+      "first_leg": {
+        "http_status": 400,
+        "error": null,
+        "tool_calls": [],
+        "finish_reason": null,
+        "server_metrics": null
+      },
+      "second_leg": null
+    }
+  ]
+}

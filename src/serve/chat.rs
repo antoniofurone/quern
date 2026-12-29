@@ -311,6 +311,14 @@ impl ChatTemplate {
         // Jinja2 exposes it as a global in `apply_chat_template`, minijinja
         // doesn't by default, so it's added here to match.
         env.add_function("raise_exception", |msg: String| -> Result<Value, Error> { Err(Error::new(ErrorKind::InvalidOperation, msg)) });
+        // Real HF chat templates (gpt-oss's own `chat_template.jinja`:
+        // `"Current date: " + strftime_now("%Y-%m-%d")`) can call this --
+        // `transformers`' own `apply_chat_template` injects it as
+        // `lambda fmt: datetime.now().strftime(fmt)`, minijinja doesn't
+        // expose anything like it by default. Generic (not
+        // gpt-oss-specific): any template calling it would hit the same
+        // "value of type undefined is not callable" render error otherwise.
+        env.add_function("strftime_now", |fmt: String| -> Value { Value::from(strftime_now(&fmt)) });
         env.add_template("chat", &self.source).map_err(|e| format!("template chat non valido: {e}"))?;
         let tmpl = env.get_template("chat").map_err(|e| e.to_string())?;
 
@@ -327,6 +335,42 @@ impl ChatTemplate {
         })
         .map_err(|e| format!("rendering template chat fallito: {e}"))
     }
+}
+
+/// `strftime_now(fmt)`'s own implementation: formats the current UTC
+/// wall-clock time, supporting the handful of directives real templates
+/// actually use (`%Y %m %d %H %M %S`) -- no `chrono`/`time` dependency,
+/// since a one-off date stamp doesn't warrant one (date math via the
+/// well-known civil-from-days algorithm, not a new crate).
+fn strftime_now(fmt: &str) -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let secs_total = now.as_secs();
+    let days = (secs_total / 86400) as i64;
+    let secs_of_day = secs_total % 86400;
+    let (year, month, day) = civil_from_days(days);
+    fmt.replace("%Y", &format!("{year:04}"))
+        .replace("%m", &format!("{month:02}"))
+        .replace("%d", &format!("{day:02}"))
+        .replace("%H", &format!("{:02}", secs_of_day / 3600))
+        .replace("%M", &format!("{:02}", (secs_of_day % 3600) / 60))
+        .replace("%S", &format!("{:02}", secs_of_day % 60))
+}
+
+/// Howard Hinnant's `civil_from_days`: days since the Unix epoch
+/// (1970-01-01) to a proleptic-Gregorian `(year, month, day)`, valid for
+/// every day representable by `SystemTime`. Reference:
+/// <https://howardhinnant.github.io/date_algorithms.html#civil_from_days>.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
 #[cfg(test)]
@@ -367,6 +411,46 @@ mod tests {
         assert_eq!(tmpl.render(&single_turn(None, "hi"), false, None).unwrap(), "[user:hi]");
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `models/gpt-oss-20b-BF16`'s real `chat_template.jinja`
+    /// (`unsloth/gpt-oss-20b-BF16`, Harmony format) calls `strftime_now`
+    /// -- a real `transformers`-provided global this project's own
+    /// RunPod qualification run (issue #134) found missing: every
+    /// `/v1/chat/completions` request failed render with "value of type
+    /// undefined is not callable", surfaced as an opaque HTTP 400
+    /// because `scripts/qualify.py`'s own error-reporting has a separate,
+    /// pre-existing gap (it only treats a non-JSON error body as an
+    /// error; this server's structured `{"error": {...}}` body parses
+    /// fine as JSON, so the real message never reached the report). Only
+    /// the two small template/config files are needed here, not the
+    /// ~38GB of real weights.
+    #[test]
+    fn renders_the_real_gpt_oss_template_without_error() {
+        if !std::path::Path::new("models/gpt-oss-20b-BF16/chat_template.jinja").exists() {
+            eprintln!("skipping: models/gpt-oss-20b-BF16/chat_template.jinja not present");
+            return;
+        }
+        let tmpl = ChatTemplate::load("models/gpt-oss-20b-BF16").expect("chat_template.jinja fallback must be picked up");
+        let out = tmpl.render(&single_turn(None, "hi"), false, None).expect("real gpt-oss template must render");
+        assert!(out.contains("Current date:"), "expected a 'Current date:' line from strftime_now, got:\n{out}");
+    }
+
+    /// `strftime_now`'s own date math, independent of any template.
+    #[test]
+    fn strftime_now_formats_year_month_day() {
+        let out = strftime_now("%Y-%m-%d");
+        assert_eq!(out.len(), 10, "expected YYYY-MM-DD, got {out:?}");
+        assert_eq!(&out[4..5], "-");
+        assert_eq!(&out[7..8], "-");
+    }
+
+    /// `civil_from_days` against known reference dates (day 0 = epoch).
+    #[test]
+    fn civil_from_days_matches_known_reference_dates() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(19723), (2024, 1, 1));
+        assert_eq!(civil_from_days(-1), (1969, 12, 31));
     }
 
     /// `models/Llama-3.2-1B` is the real, gated *base* repo this project

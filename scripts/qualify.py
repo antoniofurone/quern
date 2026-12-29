@@ -102,10 +102,24 @@ def post_json(url: str, body: dict, timeout: float) -> tuple[int | None, dict | 
     except socket.timeout:
         return None, None, f"timed out after {timeout}s"
     except urllib.error.HTTPError as e:
+        # An HTTP error status is always an error, never a parsed_body --
+        # the docstring's own "exactly one of parsed_body/error is set"
+        # contract. The previous version violated it: this server's error
+        # responses are themselves valid JSON (`{"error": {"message":
+        # ..., "type": ...}}`), so `json.loads` here succeeded and the
+        # real message silently became an unused `parsed_body` instead of
+        # `error` -- every caller then saw `error=None`, `content=None`,
+        # with no way to tell a real failure from an empty response (hit
+        # investigating issue #134's RunPod qualification run, where
+        # every request failed render with a message buried exactly here).
+        raw = e.read()
         try:
-            return e.code, json.loads(e.read().decode("utf-8")), None
+            body_json = json.loads(raw.decode("utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError):
             return e.code, None, f"HTTP {e.code}, non-JSON body"
+        error_obj = body_json.get("error") if isinstance(body_json, dict) else None
+        message = error_obj.get("message") if isinstance(error_obj, dict) else None
+        return e.code, None, message or f"HTTP {e.code}: {body_json}"
     except urllib.error.URLError as e:
         return None, None, str(e.reason)
 
