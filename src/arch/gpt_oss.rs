@@ -111,6 +111,7 @@ use crate::ops::{add_bias, add_in_place, moe_dispatch_grouped_by_expert, moe_top
 use crate::weights::safetensors::{ModelWeights, TensorView};
 use rayon::prelude::*;
 use std::fs;
+use std::time::Instant;
 
 pub struct GptOssConfig {
     pub vocab: usize,
@@ -201,6 +202,17 @@ impl Clone for LayerCache {
 #[derive(Clone)]
 pub struct KvCache {
     layers: Vec<LayerCache>,
+}
+
+/// One sequence's contribution to a batched forward-pass call (see
+/// `forward_batch`, issue #64, ported from `qwen3.rs`'s own): its
+/// newly-seen tokens, their absolute start position, and its own KV
+/// cache to extend -- exactly the three arguments `forward` takes for a
+/// single sequence, bundled so several can be passed together.
+pub struct BatchItem<'a> {
+    pub new_toks: &'a [usize],
+    pub start_pos: usize,
+    pub cache: &'a mut KvCache,
 }
 
 fn join(dir: &str, file: &str) -> String {
@@ -618,9 +630,42 @@ impl GptOssModel {
     /// start at the absolute position `start_pos` in the sequence -- same
     /// contract as every other family's `forward` (see `qwen2.rs`'s own
     /// doc comment), so `generate.rs` drives every model type identically.
-    /// No `forward_batch` -- see this module's doc comment.
+    /// A thin single-item wrapper around `forward_batch` (issue #64,
+    /// ported from `qwen3.rs`'s own identical reasoning): the
+    /// single-sequence path stays byte-for-byte the same code as
+    /// batch-of-one through `forward_batch`, rather than a second,
+    /// separately-maintained copy of the same math that could quietly
+    /// drift from it.
     pub fn forward(&self, new_toks: &[usize], start_pos: usize, cache: &mut KvCache) -> Vec<f32> {
-        let tn = new_toks.len();
+        let mut items = [BatchItem { new_toks, start_pos, cache }];
+        self.forward_batch(&mut items).pop().expect("forward_batch returns exactly one result per input item")
+    }
+
+    /// Runs the forward pass over several sequences' newly-seen tokens at
+    /// once (issue #64's "true continuous/dynamic batching"), ported from
+    /// `qwen3.rs`'s own `forward_batch` -- see its doc comment for the
+    /// full "concatenate every item's rows into one bigger buffer" design
+    /// and why that's exact, not an approximation, for every
+    /// row-independent op. Two gpt-oss-specific differences from that
+    /// design: every q/k/v/o projection here carries a bias (`add_bias`,
+    /// `attention_bias: true` -- absent from Qwen3 entirely), and every
+    /// layer is MoE (no `Mlp::Dense`/`decoder_sparse_step` branch to
+    /// consider -- gpt-oss has no dense layers at all, see this module's
+    /// doc comment). Attention is still genuinely per-item (own
+    /// `start_pos`, own KV cache, own window/sinks-via-`layer` though
+    /// those are the *same* for every item since they're per-layer, not
+    /// per-sequence) and still run across items with `rayon`, same
+    /// reasoning as `qwen3.rs`'s own (concurrent requests get real OS
+    /// thread parallelism without batching; concatenating them onto one
+    /// coordinator thread takes that away unless this loop asks for it
+    /// back explicitly). Doesn't replicate `qwen3.rs`'s own fine-grained
+    /// per-category (embed/attn/router/experts/lm_head) cache-miss and
+    /// timing breakdown -- that was accumulated over several follow-up
+    /// profiling issues (#103, #107) specific to diagnosing *that*
+    /// model's own measured bottlenecks, not a correctness requirement
+    /// for this method; a plain aggregate `forward_batch breakdown` line
+    /// is enough here unless a real profiling need for more shows up.
+    pub fn forward_batch(&self, items: &mut [BatchItem]) -> Vec<Vec<f32>> {
         let d = self.cfg.d;
         let heads = self.cfg.heads;
         let kv_heads = self.cfg.kv_heads;
@@ -628,72 +673,131 @@ impl GptOssModel {
         let q_dim = heads * hd;
         let kv_dim = kv_heads * hd;
 
-        let mut x = vec![0f32; tn * d];
-        for (i, &tok) in new_toks.iter().enumerate() {
-            let row = self.tensors.get_f32_row("model.embed_tokens.weight", tok, d).unwrap_or_else(|e| panic!("riga {tok} di 'model.embed_tokens.weight' risolta a load() ma non a forward(): {e}"));
-            x[i * d..(i + 1) * d].copy_from_slice(&row);
+        let tns: Vec<usize> = items.iter().map(|it| it.new_toks.len()).collect();
+        let mut offsets = Vec::with_capacity(items.len());
+        let mut total_tn = 0usize;
+        for &tn in &tns {
+            offsets.push(total_tn);
+            total_tn += tn;
         }
 
-        for (layer_idx, (layer, lc)) in self.layers.iter().zip(cache.layers.iter_mut()).enumerate() {
-            // Attention block (pre-norm + residual).
-            let h = self.matmul.rmsnorm(&x, tn, d, &self.tensor(&layer.ln1_w), self.cfg.eps, false);
+        let fwd_start = Instant::now();
+        let mut x = vec![0f32; total_tn * d];
+        for (item, &off) in items.iter().zip(&offsets) {
+            for (i, &tok) in item.new_toks.iter().enumerate() {
+                let row = self.tensors.get_f32_row("model.embed_tokens.weight", tok, d).unwrap_or_else(|e| panic!("riga {tok} di 'model.embed_tokens.weight' risolta a load() ma non a forward(): {e}"));
+                x[(off + i) * d..(off + i + 1) * d].copy_from_slice(&row);
+            }
+        }
 
-            let mut q = self.matmul.matmul_wt_cached_bf16_or_f32(&h, &layer.q_w, &|| self.tensor_int8_quantized(&layer.q_w), &|| self.tensor_bf16_bits(&layer.q_w), &|| self.tensor(&layer.q_w), tn, d, q_dim);
-            add_bias(&mut q, &self.tensor(&layer.q_b), tn, q_dim);
-            let mut k_new = self.matmul.matmul_wt_cached_bf16_or_f32(&h, &layer.k_w, &|| self.tensor_int8_quantized(&layer.k_w), &|| self.tensor_bf16_bits(&layer.k_w), &|| self.tensor(&layer.k_w), tn, d, kv_dim);
-            add_bias(&mut k_new, &self.tensor(&layer.k_b), tn, kv_dim);
-            let mut v_new = self.matmul.matmul_wt_cached_bf16_or_f32(&h, &layer.v_w, &|| self.tensor_int8_quantized(&layer.v_w), &|| self.tensor_bf16_bits(&layer.v_w), &|| self.tensor(&layer.v_w), tn, d, kv_dim);
-            add_bias(&mut v_new, &self.tensor(&layer.v_b), tn, kv_dim);
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            // Attention block (pre-norm + residual). Norm and q/k/v/bias
+            // run once, over every item's rows concatenated -- see this
+            // method's doc comment.
+            let h = self.matmul.rmsnorm(&x, total_tn, d, &self.tensor(&layer.ln1_w), self.cfg.eps, false);
 
-            self.matmul.apply_rope(&mut q, tn, heads, hd, start_pos, self.cfg.rope_theta, Some(&self.cfg.rope_scaling));
-            self.matmul.apply_rope(&mut k_new, tn, kv_heads, hd, start_pos, self.cfg.rope_theta, Some(&self.cfg.rope_scaling));
-            lc.k.extend_from_slice(&k_new);
-            lc.v.extend_from_slice(&v_new);
+            let mut q = self.matmul.matmul_wt_cached_bf16_or_f32(&h, &layer.q_w, &|| self.tensor_int8_quantized(&layer.q_w), &|| self.tensor_bf16_bits(&layer.q_w), &|| self.tensor(&layer.q_w), total_tn, d, q_dim);
+            add_bias(&mut q, &self.tensor(&layer.q_b), total_tn, q_dim);
+            let mut k_new = self.matmul.matmul_wt_cached_bf16_or_f32(&h, &layer.k_w, &|| self.tensor_int8_quantized(&layer.k_w), &|| self.tensor_bf16_bits(&layer.k_w), &|| self.tensor(&layer.k_w), total_tn, d, kv_dim);
+            add_bias(&mut k_new, &self.tensor(&layer.k_b), total_tn, kv_dim);
+            let mut v_new = self.matmul.matmul_wt_cached_bf16_or_f32(&h, &layer.v_w, &|| self.tensor_int8_quantized(&layer.v_w), &|| self.tensor_bf16_bits(&layer.v_w), &|| self.tensor(&layer.v_w), total_tn, d, kv_dim);
+            add_bias(&mut v_new, &self.tensor(&layer.v_b), total_tn, kv_dim);
 
-            let att = self.matmul.causal_gqa_attention(&q, &lc.k, &lc.v, &mut lc.gpu_cache, tn, heads, kv_heads, hd, start_pos, layer.window, Some(&self.tensor(&layer.sinks_w)));
-            let mut proj = self.matmul.matmul_wt_cached_bf16_or_f32(&att, &layer.o_w, &|| self.tensor_int8_quantized(&layer.o_w), &|| self.tensor_bf16_bits(&layer.o_w), &|| self.tensor(&layer.o_w), tn, q_dim, d);
-            add_bias(&mut proj, &self.tensor(&layer.o_b), tn, d);
+            // RoPE and attention are per-item -- see this method's doc
+            // comment. `q`/`k_new` need disjoint mutable slices per item
+            // to rotate in place, built once with `split_at_mut` since
+            // items aren't equal length; `v_new` only needs reading.
+            let (mut q_rest, mut k_rest) = (q.as_mut_slice(), k_new.as_mut_slice());
+            let mut q_chunks = Vec::with_capacity(items.len());
+            let mut k_chunks = Vec::with_capacity(items.len());
+            for &tn in &tns {
+                let (q_chunk, q_r) = q_rest.split_at_mut(tn * q_dim);
+                q_chunks.push(q_chunk);
+                q_rest = q_r;
+                let (k_chunk, k_r) = k_rest.split_at_mut(tn * kv_dim);
+                k_chunks.push(k_chunk);
+                k_rest = k_r;
+            }
+
+            let sinks = self.tensor(&layer.sinks_w);
+            let att_parts: Vec<Vec<f32>> = items
+                .par_iter_mut()
+                .zip(q_chunks)
+                .zip(k_chunks)
+                .zip(&offsets)
+                .map(|(((item, q_item), k_item), &off)| {
+                    let tn = item.new_toks.len();
+                    self.matmul.apply_rope(q_item, tn, heads, hd, item.start_pos, self.cfg.rope_theta, Some(&self.cfg.rope_scaling));
+                    self.matmul.apply_rope(k_item, tn, kv_heads, hd, item.start_pos, self.cfg.rope_theta, Some(&self.cfg.rope_scaling));
+
+                    let lc = &mut item.cache.layers[layer_idx];
+                    lc.k.extend_from_slice(k_item);
+                    lc.v.extend_from_slice(&v_new[off * kv_dim..(off + tn) * kv_dim]);
+
+                    self.matmul.causal_gqa_attention(q_item, &lc.k, &lc.v, &mut lc.gpu_cache, tn, heads, kv_heads, hd, item.start_pos, layer.window, Some(&sinks))
+                })
+                .collect();
+            drop(sinks);
+
+            let mut att = vec![0f32; total_tn * q_dim];
+            for ((part, &off), &tn) in att_parts.into_iter().zip(&offsets).zip(&tns) {
+                att[off * q_dim..(off + tn) * q_dim].copy_from_slice(&part);
+            }
+
+            let mut proj = self.matmul.matmul_wt_cached_bf16_or_f32(&att, &layer.o_w, &|| self.tensor_int8_quantized(&layer.o_w), &|| self.tensor_bf16_bits(&layer.o_w), &|| self.tensor(&layer.o_w), total_tn, q_dim, d);
+            add_bias(&mut proj, &self.tensor(&layer.o_b), total_tn, d);
             add_in_place(&mut x, &proj);
 
             // MLP block (pre-norm + residual): router, then every
-            // token's own top-k experts. `tn == 1` (the common decode
-            // case) tries `moe_single_token_batched_gpu` first -- see
-            // its own doc comment for why grouping by expert has
-            // nothing to group in that case, and batching across this
-            // one token's own selected experts instead is the real win
-            // (issue #134's own RunPod qualification run, not just
-            // theory: the sequential path measured *slower* on `--gpu`
-            // than plain CPU). `tn > 1` (prefill) and the `tn == 1`
-            // fallback both still use `moe_dispatch_grouped_by_expert`
-            // (issue #99's own grouping, reused as-is -- see this
-            // module's doc comment's "Router" bullet for why no new
-            // dispatch math was needed there).
-            let h = self.matmul.rmsnorm(&x, tn, d, &self.tensor(&layer.ln2_w), self.cfg.eps, false);
-            let mut router_logits = self.matmul.matmul_wt_cached_bf16_or_f32(&h, &layer.router_w, &|| self.tensor_int8_quantized(&layer.router_w), &|| self.tensor_bf16_bits(&layer.router_w), &|| self.tensor(&layer.router_w), tn, d, self.cfg.num_local_experts);
-            add_bias(&mut router_logits, &self.tensor(&layer.router_b), tn, self.cfg.num_local_experts);
-            let moe_out = if tn == 1 {
+            // token's own top-k experts. `total_tn == 1` (a lone decode
+            // step, no concurrent/continuous-batched load) tries
+            // `moe_single_token_batched_gpu` first -- see its own doc
+            // comment for why grouping by expert has nothing to group in
+            // that case. `total_tn > 1` (prefill, or several items
+            // batched together) keeps the existing grouped dispatch,
+            // since overlap *between different tokens* sharing an
+            // expert is already issue #99's own territory -- concatenating
+            // items helps that grouping too, more tokens in one batch
+            // means more chances several of them share an expert.
+            let h = self.matmul.rmsnorm(&x, total_tn, d, &self.tensor(&layer.ln2_w), self.cfg.eps, false);
+            let mut router_logits = self.matmul.matmul_wt_cached_bf16_or_f32(&h, &layer.router_w, &|| self.tensor_int8_quantized(&layer.router_w), &|| self.tensor_bf16_bits(&layer.router_w), &|| self.tensor(&layer.router_w), total_tn, d, self.cfg.num_local_experts);
+            add_bias(&mut router_logits, &self.tensor(&layer.router_b), total_tn, self.cfg.num_local_experts);
+            let moe_out = if total_tn == 1 {
                 match self.moe_single_token_batched_gpu(layer_idx, &h, &router_logits, layer) {
                     Some(out) => out,
-                    None => moe_dispatch_grouped_by_expert(&h, tn, d, &router_logits, self.cfg.num_local_experts, self.cfg.num_experts_per_tok, true, |expert_idx, gathered, rows| self.expert_mlp(layer_idx, expert_idx, gathered, rows, layer)),
+                    None => moe_dispatch_grouped_by_expert(&h, total_tn, d, &router_logits, self.cfg.num_local_experts, self.cfg.num_experts_per_tok, true, |expert_idx, gathered, rows| self.expert_mlp(layer_idx, expert_idx, gathered, rows, layer)),
                 }
             } else {
-                moe_dispatch_grouped_by_expert(&h, tn, d, &router_logits, self.cfg.num_local_experts, self.cfg.num_experts_per_tok, true, |expert_idx, gathered, rows| self.expert_mlp(layer_idx, expert_idx, gathered, rows, layer))
+                moe_dispatch_grouped_by_expert(&h, total_tn, d, &router_logits, self.cfg.num_local_experts, self.cfg.num_experts_per_tok, true, |expert_idx, gathered, rows| self.expert_mlp(layer_idx, expert_idx, gathered, rows, layer))
             };
             add_in_place(&mut x, &moe_out);
         }
 
-        let x = self.matmul.rmsnorm(&x, tn, d, &self.tensor("model.norm.weight"), self.cfg.eps, false);
-        let last = &x[(tn - 1) * d..tn * d];
-        self.matmul.matmul_wt_cached_bf16_or_f32(
-            last,
+        let x = self.matmul.rmsnorm(&x, total_tn, d, &self.tensor("model.norm.weight"), self.cfg.eps, false);
+
+        // Only each item's *last* row ever needs its logits (same
+        // contract as `forward`) -- concatenate just those (one per
+        // item, not per token) and run `lm_head` once over that much
+        // smaller batch, same reasoning as `qwen3.rs`'s own.
+        let mut last_rows = vec![0f32; items.len() * d];
+        for (i, &off) in offsets.iter().enumerate() {
+            let tn = tns[i];
+            last_rows[i * d..(i + 1) * d].copy_from_slice(&x[(off + tn - 1) * d..(off + tn) * d]);
+        }
+        let logits = self.matmul.matmul_wt_cached_bf16_or_f32(
+            &last_rows,
             "lm_head.weight",
             &|| self.tensor_int8_quantized("lm_head.weight"),
             &|| self.tensor_bf16_bits("lm_head.weight"),
             &|| self.tensor("lm_head.weight"),
-            1,
+            items.len(),
             d,
             self.cfg.vocab,
-        )
+        );
+        let fwd_ms = fwd_start.elapsed().as_secs_f64() * 1000.0;
+        tracing::debug!(total_tn, batch_items = items.len(), fwd_ms, "gpt-oss forward_batch breakdown");
+
+        logits.chunks(self.cfg.vocab).map(<[f32]>::to_vec).collect()
     }
 }
 
@@ -789,6 +893,66 @@ mod tests {
         for (e, g) in expected.iter().zip(got.iter()) {
             assert!((e - g).abs() < 1e-3, "expected {e}, got {g}");
         }
+    }
+
+    /// `forward_batch` over several sequences must give each one exactly
+    /// the same logits as running `forward` on it alone -- same property,
+    /// same test shape (two differently-sized prompts, prefill then two
+    /// decode steps, sequential vs. batched), as `qwen3.rs`'s own
+    /// `batched_forward_matches_sequential_forward_per_item`. For
+    /// gpt-oss this also exercises that attention bias/sinks/window and
+    /// the fused-tensor MoE dispatch all stay correctly *per-item* (own
+    /// `start_pos`, own KV cache) even though every item's rows are
+    /// concatenated through the shared per-layer projections.
+    ///
+    /// `#[ignore]`d by default -- see `model.rs`'s equivalent test's own
+    /// comment and README's "Testing" section.
+    #[test]
+    #[ignore = "loads a full real model -- run via `cargo test -- --ignored --test-threads=1`, see README's Testing section"]
+    fn batched_forward_matches_sequential_forward_per_item() {
+        let Some((model, bpe)) = load_real_model() else { return };
+        let toks_a: Vec<usize> = bpe.encode("The quick brown fox").into_iter().map(|t| t as usize).collect();
+        let toks_b: Vec<usize> = bpe.encode("A completely different, and noticeably longer, prompt about something else entirely").into_iter().map(|t| t as usize).collect();
+        assert!(toks_a.len() > 2 && toks_b.len() > 2, "need more than one token each to exercise a multi-token prefill");
+        assert_ne!(toks_a.len(), toks_b.len(), "need two differently-sized prompts to exercise concatenation with mismatched lengths");
+
+        let mut cache_a = model.new_cache();
+        let logits_a_prefill = model.forward(&toks_a, 0, &mut cache_a);
+        let logits_a_decode1 = model.forward(&toks_a[0..1], toks_a.len(), &mut cache_a);
+        let logits_a_decode2 = model.forward(&toks_a[1..2], toks_a.len() + 1, &mut cache_a);
+
+        let mut cache_b = model.new_cache();
+        let logits_b_prefill = model.forward(&toks_b, 0, &mut cache_b);
+        let logits_b_decode1 = model.forward(&toks_b[0..1], toks_b.len(), &mut cache_b);
+        let logits_b_decode2 = model.forward(&toks_b[1..2], toks_b.len() + 1, &mut cache_b);
+
+        let mut bcache_a = model.new_cache();
+        let mut bcache_b = model.new_cache();
+        let batch_prefill = model.forward_batch(&mut [
+            BatchItem { new_toks: &toks_a, start_pos: 0, cache: &mut bcache_a },
+            BatchItem { new_toks: &toks_b, start_pos: 0, cache: &mut bcache_b },
+        ]);
+        let batch_decode1 = model.forward_batch(&mut [
+            BatchItem { new_toks: &toks_a[0..1], start_pos: toks_a.len(), cache: &mut bcache_a },
+            BatchItem { new_toks: &toks_b[0..1], start_pos: toks_b.len(), cache: &mut bcache_b },
+        ]);
+        let batch_decode2 = model.forward_batch(&mut [
+            BatchItem { new_toks: &toks_a[1..2], start_pos: toks_a.len() + 1, cache: &mut bcache_a },
+            BatchItem { new_toks: &toks_b[1..2], start_pos: toks_b.len() + 1, cache: &mut bcache_b },
+        ]);
+
+        let check = |name: &str, seq: &[f32], batch: &[f32]| {
+            assert_eq!(seq.len(), batch.len());
+            for (a, b) in seq.iter().zip(batch.iter()) {
+                assert!((a - b).abs() < 1e-2, "{name}: mismatch {a} vs {b}");
+            }
+        };
+        check("prefill a", &logits_a_prefill, &batch_prefill[0]);
+        check("prefill b", &logits_b_prefill, &batch_prefill[1]);
+        check("decode1 a", &logits_a_decode1, &batch_decode1[0]);
+        check("decode1 b", &logits_b_decode1, &batch_decode1[1]);
+        check("decode2 a", &logits_a_decode2, &batch_decode2[0]);
+        check("decode2 b", &logits_b_decode2, &batch_decode2[1]);
     }
 
     /// Same property every other family's equivalent test checks: running

@@ -256,6 +256,16 @@ impl LoadedModel {
                     .collect();
                 m.forward_batch(&mut qitems)
             }
+            LoadedModel::GptOss(m, _) => {
+                let mut gitems: Vec<crate::arch::gpt_oss::BatchItem> = items
+                    .iter_mut()
+                    .map(|it| {
+                        let Cache::GptOss(c) = it.cache else { unreachable!("cache/model family mismatch") };
+                        crate::arch::gpt_oss::BatchItem { new_toks: it.new_toks, start_pos: it.start_pos, cache: c }
+                    })
+                    .collect();
+                m.forward_batch(&mut gitems)
+            }
             _ => items.iter_mut().map(|it| self.forward(it.new_toks, it.start_pos, it.cache)).collect(),
         }
     }
