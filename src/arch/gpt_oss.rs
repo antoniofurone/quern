@@ -614,7 +614,19 @@ impl GptOssModel {
         let picks = moe_topk(router_logits, self.cfg.num_experts_per_tok, true);
 
         type Int8Closure<'s> = Box<dyn Fn() -> Option<(&'s [i8], &'s [f32])> + 's>;
-        type Bf16Closure<'s> = Box<dyn Fn() -> Option<Vec<u16>> + 's>;
+        // `Cow<'s, [u16]>`, not `Vec<u16>`: `tensor_bf16_bits_row` (via
+        // `get_bf16_bits_row`) already returns `Cow::Borrowed`, a
+        // zero-copy slice straight into the backing mmap/bytes, on the
+        // common little-endian-aligned path -- forcing it into an owned
+        // `Vec` here (as the pre-#134-native-layout version of this
+        // closure did implicitly, via `transpose_expert_slice_bf16`,
+        // which has to allocate anyway; and as an earlier version of
+        // this *native-layout* closure still did, via a now-removed
+        // `.map(Cow::into_owned)`) paid a real ~33MiB/~16MiB memcpy on
+        // every cache miss for nothing: `Cow` already satisfies
+        // `matmul_wt_batched_cached_bf16_or_f32`'s own `Wb: Deref<Target
+        // = [u16]>` bound directly.
+        type Bf16Closure<'s> = Box<dyn Fn() -> Option<std::borrow::Cow<'s, [u16]>> + 's>;
         type F32Closure<'s> = Box<dyn Fn() -> Vec<f32> + 's>;
 
         let a_batch: Vec<&[f32]> = picks.iter().map(|_| h_row).collect();
@@ -638,7 +650,7 @@ impl GptOssModel {
         let gu_int8: Vec<Int8Closure<'s>> = picks.iter().map(|_| Box::new(|| None) as Int8Closure<'s>).collect();
         let gu_bf16: Vec<Bf16Closure<'s>> = picks
             .iter()
-            .map(|&(e, _)| Box::new(move || self.tensor_bf16_bits_row(&layer.gate_up_w, e, d * 2 * ff).map(std::borrow::Cow::into_owned)) as Bf16Closure<'s>)
+            .map(|&(e, _)| Box::new(move || self.tensor_bf16_bits_row(&layer.gate_up_w, e, d * 2 * ff)) as Bf16Closure<'s>)
             .collect();
         let gu_f32: Vec<F32Closure<'s>> = picks.iter().map(|&(e, _)| Box::new(move || self.tensor_row(&layer.gate_up_w, e, d * 2 * ff).to_vec()) as F32Closure<'s>).collect();
         let mut gate_up = self.matmul.try_matmul_wt_batched_cached_bf16_or_f32(&a_batch, &gu_key_refs, &gu_int8, &gu_bf16, &gu_f32, 1, d, 2 * ff, true)?;
@@ -666,7 +678,7 @@ impl GptOssModel {
         let down_int8: Vec<Int8Closure<'s>> = picks.iter().map(|_| Box::new(|| None) as Int8Closure<'s>).collect();
         let down_bf16: Vec<Bf16Closure<'s>> = picks
             .iter()
-            .map(|&(e, _)| Box::new(move || self.tensor_bf16_bits_row(&layer.down_w, e, ff * d).map(std::borrow::Cow::into_owned)) as Bf16Closure<'s>)
+            .map(|&(e, _)| Box::new(move || self.tensor_bf16_bits_row(&layer.down_w, e, ff * d)) as Bf16Closure<'s>)
             .collect();
         let down_f32: Vec<F32Closure<'s>> = picks.iter().map(|&(e, _)| Box::new(move || self.tensor_row(&layer.down_w, e, ff * d).to_vec()) as F32Closure<'s>).collect();
         let fused_slices: Vec<&[f32]> = fused.iter().map(|v| v.as_slice()).collect();
