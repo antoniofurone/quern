@@ -1,0 +1,74 @@
+== 2026-12-29T13:42:07Z ==
+== A/B: before=c99afef after=issue-134-gpt-oss-20b, model=unsloth/gpt-oss-20b-BF16, threads=4, max-ram-pct=50 ==
+== free -h ==
+               total        used        free      shared  buff/cache   available
+Mem:           187Gi        33Gi        58Gi        32Mi        94Gi       153Gi
+Swap:             0B          0B          0B
+== df -h (disk) ==
+Filesystem      Size  Used Avail Use% Mounted on
+overlay         100G   16M  100G   1% /
+== Installing Rust (rustup, stable) ==
+rustc 1.101.0 (4fe83d837 2026-12-22)
+== Cloning issue-134-gpt-oss-20b once, just to fetch the model + get this A/B's own analyzer script ==
+27c93a7e8f800d54a6aa38d22e375e5b27657683
+== Downloading unsloth/gpt-oss-20b-BF16 once (sharded, ~38GB; shared by every build below) ==
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/config.json -> /root/models/gpt-oss-20b-BF16/config.json
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/tokenizer.json -> /root/models/gpt-oss-20b-BF16/tokenizer.json
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/tokenizer_config.json -> /root/models/gpt-oss-20b-BF16/tokenizer_config.json
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/chat_template.jinja -> /root/models/gpt-oss-20b-BF16/chat_template.jinja
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model.safetensors.index.json -> /root/models/gpt-oss-20b-BF16/model.safetensors.index.json
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00001-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00001-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00002-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00002-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00003-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00003-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00004-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00004-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00005-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00005-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00006-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00006-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00007-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00007-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00008-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00008-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00009-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00009-of-00009.safetensors
+fatto: modello pronto in /root/models/gpt-oss-20b-BF16
+== cargo build --release (after=issue-134-gpt-oss-20b, already cloned) ==
+   Compiling tracing-attributes v0.1.32
+   Compiling matchers v0.2.0
+   Compiling tracing-serde v0.2.1
+   Compiling chunked_transfer v1.5.0
+   Compiling either v1.19.0
+   Compiling nu-ansi-term v0.50.3
+   Compiling httpdate v1.0.4
+   Compiling smallvec v1.16.7
+   Compiling minijinja v3.1.0
+   Compiling tracing v0.1.45
+   Compiling ascii v1.1.0
+   Compiling rayon v1.12.0
+   Compiling tracing-subscriber v0.3.24
+   Compiling tiny_http v0.12.0
+   Compiling fancy-regex v0.22.0
+   Compiling memmap2 v0.9.12
+   Compiling sysinfo v0.40.5
+   Compiling minijinja-contrib v3.1.0
+   Compiling quern v0.1.1 (/root/quern-after)
+    Finished `release` profile [optimized] target(s) in 14.48s
+== Cloning c99afef ==
+c99afef5faa4b91f227041073f7c3cdfdc81efff
+== cargo build --release (before=c99afef) ==
+   Compiling bit-set v0.8.0
+   Compiling httpdate v1.0.4
+   Compiling tracing-attributes v0.1.32
+   Compiling minijinja v3.1.0
+   Compiling smallvec v1.16.7
+   Compiling ascii v1.1.0
+   Compiling tracing v0.1.45
+   Compiling chunked_transfer v1.5.0
+   Compiling either v1.19.0
+   Compiling nu-ansi-term v0.50.3
+   Compiling matchers v0.2.0
+   Compiling rayon v1.12.0
+   Compiling tracing-subscriber v0.3.24
+   Compiling fancy-regex v0.22.0
+   Compiling tiny_http v0.12.0
+   Compiling memmap2 v0.9.12
+   Compiling sysinfo v0.40.5
+   Compiling minijinja-contrib v3.1.0
+   Compiling quern v0.1.1 (/root/quern-before)
+    Finished `release` profile [optimized] target(s) in 13.39s
+== Run before_1 (20 tokens, CPU-only, RUST_LOG=debug) ==

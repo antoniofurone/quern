@@ -1,0 +1,4 @@
+{"timestamp":"2026-12-29T13:45:45.002659Z","level":"INFO","fields":{"message":"using thread(s) for matmul","threads":4},"target":"quern::generate"}
+{"timestamp":"2026-12-29T13:45:45.002751Z","level":"INFO","fields":{"message":"hardware","simd":"avx2+fma","gpu":"nvidia (detected, no GPU backend compiled in -- build with --features gpu)"},"target":"quern::generate"}
+{"timestamp":"2026-12-29T13:45:45.003122Z","level":"INFO","fields":{"message":"cgroup memory limit is tighter than the host's; using the cgroup limit","cgroup_available_mb":12336,"host_available_mb":168264},"target":"quern::hw"}
+{"timestamp":"2026-12-29T13:46:01.849882Z","level":"INFO","fields":{"message":"BF16 weights will be decoded lazily into a bounded f32 cache","budget_mb":6168},"target":"quern::weights::safetensors"}
