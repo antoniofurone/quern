@@ -109,6 +109,7 @@ use crate::hw;
 use crate::json;
 use crate::ops::{add_bias, add_in_place, moe_dispatch_grouped_by_expert, RopeScaling, YarnRopeScaling};
 use crate::weights::safetensors::{ModelWeights, TensorView};
+use rayon::prelude::*;
 use std::fs;
 
 pub struct GptOssConfig {
@@ -411,13 +412,21 @@ impl GptOssModel {
     /// `matmul_wt_cached_bf16_or_f32`'s own per-key cache), but on *every*
     /// call on the CPU-only path, which has no such cache for the `f32`
     /// path -- an accepted v1 tradeoff, not a bug.
+    /// Parallel across output rows (`rayon`, same crate/idiom as
+    /// `ops::matmul`'s own `par_chunks_mut`): each task gathers one
+    /// `[in_dim]`-long output row via a strided read of `fused`, so the
+    /// write side stays contiguous per task. Worth parallelizing on its
+    /// own, separately from the laziness fix above (this call only runs
+    /// on an actual cache miss now, but it's still a single-threaded
+    /// `O(in_dim * out_dim)` copy up to ~66MB/~33MB large, and always
+    /// pays that cost on the CPU-only path, which has no cache at all).
     fn transpose_expert_slice(fused: &[f32], in_dim: usize, out_dim: usize) -> Vec<f32> {
         let mut out = vec![0f32; in_dim * out_dim];
-        for i in 0..in_dim {
-            for o in 0..out_dim {
-                out[o * in_dim + i] = fused[i * out_dim + o];
+        out.par_chunks_mut(in_dim).enumerate().for_each(|(o, out_row)| {
+            for (i, v) in out_row.iter_mut().enumerate() {
+                *v = fused[i * out_dim + o];
             }
-        }
+        });
         out
     }
 
@@ -435,11 +444,20 @@ impl GptOssModel {
         let d = self.cfg.d;
         let ff = self.cfg.ff;
 
-        let gate_up_fused = self.tensor_row(&layer.gate_up_w, expert_idx, d * 2 * ff);
-        let gate_up_t = Self::transpose_expert_slice(&gate_up_fused, d, 2 * ff);
-        drop(gate_up_fused);
         let key_gu = format!("{layer_idx}.mlp.experts.gate_up_proj#{expert_idx}");
-        let mut gate_up = self.matmul.matmul_wt_cached_bf16_or_f32(gathered, &key_gu, &|| None::<(&[i8], &[f32])>, &|| None::<&[u16]>, &|| gate_up_t.clone(), rows, d, 2 * ff);
+        let mut gate_up = self.matmul.matmul_wt_cached_bf16_or_f32(
+            gathered,
+            &key_gu,
+            &|| None::<(&[i8], &[f32])>,
+            &|| None::<&[u16]>,
+            &|| {
+                let gate_up_fused = self.tensor_row(&layer.gate_up_w, expert_idx, d * 2 * ff);
+                Self::transpose_expert_slice(&gate_up_fused, d, 2 * ff)
+            },
+            rows,
+            d,
+            2 * ff,
+        );
         add_bias(&mut gate_up, &self.tensor_row(&layer.gate_up_b, expert_idx, 2 * ff), rows, 2 * ff);
 
         // Even/odd interleave + clamp + clamped-SwiGLU (see this module's
@@ -456,11 +474,20 @@ impl GptOssModel {
             }
         }
 
-        let down_fused = self.tensor_row(&layer.down_w, expert_idx, ff * d);
-        let down_t = Self::transpose_expert_slice(&down_fused, ff, d);
-        drop(down_fused);
         let key_down = format!("{layer_idx}.mlp.experts.down_proj#{expert_idx}");
-        let mut down = self.matmul.matmul_wt_cached_bf16_or_f32(&fused, &key_down, &|| None::<(&[i8], &[f32])>, &|| None::<&[u16]>, &|| down_t.clone(), rows, ff, d);
+        let mut down = self.matmul.matmul_wt_cached_bf16_or_f32(
+            &fused,
+            &key_down,
+            &|| None::<(&[i8], &[f32])>,
+            &|| None::<&[u16]>,
+            &|| {
+                let down_fused = self.tensor_row(&layer.down_w, expert_idx, ff * d);
+                Self::transpose_expert_slice(&down_fused, ff, d)
+            },
+            rows,
+            ff,
+            d,
+        );
         add_bias(&mut down, &self.tensor_row(&layer.down_b, expert_idx, d), rows, d);
         down
     }
@@ -538,6 +565,19 @@ impl GptOssModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `transpose_expert_slice`'s parallel (`rayon`) rewrite against a
+    /// small hand-checked `[in_dim, out_dim]` matrix -- a non-square
+    /// shape, so a transposed-index mistake (row/column swap) would
+    /// actually be caught.
+    #[test]
+    fn transpose_expert_slice_matches_a_hand_computed_transpose() {
+        // [[0,1,2,3],[4,5,6,7],[8,9,10,11]] -- in_dim=3 rows, out_dim=4 cols.
+        let fused: Vec<f32> = (0..12).map(|x| x as f32).collect();
+        let out = GptOssModel::transpose_expert_slice(&fused, 3, 4);
+        // Transposed: out_dim=4 rows, in_dim=3 cols.
+        assert_eq!(out, vec![0.0, 4.0, 8.0, 1.0, 5.0, 9.0, 2.0, 6.0, 10.0, 3.0, 7.0, 11.0]);
+    }
 
     /// Requires a BF16 mirror of `openai/gpt-oss-20b` at
     /// `models/gpt-oss-20b-BF16` (see this module's doc comment for which
