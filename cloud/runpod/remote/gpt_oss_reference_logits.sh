@@ -67,7 +67,14 @@ with open(path, "w") as f:
     f.write(patched)
 PYEOF
 
-cargo test --release -- --ignored --test-threads=1 logits_match_real_transformers_reference --nocapture 2>&1 | tee "$HOME/quern-gpt-oss-reflogits-ids.log" | tee -a "$RESULT_FILE"
+# Fully-qualified with --exact: a plain substring match would also
+# catch every other arch module's own identically-named test (llama,
+# qwen2, qwen3, gemma, and model.rs's shared fixture) -- one of which
+# (model.rs's) has no "skip if the checkpoint is absent" guard and
+# fails outright on a pod that never fetched models/distilgpt2,
+# confirmed the hard way when this script's own first real run picked
+# all of them up and failed on that unrelated one.
+cargo test --release -- --ignored --test-threads=1 arch::gpt_oss::tests::logits_match_real_transformers_reference --exact --nocapture 2>&1 | tee "$HOME/quern-gpt-oss-reflogits-ids.log" | tee -a "$RESULT_FILE"
 git checkout --quiet -- src/arch/gpt_oss.rs
 
 TOKEN_IDS="$(grep -oP 'QUERN_TOKEN_IDS=\[\K[0-9, ]+(?=\])' "$HOME/quern-gpt-oss-reflogits-ids.log" | tr -d ' ' | head -1)"
@@ -140,7 +147,7 @@ PYEOF
 
 echo "== Step 5: rebuilding and verifying the filled-in test actually passes ==" | tee -a "$RESULT_FILE"
 cargo build --release 2>&1 | tail -20 | tee -a "$RESULT_FILE"
-cargo test --release -- --ignored --test-threads=1 logits_match_real_transformers_reference --exact 2>&1 | tee -a "$RESULT_FILE"
+cargo test --release -- --ignored --test-threads=1 arch::gpt_oss::tests::logits_match_real_transformers_reference --exact 2>&1 | tee -a "$RESULT_FILE"
 
 echo "== Step 6: saving the diff to bring home ==" | tee -a "$RESULT_FILE"
 git diff -- src/arch/gpt_oss.rs > "$HOME/quern-gpt-oss-reflogits.patch"
