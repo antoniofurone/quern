@@ -43,6 +43,14 @@ else
   KEYRING_DEB="cuda-keyring_1.1-1_all.deb"
   curl -fsSL -o "/tmp/$KEYRING_DEB" \
     "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu${distro_codename}/x86_64/$KEYRING_DEB"
+  # Some RunPod base images (seen on an H100 pod, not the RTX 4090 ones
+  # this script was first written against) already ship a conflicting
+  # NVIDIA CUDA apt source list with a different `Signed-By` keyring
+  # path, which makes `apt-get update` fail outright ("Conflicting
+  # values set for option Signed-By") once this fresh keyring package
+  # adds its own -- remove any pre-existing one first, NVIDIA's own
+  # documented fix for this exact error.
+  sudo rm -f /etc/apt/sources.list.d/cuda*.list
   sudo dpkg -i "/tmp/$KEYRING_DEB"
   sudo apt-get update -qq
   sudo apt-get install -y -qq cuda-libraries-12-0 2>&1 | tail -20
