@@ -220,6 +220,15 @@ pub struct GptOssModel {
 /// `(minor, major)` page-fault counts for the calling thread so far
 /// (`getrusage(RUSAGE_THREAD, ...)`), for `cpu_moe_decode_minflt`/
 /// `cpu_moe_decode_majflt` to diff across a `tensor_row` call.
+/// `RUSAGE_THREAD` is Linux-specific -- not in `libc`'s own macOS
+/// bindings, let alone Windows' -- and this project's CI builds and
+/// tests the plain (non-`--gpu`) configuration on `windows-latest`
+/// (`.github/workflows/ci.yml`), the exact build this function's only
+/// caller (`expert_mlp`'s CPU-only branch) runs under. `(0, 0)`
+/// everywhere else: both counters this feeds are diagnostic-only and
+/// already read as "this platform doesn't support it" elsewhere in
+/// this same function (the `rc != 0` case below).
+#[cfg(target_os = "linux")]
 fn thread_page_faults() -> (u64, u64) {
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut usage) };
@@ -227,6 +236,11 @@ fn thread_page_faults() -> (u64, u64) {
         return (0, 0);
     }
     (usage.ru_minflt as u64, usage.ru_majflt as u64)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn thread_page_faults() -> (u64, u64) {
+    (0, 0)
 }
 
 /// Opt-in (env var `QUERN_GPT_OSS_MOE_KEY_DIAG`, checked once at
