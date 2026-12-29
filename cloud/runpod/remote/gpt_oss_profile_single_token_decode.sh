@@ -8,15 +8,16 @@
 # fixes already applied and the numbers each one produced). Same
 # methodology as issue #103's qwen3_moe_profile_single_token_decode.sh.
 #
-# A single unbatched `quern` generation (CPU or `--gpu`, selected by
-# the 4th argument) against the real gpt-oss-20b checkpoint, with
-# RUST_LOG=debug, parsing the `forward_batch breakdown` log line
-# gpt_oss.rs's forward_batch now emits (embed/attn/mlp_norm/router/
-# experts/lm_head cache-miss and timing breakdown -- one category
-# fewer than qwen3.rs's own: no dense-FFN branch, since every gpt-oss
-# layer is MoE, and mlp_norm/router/experts are split out instead of
-# one combined moe_ms, since gpt-oss's fused-tensor MoE dispatch has
-# its own router/expert cost split worth seeing separately).
+# One or two unbatched `quern` generations (CPU, `--gpu`, or both --
+# selected by the 4th argument, default "both") against the real
+# gpt-oss-20b checkpoint, with RUST_LOG=debug, parsing the
+# `forward_batch breakdown` log line gpt_oss.rs's forward_batch now
+# emits (embed/attn/mlp_norm/router/experts/lm_head cache-miss and
+# timing breakdown -- one category fewer than qwen3.rs's own: no
+# dense-FFN branch, since every gpt-oss layer is MoE, and mlp_norm/
+# router/experts are split out instead of one combined moe_ms, since
+# gpt-oss's fused-tensor MoE dispatch has its own router/expert cost
+# split worth seeing separately).
 set -euo pipefail
 
 BRANCH="${1:?usage: gpt_oss_profile_single_token_decode.sh <branch-or-commit> [hf-repo] [max-tokens] [cpu|gpu]}"
@@ -27,13 +28,14 @@ MODEL_DIR="$HOME/models/$MODEL_DIR_NAME"
 # state decode steps (after the 3-step cold-cache warm-up the analyzer
 # skips) to average over, without an excessively long/costly cloud run.
 MAX_TOKENS="${3:-20}"
-# "cpu" or "gpu" -- which path to instrument. Not both in one run: the
-# two runs would need separate log files anyway, and gpt-oss's CPU and
-# GPU decode paths take different code (`expert_mlp`'s is_gpu_active
-# branch), so there is no single run that profiles both at once.
-MODE="${4:-gpu}"
+# "cpu", "gpu", or "both" -- which path(s) to instrument. "both" runs
+# the generation twice (separate log files) after a single build+
+# download, since the setup cost (cargo build, ~38GB model fetch) is
+# identical either way and the user's real deployment target includes
+# plain 16GB GPU-less machines, making the CPU number matter just as
+# much as the GPU one -- not worth a second full pod lifecycle to get it.
+MODE="${4:-both}"
 RESULT_FILE="$HOME/quern-gpt-oss-profile-result.txt"
-LOG_FILE="$HOME/quern-gpt-oss-profile-run.log"
 PROMPT="Tell me a short fact about the planet Mars."
 
 {
@@ -96,27 +98,39 @@ if [[ "$FETCH_EXIT" -ne 0 ]]; then
   exit "$FETCH_EXIT"
 fi
 
-GPU_FLAG=""
-if [[ "$MODE" == "gpu" ]]; then
-  GPU_FLAG="--gpu"
-fi
+MODES_TO_RUN=()
+case "$MODE" in
+  both) MODES_TO_RUN=(cpu gpu) ;;
+  cpu|gpu) MODES_TO_RUN=("$MODE") ;;
+  *) echo "== RESULT_MARKER exit=2 (unknown mode '$MODE', expected cpu/gpu/both) ==" | tee -a "$RESULT_FILE"; exit 2 ;;
+esac
 
-echo "== Generation ($MAX_TOKENS tokens, mode=$MODE, RUST_LOG=debug) ==" | tee -a "$RESULT_FILE"
-set +e
-QUERN_LOG_FORMAT=json RUST_LOG=debug "$HOME/quern/target/release/quern" --model-dir "$MODEL_DIR" --seed 42 --temp 0 --max "$MAX_TOKENS" $GPU_FLAG "$PROMPT" \
-  </dev/null >"$LOG_FILE" 2>&1
-RUN_EXIT=$?
-set -e
-if [[ "$RUN_EXIT" -ne 0 ]]; then
-  echo "== RESULT_MARKER exit=$RUN_EXIT (generation failed -- see $LOG_FILE) ==" | tee -a "$RESULT_FILE"
-  tail -40 "$LOG_FILE" | tee -a "$RESULT_FILE"
-  exit "$RUN_EXIT"
-fi
-echo "== Generated text ==" | tee -a "$RESULT_FILE"
-grep -v '"message":"forward' "$LOG_FILE" | tail -5 | tee -a "$RESULT_FILE"
+OVERALL_EXIT=0
+for RUN_MODE in "${MODES_TO_RUN[@]}"; do
+  GPU_FLAG=""
+  if [[ "$RUN_MODE" == "gpu" ]]; then
+    GPU_FLAG="--gpu"
+  fi
+  LOG_FILE="$HOME/quern-gpt-oss-profile-run-$RUN_MODE.log"
 
-echo "== Per-decode-step breakdown (prefill excluded) ==" | tee -a "$RESULT_FILE"
-python3 "$HOME/quern/cloud/runpod/remote/analyze_gpt_oss_breakdown.py" "$LOG_FILE" | tee -a "$RESULT_FILE"
+  echo "== Generation ($MAX_TOKENS tokens, mode=$RUN_MODE, RUST_LOG=debug) ==" | tee -a "$RESULT_FILE"
+  set +e
+  QUERN_LOG_FORMAT=json RUST_LOG=debug "$HOME/quern/target/release/quern" --model-dir "$MODEL_DIR" --seed 42 --temp 0 --max "$MAX_TOKENS" $GPU_FLAG "$PROMPT" \
+    </dev/null >"$LOG_FILE" 2>&1
+  RUN_EXIT=$?
+  set -e
+  if [[ "$RUN_EXIT" -ne 0 ]]; then
+    echo "== mode=$RUN_MODE RESULT_MARKER exit=$RUN_EXIT (generation failed -- see $LOG_FILE) ==" | tee -a "$RESULT_FILE"
+    tail -40 "$LOG_FILE" | tee -a "$RESULT_FILE"
+    OVERALL_EXIT="$RUN_EXIT"
+    continue
+  fi
+  echo "== Generated text (mode=$RUN_MODE) ==" | tee -a "$RESULT_FILE"
+  grep -v '"message":"forward' "$LOG_FILE" | tail -5 | tee -a "$RESULT_FILE"
 
-echo "== RESULT_MARKER exit=0 ==" | tee -a "$RESULT_FILE"
-exit 0
+  echo "== Per-decode-step breakdown, mode=$RUN_MODE (prefill excluded) ==" | tee -a "$RESULT_FILE"
+  python3 "$HOME/quern/cloud/runpod/remote/analyze_gpt_oss_breakdown.py" "$LOG_FILE" | tee -a "$RESULT_FILE"
+done
+
+echo "== RESULT_MARKER exit=$OVERALL_EXIT ==" | tee -a "$RESULT_FILE"
+exit "$OVERALL_EXIT"
