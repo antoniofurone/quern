@@ -824,43 +824,57 @@ impl GptOssModel {
         // stored *un*-transposed on disk (`[in_features, out_features]`
         // -- `ops::matmul`'s own weight layout, not `ops::matmul_wt`'s,
         // see this module's doc comment's "MoE" section), so
-        // `ops::matmul` can run directly against `tensor_row`'s raw
-        // result with no transpose at all -- the GPU path below now
-        // uses that same native layout too (issue #134's layout-
-        // unification fix), just through the GPU weight cache instead
+        // `ops::matmul_bf16_native` can run directly against this
+        // expert's raw BF16 bits with no transpose at all -- the GPU
+        // path below uses that same native layout too (issue #134's
+        // layout-unification fix), through the GPU weight cache instead
         // of straight from `tensors`. There is no equivalent cache on
-        // this CPU-only path: `tensor_row` (`ModelWeights::get_f32_row`)
-        // decodes this expert's whole BF16 row to F32 from scratch on
-        // every single call, every decode step, every layer -- for this
-        // model's real `d`/`ff` (2880 each), ~31.6MiB (gate_up) /
-        // ~15.8MiB (down) of that decode per call. `cpu_moe_decode_ns`/
-        // `cpu_moe_matmul_ns` time that decode separately from the
-        // `ops::matmul` call that follows it, to show how much of this
-        // path's own wall-clock time is which (issue #134's CPU
-        // profiling pass, the counterpart to the GPU path's `prep_ns`).
+        // this CPU-only path (a bounded cache of decoded rows was tried
+        // and reverted: issue #134's own same-pod A/B test found its
+        // page-fault/allocator churn from keeping hundreds of large
+        // buffers alive outweighed its hit rate) -- but unlike the
+        // earlier version of this branch, there's no large buffer to
+        // cache *or* allocate fresh each call either: `matmul_bf16_native`
+        // decodes each BF16 element to `f32` only as its own SIMD lanes
+        // consume it, never materializing this expert's whole row (for
+        // this model's real `d`/`ff`, 2880 each: ~31.6MiB gate_up /
+        // ~15.8MiB down) as `f32` at all. Falls back to the `f32`-decode-
+        // then-`matmul` path only if this tensor isn't BF16 on disk (an
+        // all-F32 checkpoint; never true for the real checkpoints this
+        // module documents, but not assumed here). `cpu_moe_decode_ns`
+        // now times the (near-zero-cost, no decode) raw-bits-row fetch,
+        // and `cpu_moe_matmul_ns` the now-fused convert-and-accumulate
+        // call -- same two counters as before the native kernel existed,
+        // so before/after profiling runs stay comparable.
         if !self.matmul.is_gpu_active() {
             use std::sync::atomic::Ordering::Relaxed;
             let t0 = Instant::now();
             let (minflt0, majflt0) = thread_page_faults();
-            let gate_up_fused = self.tensor_row(&layer.gate_up_w, expert_idx, d * 2 * ff);
+            let gate_up_bits = self.tensor_bf16_bits_row(&layer.gate_up_w, expert_idx, d * 2 * ff);
             let (minflt1, majflt1) = thread_page_faults();
             self.cpu_moe_decode_ns.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
             self.cpu_moe_decode_minflt.fetch_add(minflt1.saturating_sub(minflt0), Relaxed);
             self.cpu_moe_decode_majflt.fetch_add(majflt1.saturating_sub(majflt0), Relaxed);
             let t1 = Instant::now();
-            let mut gate_up = crate::ops::matmul(gathered, &gate_up_fused, rows, d, 2 * ff);
+            let mut gate_up = match &gate_up_bits {
+                Some(bits) => crate::ops::matmul_bf16_native(gathered, bits, rows, d, 2 * ff),
+                None => crate::ops::matmul(gathered, &self.tensor_row(&layer.gate_up_w, expert_idx, d * 2 * ff), rows, d, 2 * ff),
+            };
             self.cpu_moe_matmul_ns.fetch_add(t1.elapsed().as_nanos() as u64, Relaxed);
             add_bias(&mut gate_up, &self.tensor_row(&layer.gate_up_b, expert_idx, 2 * ff), rows, 2 * ff);
             let fused = Self::clamped_swiglu(&gate_up, rows, ff, self.cfg.swiglu_limit, self.cfg.swiglu_alpha);
             let t2 = Instant::now();
             let (minflt2, majflt2) = thread_page_faults();
-            let down_fused = self.tensor_row(&layer.down_w, expert_idx, ff * d);
+            let down_bits = self.tensor_bf16_bits_row(&layer.down_w, expert_idx, ff * d);
             let (minflt3, majflt3) = thread_page_faults();
             self.cpu_moe_decode_ns.fetch_add(t2.elapsed().as_nanos() as u64, Relaxed);
             self.cpu_moe_decode_minflt.fetch_add(minflt3.saturating_sub(minflt2), Relaxed);
             self.cpu_moe_decode_majflt.fetch_add(majflt3.saturating_sub(majflt2), Relaxed);
             let t3 = Instant::now();
-            let mut down = crate::ops::matmul(&fused, &down_fused, rows, ff, d);
+            let mut down = match &down_bits {
+                Some(bits) => crate::ops::matmul_bf16_native(&fused, bits, rows, ff, d),
+                None => crate::ops::matmul(&fused, &self.tensor_row(&layer.down_w, expert_idx, ff * d), rows, ff, d),
+            };
             self.cpu_moe_matmul_ns.fetch_add(t3.elapsed().as_nanos() as u64, Relaxed);
             add_bias(&mut down, &self.tensor_row(&layer.down_b, expert_idx, d), rows, d);
             return down;

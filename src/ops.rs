@@ -108,6 +108,97 @@ unsafe fn axpy_neon(y: &mut [f32], a: f32, x: &[f32]) {
     axpy_scalar(&mut y[i..], a, &x[i..]);
 }
 
+/// `y[i] += a * bf16_to_f32(x_bits[i])` for every `i` -- `axpy`'s BF16
+/// counterpart, decoding each element only as it's consumed by the SIMD
+/// lanes below instead of requiring the caller to have already widened
+/// `x` to a whole `f32` buffer first (see `matmul_bf16_native`'s doc
+/// comment for why that distinction is the entire point of this
+/// function). `f32_bits = u32(bf16_bits) << 16` is exact (BF16 is simply
+/// F32's top 16 bits with the bottom 16 zeroed, see `gpu.rs`'s identical
+/// comment on its own CUDA widening kernel) -- so, for a given `n`, this
+/// produces *bit-identical* output to decoding `x` to `f32` first and
+/// calling `axpy`, since both walk the same `k` values in the same order
+/// into the same FMA chain. Not `pub`: same reasoning as `axpy`.
+fn axpy_bf16(y: &mut [f32], a: f32, x_bits: &[u16]) {
+    debug_assert_eq!(y.len(), x_bits.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // Safety: see `axpy`'s identical check.
+            return unsafe { axpy_bf16_avx2(y, a, x_bits) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // Safety: see `axpy`'s identical NEON branch.
+        return unsafe { axpy_bf16_neon(y, a, x_bits) };
+    }
+    #[allow(unreachable_code)]
+    axpy_bf16_scalar(y, a, x_bits)
+}
+
+fn axpy_bf16_scalar(y: &mut [f32], a: f32, x_bits: &[u16]) {
+    for (yi, &xi) in y.iter_mut().zip(x_bits) {
+        *yi += a * f32::from_bits((xi as u32) << 16);
+    }
+}
+
+/// AVX2+FMA: widens 8 BF16 lanes to `f32` (zero-extend each `u16` to
+/// `u32`, then shift left 16 -- the same bit-pattern widening as
+/// `gpu.rs`'s CUDA kernel, just as an AVX2 intrinsic sequence instead of
+/// a device-side loop) before the same `fmadd`/`storeu` `axpy_avx2` uses.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn axpy_bf16_avx2(y: &mut [f32], a: f32, x_bits: &[u16]) {
+    use std::arch::x86_64::*;
+    let n = y.len();
+    let va = _mm256_set1_ps(a);
+    let mut i = 0;
+    while i + 8 <= n {
+        // Safety: `i + 8 <= n == y.len() == x_bits.len()`, so the 8
+        // `u16` lanes read here and the 8 `f32` lanes read/written in
+        // `y` both stay in bounds; `loadu`/`storeu` need no particular
+        // alignment, only a valid range, guaranteed by this bound.
+        unsafe {
+            let bits = _mm_loadu_si128(x_bits.as_ptr().add(i) as *const __m128i);
+            let widened = _mm256_cvtepu16_epi32(bits);
+            let shifted = _mm256_slli_epi32(widened, 16);
+            let vx = _mm256_castsi256_ps(shifted);
+            let vy = _mm256_loadu_ps(y.as_ptr().add(i));
+            let vr = _mm256_fmadd_ps(vx, va, vy);
+            _mm256_storeu_ps(y.as_mut_ptr().add(i), vr);
+        }
+        i += 8;
+    }
+    axpy_bf16_scalar(&mut y[i..], a, &x_bits[i..]);
+}
+
+/// NEON: same widening as `axpy_bf16_avx2`, 4 lanes (128 bits) at a time
+/// instead of 8.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn axpy_bf16_neon(y: &mut [f32], a: f32, x_bits: &[u16]) {
+    use std::arch::aarch64::*;
+    let n = y.len();
+    let va = vdupq_n_f32(a);
+    let mut i = 0;
+    while i + 4 <= n {
+        // Safety: same reasoning as `axpy_bf16_avx2`'s loop, 4 lanes
+        // instead of 8.
+        unsafe {
+            let bits16 = vld1_u16(x_bits.as_ptr().add(i));
+            let widened = vmovl_u16(bits16);
+            let shifted = vshlq_n_u32(widened, 16);
+            let vx = vreinterpretq_f32_u32(shifted);
+            let vy = vld1q_f32(y.as_ptr().add(i));
+            let vr = vfmaq_f32(vy, vx, va);
+            vst1q_f32(y.as_mut_ptr().add(i), vr);
+        }
+        i += 4;
+    }
+    axpy_bf16_scalar(&mut y[i..], a, &x_bits[i..]);
+}
+
 /// Dot product of two equal-length slices -- `matmul_wt`'s innermost loop,
 /// pulled out for the same reason `axpy` is (see its doc comment). Not
 /// `pub`: nothing outside `ops.rs` calls numeric kernels this granular
@@ -238,6 +329,58 @@ pub fn matmul(a: &[f32], w: &[f32], t: usize, n: usize, m: usize) -> Vec<f32> {
                     let a_ik = a_row[k];
                     let w_row = &w[k * m + j0..k * m + j0 + out_chunk.len()];
                     axpy(out_chunk, a_ik, w_row);
+                }
+            });
+        }
+    }
+    out
+}
+
+/// `matmul`'s BF16-native counterpart: `w_bits` holds the weight
+/// matrix's raw BF16 bit pattern in `matmul`'s own in-features-major
+/// `[n, m]` layout, instead of already-decoded `f32`. Issue #134's
+/// gpt-oss MoE experts are the motivating caller: on the CPU-only path,
+/// the previous approach (`tensor_row`'s BF16->F32 decode of the
+/// *whole* selected expert row, then a plain `matmul` call against that
+/// buffer) materializes a fresh ~31.6MiB (gate_up) / ~15.8MiB (down)
+/// `f32` buffer on *every* call -- every decode step, every layer, with
+/// nothing cached to amortize it (a bounded cache of those decoded rows
+/// was tried and reverted: issue #134's own A/B test found its page-
+/// fault/allocator churn from keeping hundreds of such buffers alive
+/// outweighed its hit rate). This function instead decodes each BF16
+/// element to `f32` only as `axpy_bf16`'s own SIMD lanes consume it,
+/// one `axpy_bf16` row at a time, exactly like `matmul`'s own `axpy`
+/// calls -- no intermediate buffer at all, decoded or not. Same `t > 1`
+/// vs `t == 1` branching, same chunking, same call shape as `matmul`;
+/// walking the same `k` values in the same order into the same FMA
+/// chain as decoding `w_bits` to `f32` first and calling `matmul` would,
+/// so (per `axpy_bf16`'s own doc comment) the two are bit-identical.
+pub fn matmul_bf16_native(a: &[f32], w_bits: &[u16], t: usize, n: usize, m: usize) -> Vec<f32> {
+    let mut out = vec![0f32; t * m];
+    let threads = rayon::current_num_threads().max(1);
+    if t > 1 {
+        let rows_per_chunk = (t / threads).max(1);
+        out.par_chunks_mut(rows_per_chunk * m).enumerate().for_each(|(c, out_chunk)| {
+            let row0 = c * rows_per_chunk;
+            for (ri, out_row) in out_chunk.chunks_mut(m).enumerate() {
+                let a_row = &a[(row0 + ri) * n..(row0 + ri + 1) * n];
+                for k in 0..n {
+                    let a_ik = a_row[k];
+                    let w_row = &w_bits[k * m..k * m + m];
+                    axpy_bf16(out_row, a_ik, w_row);
+                }
+            }
+        });
+    } else {
+        let chunk = (m / threads).max(MIN_MATMUL_CHUNK);
+        for i in 0..t {
+            let a_row = &a[i * n..(i + 1) * n];
+            out[i * m..(i + 1) * m].par_chunks_mut(chunk).enumerate().for_each(|(c, out_chunk)| {
+                let j0 = c * chunk;
+                for k in 0..n {
+                    let a_ik = a_row[k];
+                    let w_row = &w_bits[k * m + j0..k * m + j0 + out_chunk.len()];
+                    axpy_bf16(out_chunk, a_ik, w_row);
                 }
             });
         }
@@ -848,6 +991,51 @@ mod tests {
             for (got, want) in y.iter().zip(&want) {
                 assert!((got - want).abs() < 1e-2, "n={n}: got {got}, want {want}");
             }
+        }
+    }
+
+    #[test]
+    fn axpy_bf16_matches_axpy_on_the_bf16_decoded_equivalent() {
+        // Same lane-boundary coverage as `axpy_matches_naive_scaled_add_
+        // across_lane_boundaries`, but comparing against `axpy` itself
+        // (not a hand-rolled naive loop) fed the BF16-decoded `f32`
+        // equivalent of `x_bits` -- per `axpy_bf16`'s own doc comment,
+        // the two should be *bit-identical*, not just close, since BF16
+        // widening is exact and both walk the same FMA order.
+        for n in [0usize, 1, 4, 7, 8, 9, 15, 16, 17, 100] {
+            let a = 1.5f32;
+            // Values representable exactly in BF16's 8-bit mantissa, so
+            // truncating f32 -> bf16 -> f32 round-trips exactly and the
+            // two paths' inputs genuinely match (not just coincidentally
+            // close after rounding).
+            let x_bits: Vec<u16> = (0..n).map(|i| ((1.0f32 + i as f32 / 8.0).to_bits() >> 16) as u16).collect();
+            let x_f32: Vec<f32> = x_bits.iter().map(|&b| f32::from_bits((b as u32) << 16)).collect();
+            let y_init: Vec<f32> = (0..n).map(|i| (n - i) as f32 * 0.25 - 2.0).collect();
+
+            let mut y_bf16 = y_init.clone();
+            axpy_bf16(&mut y_bf16, a, &x_bits);
+            let mut y_f32 = y_init;
+            axpy(&mut y_f32, a, &x_f32);
+            assert_eq!(y_bf16, y_f32, "n={n}");
+        }
+    }
+
+    #[test]
+    fn matmul_bf16_native_matches_matmul_on_the_bf16_decoded_equivalent() {
+        // Dimensions straddling both SIMD lane widths in *both* the
+        // row count (`t`, selecting `matmul`'s `t > 1` vs `t == 1`
+        // branch) and the column count (`m`, the axpy width) --
+        // confirms the fused decode-and-accumulate kernel agrees with
+        // decoding `w_bits` to `f32` first and calling `matmul`, on
+        // dimensions that aren't a multiple of the SIMD width either.
+        for &(t, n, m) in &[(1usize, 5usize, 6usize), (1, 8, 16), (3, 5, 6), (3, 8, 16), (2, 17, 9)] {
+            let a: Vec<f32> = (0..t * n).map(|i| i as f32 * 0.1 - 1.0).collect();
+            let w_bits: Vec<u16> = (0..n * m).map(|i| ((1.0f32 + i as f32 / 16.0).to_bits() >> 16) as u16).collect();
+            let w_f32: Vec<f32> = w_bits.iter().map(|&b| f32::from_bits((b as u32) << 16)).collect();
+
+            let got = matmul_bf16_native(&a, &w_bits, t, n, m);
+            let want = matmul(&a, &w_f32, t, n, m);
+            assert_eq!(got, want, "t={t} n={n} m={m}");
         }
     }
 
