@@ -587,64 +587,6 @@ impl GptOssModel {
         KvCache { layers: (0..self.cfg.layers).map(|_| LayerCache { k: Vec::new(), v: Vec::new(), gpu_cache: None }).collect() }
     }
 
-    /// Transposes expert `e`'s own `[in_dim, out_dim]` slice (already
-    /// extracted via `tensor_row`) into a plain `[out_dim, in_dim]`
-    /// `Vec<f32>` -- the orientation every `matmul_wt`/
-    /// `gpu::Matmul::matmul_wt_*` call in this project expects (every
-    /// other family's own weight tensors are already `[out, in]` on disk;
-    /// gpt-oss's fused MoE tensors are the one exception, stored
-    /// "un-transposed" -- see this module's doc comment's "MoE" section).
-    /// Only the one selected expert's own slice is ever materialized this
-    /// way, not the whole fused tensor (`num_local_experts`x this cost):
-    /// eagerly transposing every expert in every layer up front would
-    /// roughly double this model's already-large MoE weight footprint for
-    /// no benefit, since any one token only ever needs
-    /// `num_experts_per_tok` of them.
-    ///
-    /// Called from inside `expert_mlp`'s own lazy closures (issue #134's
-    /// RunPod qualification run), so paid only on an actual cache miss
-    /// under `--gpu` -- but still single-threaded `O(in_dim * out_dim)`,
-    /// up to ~66MB/~33MB large, and *always* paid on the CPU-only path
-    /// (no cache there at all) -- parallelized across output rows
-    /// (`rayon`, same idiom as `ops::matmul`'s own `par_chunks_mut`):
-    /// each task gathers one `[in_dim]`-long output row via a strided
-    /// read of `fused`, so the write side stays contiguous per task.
-    fn transpose_expert_slice(fused: &[f32], in_dim: usize, out_dim: usize) -> Vec<f32> {
-        let mut out = vec![0f32; in_dim * out_dim];
-        out.par_chunks_mut(in_dim).enumerate().for_each(|(o, out_row)| {
-            for (i, v) in out_row.iter_mut().enumerate() {
-                *v = fused[i * out_dim + o];
-            }
-        });
-        out
-    }
-
-    /// Same transpose as [`GptOssModel::transpose_expert_slice`], over
-    /// raw BF16 bits (`u16`, no numeric conversion -- a transpose never
-    /// needs to interpret the bit pattern) instead of decoded `f32`.
-    /// Lets `expert_mlp`'s GPU cache hold a selected expert's row at
-    /// half the `f32` path's byte footprint, the same `bf16_w` closure
-    /// mechanism every other family's own weight tensors already use
-    /// via `tensor_bf16_bits` -- gpt-oss's fused tensors just needed
-    /// their own row-windowed, row-transposing equivalent
-    /// (`tensor_bf16_bits_row` + this), since there's no per-expert
-    /// *name* to hand `tensor_bf16_bits` directly. Found to matter in
-    /// practice, not just in principle: a real RunPod run (issue #134)
-    /// with only the `f32` cache available saw `--gpu` decode *slower*
-    /// than plain CPU, each selected expert (~99MB in `f32`) cycling the
-    /// combined GPU weight-cache budget (~19.8GB) far faster than the 32
-    /// experts x 24 layers it was meant to hold ever let it settle into
-    /// steady-state hits.
-    fn transpose_expert_slice_bf16(fused: &[u16], in_dim: usize, out_dim: usize) -> Vec<u16> {
-        let mut out = vec![0u16; in_dim * out_dim];
-        out.par_chunks_mut(in_dim).enumerate().for_each(|(o, out_row)| {
-            for (i, v) in out_row.iter_mut().enumerate() {
-                *v = fused[i * out_dim + o];
-            }
-        });
-        out
-    }
-
     /// One expert's own clamped-SwiGLU MLP (see this module's doc
     /// comment) over `rows` rows of `d`-wide input `gathered` -- the
     /// per-expert counterpart to `qwen3.rs`'s `swiglu`, with three
@@ -674,7 +616,7 @@ impl GptOssModel {
         fused
     }
 
-    fn expert_mlp(&self, layer_idx: usize, expert_idx: usize, gathered: &[f32], rows: usize, layer: &Layer) -> Vec<f32> {
+    fn expert_mlp<'s>(&'s self, layer_idx: usize, expert_idx: usize, gathered: &[f32], rows: usize, layer: &'s Layer) -> Vec<f32> {
         let d = self.cfg.d;
         let ff = self.cfg.ff;
 
@@ -704,44 +646,69 @@ impl GptOssModel {
             return down;
         }
 
-        let key_gu = format!("{layer_idx}.mlp.experts.gate_up_proj#{expert_idx}");
+        // `.native`, batched-with-batch_size=1 (issue #134, from real
+        // `MoeKeyDiag` data: 40.2% of every GPU cache miss on a real
+        // RunPod decode run was this exact expert, already loaded --
+        // just under the *other* call site's own, different key/layout
+        // -- this path used to use the transposed layout and a plain
+        // key here, while `moe_single_token_batched_gpu` used the
+        // native layout and a `.native` key for the very same expert).
+        // Sharing both the key *and* the layout with that method lets
+        // prefill and decode land in the exact same GPU cache entry,
+        // instead of each keeping its own separate copy. Reuses the
+        // batched dispatcher (already hardware-verified for
+        // `moe_single_token_batched_gpu`'s own `t=1` case) with a
+        // single-item batch instead of adding `native_layout` support
+        // to the *single-call* dispatcher every other family's own
+        // projections also go through -- this keeps the blast radius
+        // of this change to gpt-oss's own code. Falls back to the CPU
+        // reference computation (same math as the early-return branch
+        // above) on `None` -- a transient GPU failure, or (impossible
+        // here, since `is_gpu_active()` was already checked above, but
+        // kept for the same reason `moe_single_token_batched_gpu`
+        // keeps its own) no GPU active at all.
+        let key_gu = format!("{layer_idx}.mlp.experts.gate_up_proj#{expert_idx}.native");
         if let Some(diag) = &self.moe_key_diag {
             diag.record(&key_gu, (layer_idx, false, expert_idx), (d * 2 * ff * 2) as u64, self.matmul.gpu_cache_contains_bf16(&key_gu));
         }
-        let mut gate_up = self.matmul.matmul_wt_cached_bf16_or_f32(
-            gathered,
-            &key_gu,
-            &|| None::<(&[i8], &[f32])>,
-            &|| self.tensor_bf16_bits_row(&layer.gate_up_w, expert_idx, d * 2 * ff).map(|fused| Self::transpose_expert_slice_bf16(&fused, d, 2 * ff)),
-            &|| {
-                let gate_up_fused = self.tensor_row(&layer.gate_up_w, expert_idx, d * 2 * ff);
-                Self::transpose_expert_slice(&gate_up_fused, d, 2 * ff)
-            },
+        let gate_up_batched = self.matmul.try_matmul_wt_batched_cached_bf16_or_f32(
+            &[gathered],
+            &[key_gu.as_str()],
+            &[Box::new(|| None::<(&'s [i8], &'s [f32])>) as Box<dyn Fn() -> Option<(&'s [i8], &'s [f32])> + 's>],
+            &[Box::new(move || self.tensor_bf16_bits_row(&layer.gate_up_w, expert_idx, d * 2 * ff)) as Box<dyn Fn() -> Option<std::borrow::Cow<'s, [u16]>> + 's>],
+            &[Box::new(move || self.tensor_row(&layer.gate_up_w, expert_idx, d * 2 * ff).to_vec()) as Box<dyn Fn() -> Vec<f32> + 's>],
             rows,
             d,
             2 * ff,
+            true,
         );
+        let mut gate_up = match gate_up_batched {
+            Some(mut v) => v.remove(0),
+            None => crate::ops::matmul(gathered, &self.tensor_row(&layer.gate_up_w, expert_idx, d * 2 * ff), rows, d, 2 * ff),
+        };
         add_bias(&mut gate_up, &self.tensor_row(&layer.gate_up_b, expert_idx, 2 * ff), rows, 2 * ff);
 
         let fused = Self::clamped_swiglu(&gate_up, rows, ff, self.cfg.swiglu_limit, self.cfg.swiglu_alpha);
 
-        let key_down = format!("{layer_idx}.mlp.experts.down_proj#{expert_idx}");
+        let key_down = format!("{layer_idx}.mlp.experts.down_proj#{expert_idx}.native");
         if let Some(diag) = &self.moe_key_diag {
             diag.record(&key_down, (layer_idx, true, expert_idx), (ff * d * 2) as u64, self.matmul.gpu_cache_contains_bf16(&key_down));
         }
-        let mut down = self.matmul.matmul_wt_cached_bf16_or_f32(
-            &fused,
-            &key_down,
-            &|| None::<(&[i8], &[f32])>,
-            &|| self.tensor_bf16_bits_row(&layer.down_w, expert_idx, ff * d).map(|fused| Self::transpose_expert_slice_bf16(&fused, ff, d)),
-            &|| {
-                let down_fused = self.tensor_row(&layer.down_w, expert_idx, ff * d);
-                Self::transpose_expert_slice(&down_fused, ff, d)
-            },
+        let down_batched = self.matmul.try_matmul_wt_batched_cached_bf16_or_f32(
+            &[fused.as_slice()],
+            &[key_down.as_str()],
+            &[Box::new(|| None::<(&'s [i8], &'s [f32])>) as Box<dyn Fn() -> Option<(&'s [i8], &'s [f32])> + 's>],
+            &[Box::new(move || self.tensor_bf16_bits_row(&layer.down_w, expert_idx, ff * d)) as Box<dyn Fn() -> Option<std::borrow::Cow<'s, [u16]>> + 's>],
+            &[Box::new(move || self.tensor_row(&layer.down_w, expert_idx, ff * d).to_vec()) as Box<dyn Fn() -> Vec<f32> + 's>],
             rows,
             ff,
             d,
+            true,
         );
+        let mut down = match down_batched {
+            Some(mut v) => v.remove(0),
+            None => crate::ops::matmul(&fused, &self.tensor_row(&layer.down_w, expert_idx, ff * d), rows, ff, d),
+        };
         add_bias(&mut down, &self.tensor_row(&layer.down_b, expert_idx, d), rows, d);
         down
     }
@@ -1138,62 +1105,6 @@ impl GptOssModel {
 mod tests {
     use super::*;
 
-    /// `transpose_expert_slice`'s parallel (`rayon`) rewrite against a
-    /// small hand-checked `[in_dim, out_dim]` matrix -- a non-square
-    /// shape, so a transposed-index mistake (row/column swap) would
-    /// actually be caught.
-    #[test]
-    fn transpose_expert_slice_matches_a_hand_computed_transpose() {
-        // [[0,1,2,3],[4,5,6,7],[8,9,10,11]] -- in_dim=3 rows, out_dim=4 cols.
-        let fused: Vec<f32> = (0..12).map(|x| x as f32).collect();
-        let out = GptOssModel::transpose_expert_slice(&fused, 3, 4);
-        // Transposed: out_dim=4 rows, in_dim=3 cols.
-        assert_eq!(out, vec![0.0, 4.0, 8.0, 1.0, 5.0, 9.0, 2.0, 6.0, 10.0, 3.0, 7.0, 11.0]);
-    }
-
-    /// `transpose_expert_slice_bf16`'s own counterpart, same matrix as
-    /// `transpose_expert_slice_matches_a_hand_computed_transpose` -- just
-    /// `u16` bit patterns standing in for `f32` values (a transpose never
-    /// interprets them, so plain small integers exercise the same index
-    /// math just as well).
-    #[test]
-    fn transpose_expert_slice_bf16_matches_a_hand_computed_transpose() {
-        let fused: Vec<u16> = (0..12).collect();
-        let out = GptOssModel::transpose_expert_slice_bf16(&fused, 3, 4);
-        assert_eq!(out, vec![0, 4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11]);
-    }
-
-    /// `expert_mlp`'s CPU-only fast path (issue #134's own follow-up)
-    /// calls `ops::matmul` directly against the raw, un-transposed
-    /// fused-tensor row -- skipping `transpose_expert_slice` and
-    /// `ops::matmul_wt` entirely. This confirms that shortcut produces
-    /// exactly the same numbers as the (slower) transpose-then-
-    /// `matmul_wt` path the GPU branch still uses, on synthetic data
-    /// (no real checkpoint needed): the two are mathematically
-    /// equivalent ways of computing the same `a @ w` product, just
-    /// against `w` stored in opposite layouts.
-    #[test]
-    fn matmul_on_the_raw_untransposed_layout_matches_transpose_then_matmul_wt() {
-        let (rows, in_dim, out_dim) = (3, 5, 4);
-        let mut rng = crate::rng::Rng::new(201);
-        let a: Vec<f32> = (0..rows * in_dim).map(|_| rng.uniform() * 2.0 - 1.0).collect();
-        // Raw on-disk layout: [in_dim, out_dim], row k = input feature
-        // k's own out_dim-length weight vector -- exactly `ops::matmul`'s
-        // own `w` layout, and exactly what `tensor_row` hands back for
-        // gpt-oss's fused expert tensors.
-        let w_raw: Vec<f32> = (0..in_dim * out_dim).map(|_| rng.uniform() * 2.0 - 1.0).collect();
-
-        let direct = crate::ops::matmul(&a, &w_raw, rows, in_dim, out_dim);
-
-        let w_transposed = GptOssModel::transpose_expert_slice(&w_raw, in_dim, out_dim);
-        let via_transpose = crate::ops::matmul_wt(&a, &w_transposed, rows, in_dim, out_dim);
-
-        assert_eq!(direct.len(), via_transpose.len());
-        for (d, t) in direct.iter().zip(via_transpose.iter()) {
-            assert!((d - t).abs() < 1e-5, "direct (no transpose) {d} vs transpose-then-matmul_wt {t}");
-        }
-    }
-
     /// Requires a BF16 mirror of `openai/gpt-oss-20b` at
     /// `models/gpt-oss-20b-BF16` (see this module's doc comment for which
     /// mirror; not committed to the repo, ~38GB), not fetched by
@@ -1252,6 +1163,41 @@ mod tests {
         let got = gpu_model
             .moe_single_token_batched_gpu(layer_idx, &h_row, &router_logits, layer)
             .expect("--gpu active and available() true above, so the batched GPU path must actually run");
+
+        assert_eq!(expected.len(), got.len());
+        for (e, g) in expected.iter().zip(got.iter()) {
+            assert!((e - g).abs() < 1e-3, "expected {e}, got {g}");
+        }
+    }
+
+    /// `expert_mlp`'s GPU branch for `rows > 1` (prefill: several
+    /// tokens routed to the same expert at once, the shape
+    /// `moe_single_token_batched_gpu`'s own test above never exercises)
+    /// must match its own CPU-only fast path exactly -- issue #134's
+    /// layout-unification follow-up switched this branch from the
+    /// transposed layout + `matmul_wt_cached_bf16_or_f32` to the native
+    /// layout + a single-item call through the *batched* dispatcher
+    /// (`try_matmul_wt_batched_cached_bf16_or_f32` with `batch_size ==
+    /// 1`), so this is the one real-hardware check that change didn't
+    /// regress prefill's own numbers, not just decode's.
+    #[test]
+    #[ignore = "loads a full real model -- run via `cargo test -- --ignored --test-threads=1`, see README's Testing section"]
+    #[cfg(feature = "gpu")]
+    fn expert_mlp_gpu_multi_row_matches_cpu_only_path() {
+        if !gpu::available() {
+            eprintln!("skipping: no CUDA device available");
+            return;
+        }
+        let Some((cpu_model, _bpe)) = load_real_model() else { return };
+        let Ok((gpu_model, _bpe2)) = GptOssModel::load("models/gpt-oss-20b-BF16", 1, false, true, gpu::DEFAULT_MAX_VRAM_PCT) else {
+            panic!("models/gpt-oss-20b-BF16 present (per load_real_model above) but failed to load with --gpu");
+        };
+        let d = cpu_model.cfg.d;
+        let (layer_idx, expert_idx, rows) = (1, 3, 5);
+        let gathered: Vec<f32> = (0..rows * d).map(|i| ((i % 23) as f32) * 0.17 - 1.9).collect();
+
+        let expected = cpu_model.expert_mlp(layer_idx, expert_idx, &gathered, rows, &cpu_model.layers[layer_idx]);
+        let got = gpu_model.expert_mlp(layer_idx, expert_idx, &gathered, rows, &gpu_model.layers[layer_idx]);
 
         assert_eq!(expected.len(), got.len());
         for (e, g) in expected.iter().zip(got.iter()) {
