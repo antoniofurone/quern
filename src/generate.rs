@@ -20,6 +20,7 @@ use crate::text::sp_bpe::SentencePieceBpe;
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
+use std::panic::{catch_unwind, RefUnwindSafe};
 use std::process;
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -47,6 +48,8 @@ pub(crate) enum LoadedModel {
 /// requests.
 #[derive(Clone)]
 pub(crate) enum Cache {
+    #[cfg(test)]
+    Test,
     Gpt2(crate::arch::model::KvCache),
     Gemma(crate::arch::gemma::KvCache),
     Qwen2(crate::arch::qwen2::KvCache),
@@ -459,7 +462,7 @@ impl Batcher {
     /// that was never coming.
     pub(crate) fn spawn(model: Arc<LoadedModel>, max_batch: usize, window: std::time::Duration) -> Batcher {
         let (sender, receiver) = mpsc::channel::<BatchSubmission>();
-        thread::spawn(move || run_batcher(&model, receiver, max_batch, window));
+        thread::spawn(move || run_batcher(receiver, max_batch, window, |items| model.forward_batch(items)));
         Batcher { sender }
     }
 
@@ -468,10 +471,10 @@ impl Batcher {
     /// `LoadedModel::forward`, except `cache` is consumed and returned
     /// rather than taken by `&mut` -- see `BatchSubmission`'s doc comment
     /// for why.
-    pub(crate) fn forward(&self, new_toks: Vec<usize>, start_pos: usize, cache: Cache) -> (Vec<f32>, Cache) {
+    fn forward(&self, new_toks: Vec<usize>, start_pos: usize, cache: Cache) -> Result<(Vec<f32>, Cache), &'static str> {
         let (reply, reply_rx) = mpsc::channel();
-        self.sender.send(BatchSubmission { new_toks, start_pos, cache, reply }).expect("batcher coordinator thread exited unexpectedly");
-        reply_rx.recv().expect("batcher coordinator dropped a submission without answering it")
+        self.sender.send(BatchSubmission { new_toks, start_pos, cache, reply }).map_err(|_| "batch coordinator unavailable")?;
+        reply_rx.recv().map_err(|_| "batch ended without a reply")
     }
 }
 
@@ -484,7 +487,12 @@ impl Batcher {
 /// (and so every sender) is dropped, at which point `receiver.recv()`
 /// starts returning `Err` and this thread exits -- the normal way this
 /// ends when `quern serve` shuts down, not an error condition.
-fn run_batcher(model: &LoadedModel, receiver: mpsc::Receiver<BatchSubmission>, max_batch: usize, window: std::time::Duration) {
+fn run_batcher(
+    receiver: mpsc::Receiver<BatchSubmission>,
+    max_batch: usize,
+    window: std::time::Duration,
+    forward: impl Fn(&mut [ForwardItem]) -> Vec<Vec<f32>> + RefUnwindSafe,
+) {
     loop {
         let collect_start = Instant::now();
         let first = match receiver.recv() {
@@ -519,9 +527,16 @@ fn run_batcher(model: &LoadedModel, receiver: mpsc::Receiver<BatchSubmission>, m
         // just whether it's running at all.
         let batch_size = batch.len();
         let forward_start = Instant::now();
-        let results = {
+        // Move the whole batch into the unwind boundary. On failure its partially
+        // updated caches are discarded and dropping each reply wakes its worker.
+        let forward = &forward;
+        let Ok((batch, results)) = catch_unwind(move || {
             let mut items: Vec<ForwardItem> = batch.iter_mut().map(|s| ForwardItem { new_toks: &s.new_toks, start_pos: s.start_pos, cache: &mut s.cache }).collect();
-            model.forward_batch(&mut items)
+            let results = forward(&mut items);
+            (batch, results)
+        }) else {
+            tracing::error!(batch_size, "batched forward pass panicked; discarding batch");
+            continue;
         };
         let forward_ms = forward_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -857,7 +872,7 @@ pub fn run(mut args: impl Iterator<Item = String>) {
     let result = complete(&model, req, None, None, |chunk| {
         print!("{chunk}");
         stdout.lock().flush().ok();
-    });
+    }).expect("the CLI does not use a batch coordinator");
     println!();
     // Issue #150: the CLI has no response object to attach
     // `context_truncated` to (unlike the server, see `completion_response`),
@@ -912,9 +927,9 @@ pub(crate) struct CompletionRequest<'a> {
 /// `batcher` (issue #64). `cache` is an `Option` rather than a plain
 /// `Cache` so it can be taken out of `complete`'s local variable for the
 /// batched path, which moves it to a different thread for the call's
-/// duration (see `BatchSubmission`'s doc comment) -- always put back,
-/// updated, before this returns.
-fn forward_step(model: &LoadedModel, batcher: Option<&Batcher>, toks: &[usize], pos: usize, cache: &mut Option<Cache>) -> Vec<f32> {
+/// duration (see `BatchSubmission`'s doc comment). Only a successful
+/// step returns the updated cache; an error ends the entire completion.
+fn forward_step(model: &LoadedModel, batcher: Option<&Batcher>, toks: &[usize], pos: usize, cache: &mut Option<Cache>) -> Result<Vec<f32>, &'static str> {
     // Issue #90: times the *caller's* view of one step, directly
     // comparable between the two paths -- `direct` calls `forward` in
     // this same thread, `batched` additionally pays for the channel
@@ -929,13 +944,13 @@ fn forward_step(model: &LoadedModel, batcher: Option<&Batcher>, toks: &[usize], 
         None => {
             let logits = model.forward(toks, pos, cache.as_mut().expect("cache is only ever None mid-call, never across calls"));
             tracing::debug!(path = "direct", step_ms = start.elapsed().as_secs_f64() * 1000.0, "forward pass step");
-            logits
+            Ok(logits)
         }
         Some(b) => {
-            let (logits, new_cache) = b.forward(toks.to_vec(), pos, cache.take().expect("cache is only ever None mid-call, never across calls"));
+            let (logits, new_cache) = b.forward(toks.to_vec(), pos, cache.take().expect("cache is only ever None mid-call, never across calls"))?;
             tracing::debug!(path = "batched", step_ms = start.elapsed().as_secs_f64() * 1000.0, "forward pass step");
             *cache = Some(new_cache);
-            logits
+            Ok(logits)
         }
     }
 }
@@ -963,7 +978,7 @@ pub(crate) fn complete(
     batcher: Option<&Batcher>,
     prefix_cache: Option<&PrefixCache>,
     mut on_text: impl FnMut(&str),
-) -> CompletionResult {
+) -> Result<CompletionResult, &'static str> {
     let CompletionRequest { mut toks, stop_id, tool_stop_id, seed, max_new, sampling, detect_tools } = req;
     if toks.len() > model.ctx() {
         toks = toks[toks.len() - model.ctx()..].to_vec();
@@ -995,7 +1010,7 @@ pub(crate) fn complete(
     // generated), never truncated, used only to decode the final text.
     let mut window = toks.clone();
     let prefill_start = Instant::now();
-    let mut logits = forward_step(model, batcher, &window[prefix_hit_tokens..], prefix_hit_tokens, &mut cache); // prefill (or its tail, on a prefix-cache hit)
+    let mut logits = forward_step(model, batcher, &window[prefix_hit_tokens..], prefix_hit_tokens, &mut cache)?; // prefill (or its tail, on a prefix-cache hit)
     let prefill_ms = (prefill_start.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
     let prefill_tokens = window.len() - prefix_hit_tokens;
 
@@ -1067,11 +1082,11 @@ pub(crate) fn complete(
             context_truncated = true;
             window.drain(0..drop_n);
             cache = Some(model.new_cache());
-            forward_step(model, batcher, &window, 0, &mut cache);
+            forward_step(model, batcher, &window, 0, &mut cache)?;
         }
         let pos = window.len();
         window.push(next);
-        logits = forward_step(model, batcher, &[next], pos, &mut cache);
+        logits = forward_step(model, batcher, &[next], pos, &mut cache)?;
     }
     // Whatever's left in `pending_bytes` is a UTF-8 sequence that never
     // got completed (generation stopped mid-character -- unusual, but
@@ -1125,12 +1140,49 @@ pub(crate) fn complete(
         tracing::info!(tool_name = %call.name, tool_arguments = %json::to_string(&call.arguments), "tool call rilevata nella risposta del modello");
     }
 
-    CompletionResult { text: generated_text, finish_reason, tool_call, prompt_tokens: start, completion_tokens: decode_tokens, context_truncated }
+    Ok(CompletionResult { text: generated_text, finish_reason, tool_call, prompt_tokens: start, completion_tokens: decode_tokens, context_truncated })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panicking_batch_wakes_both_workers_and_the_next_batch_runs() {
+        use std::time::Duration;
+
+        let (sender, receiver) = mpsc::channel();
+        let submit = |token| {
+            let (reply, rx) = mpsc::channel();
+            sender.send(BatchSubmission { new_toks: vec![token], start_pos: 0, cache: Cache::Test, reply }).unwrap();
+            rx
+        };
+        // Queue both batches before starting the coordinator: no timing race
+        // between the collection window and the worker threads in this test.
+        let first = submit(1);
+        let second = submit(2);
+        let next = submit(3);
+        drop(sender);
+        run_batcher(receiver, 2, Duration::from_secs(5), |items| {
+            if items.len() == 2 {
+                panic!("failed forward pass");
+            }
+            vec![vec![items[0].new_toks[0] as f32]]
+        });
+        assert!(matches!(first.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+        assert!(matches!(second.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+        assert_eq!(next.try_recv().unwrap().0, vec![3.0]);
+    }
+
+    #[test]
+    fn a_dropped_reply_or_coordinator_is_an_error_not_a_worker_panic() {
+        let (sender, receiver) = mpsc::channel();
+        let batcher = Batcher { sender };
+        let coordinator = thread::spawn(move || drop(receiver.recv().unwrap()));
+        assert!(batcher.forward(vec![1], 0, Cache::Test).is_err());
+        coordinator.join().unwrap();
+        assert!(batcher.forward(vec![2], 0, Cache::Test).is_err());
+    }
 
     fn default_params(temp: f32) -> SamplingParams {
         SamplingParams { temp, top_k: 0, top_p: 1.0, frequency_penalty: 0.0, presence_penalty: 0.0 }
@@ -1387,17 +1439,17 @@ mod tests {
         // Cold run: primes the cache with `prefix_toks`'s prefill, as an
         // ordinary earlier request would have.
         let pc = PrefixCache::new(4);
-        let _ = complete(&model, make_req(prefix_toks), None, Some(&pc), |_| {});
+        complete(&model, make_req(prefix_toks), None, Some(&pc), |_| {}).unwrap();
 
         // Warm run: `full_toks` starts with `prefix_toks`, so this should
         // hit the entry just inserted above and skip forwarding those
         // tokens again.
-        let warm = complete(&model, make_req(full_toks.clone()), None, Some(&pc), |_| {});
+        let warm = complete(&model, make_req(full_toks.clone()), None, Some(&pc), |_| {}).unwrap();
 
         // Reference: the same request against a cache that was never
         // primed (`None`) -- forces every token through a real forward
         // pass, exactly as before this issue existed.
-        let cold = complete(&model, make_req(full_toks), None, None, |_| {});
+        let cold = complete(&model, make_req(full_toks), None, None, |_| {}).unwrap();
 
         assert_eq!(warm.text, cold.text);
         assert_eq!(warm.finish_reason, cold.finish_reason);
@@ -1433,7 +1485,7 @@ mod tests {
 
         let params = default_params(0.0);
         let req = CompletionRequest { toks, stop_id: u32::MAX, tool_stop_id: None, seed: 1, max_new: 12, sampling: &params, detect_tools: false };
-        let result = complete(&model, req, None, None, |_| {});
+        let result = complete(&model, req, None, None, |_| {}).unwrap();
 
         assert!(result.context_truncated, "window should have filled and triggered an eviction within these 12 steps");
         assert_eq!(result.finish_reason, "length");
