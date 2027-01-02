@@ -26,6 +26,14 @@ CLOUD_TYPE="${CLOUD_TYPE:-SECURE}"
 CONTAINER_DISK_GB="${CONTAINER_DISK_GB:-30}"
 POD_NAME="${POD_NAME:-quern-gpu-test}"
 WAIT_TIMEOUT="${WAIT_TIMEOUT:-10m}"
+# Unset by default: RunPod's scheduler then picks any datacenter with
+# stock. Set to target one explicitly when `runpodctl gpu list
+# --include-unavailable` shows stock in only some datacenters (confirmed
+# 2027-01-02: Secure Cloud RTX 4090 showed "Low" stock in EUR-IS-1 and no
+# stock anywhere else, while unscoped `pod create` calls kept failing
+# with "no longer any instances available" -- consistent with the
+# scheduler trying zero-stock datacenters instead of the one with stock).
+DATA_CENTER_IDS="${DATA_CENTER_IDS:-}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STATE_DIR="$SCRIPT_DIR/.state"
@@ -62,7 +70,7 @@ fi
 runpodctl ssh add-key --key-file "${KEY_FILE}.pub" >/dev/null
 echo "SSH key registered with the RunPod account: $KEY_NAME" >&2
 
-echo "== Creating pod: GPU=$GPU_ID, image=$IMAGE, cloud=$CLOUD_TYPE ==" >&2
+echo "== Creating pod: GPU=$GPU_ID, image=$IMAGE, cloud=$CLOUD_TYPE, data_center=${DATA_CENTER_IDS:-any} ==" >&2
 # `set -e` would otherwise exit this script on a failing `pod create`
 # *before* the `echo` below ever ran -- a real pod-create error (e.g. a
 # transient "no instances available" capacity blip, hit for real during
@@ -71,6 +79,10 @@ echo "== Creating pod: GPU=$GPU_ID, image=$IMAGE, cloud=$CLOUD_TYPE ==" >&2
 # command so its output always gets printed, success or failure, then
 # checked explicitly.
 set +e
+DATA_CENTER_ARGS=()
+if [[ -n "$DATA_CENTER_IDS" ]]; then
+  DATA_CENTER_ARGS=(--data-center-ids "$DATA_CENTER_IDS")
+fi
 CREATE_OUTPUT=$(runpodctl pod create \
   --name "$POD_NAME" \
   --gpu-id "$GPU_ID" \
@@ -78,6 +90,7 @@ CREATE_OUTPUT=$(runpodctl pod create \
   --cloud-type "$CLOUD_TYPE" \
   --ports "22/tcp" \
   --container-disk-in-gb "$CONTAINER_DISK_GB" \
+  "${DATA_CENTER_ARGS[@]}" \
   --wait --wait-for ssh --wait-timeout "$WAIT_TIMEOUT" 2>&1)
 CREATE_STATUS=$?
 set -e
