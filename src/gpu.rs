@@ -355,6 +355,119 @@ extern "C" __global__ void int8_bits_to_f32(float *out, const unsigned char *inp
 #[cfg(feature = "gpu")]
 const INT8_WIDEN_BLOCK_DIM_X: u32 = 1024;
 
+/// Source for the MXFP4->BF16-bits device-side widening kernel compiled
+/// in [`GpuMatmul::new`] (issue #134 point 3 step 2: the real GPU
+/// kernel `weights/mxfp4.rs`'s own module doc comment describes as
+/// "not started" at the end of step 1). Unlike every other widening
+/// kernel in this module, this one's *cache* (see
+/// [`GpuMatmul::cached_upload_mxfp4`]) holds only the packed MXFP4
+/// bytes themselves (blocks + scales, ~4.25 bits/element) -- this
+/// kernel re-widens them on every call, into an uncached scratch
+/// buffer, exactly the way [`BF16_BITS_TO_F32_KERNEL_SRC`] re-widens
+/// its own (already 2x-smaller) cached BF16 bits on every call. This
+/// is the actual point of step 2: what stays VRAM-resident between
+/// calls is the packed representation, not an expanded one.
+///
+/// Widens straight to BF16 *bits* (`unsigned short`), not `f32` --
+/// chosen specifically so its output feeds directly into the
+/// already-built, already-hardware-verified
+/// [`GpuMatmul::run_batched_gemm_bf16_native`] unchanged (that
+/// function only ever cared that `w_dev` holds raw BF16 bits on
+/// device, never how they got there), instead of duplicating a whole
+/// second `f32`-GEMM dispatcher. `FP4_TABLE` mirrors
+/// `weights::mxfp4::FP4_VALUES` exactly (verified against real
+/// checkpoint data there -- this kernel reimplements the same already-
+/// verified formula, not a new one of its own).
+///
+/// Raw on-disk layout is `[out_features, groups, 16]` for `blocks` /
+/// `[out_features, groups]` for `scales` (out-features-major, see
+/// `weights::mxfp4`'s own module doc comment) -- but this kernel's
+/// *output*, like `weights::mxfp4::dequantize_expert`'s own CPU
+/// reference, is `[in_features, out_features]` row-major (the
+/// project's "un-transposed" gpt-oss layout, what `native_layout=true`
+/// expects `w_dev` to already be in). `in_idx` on `blockIdx.x`, not
+/// `out_idx`: this keeps consecutive threads (`out_idx` via
+/// `threadIdx.x`) writing to consecutive `out` addresses (coalesced),
+/// at the cost of a strided, uncoalesced read of `blocks`/`scales` --
+/// the same read pattern the CPU reference already has, and the right
+/// trade-off for a correctness-first kernel: this step's own agreed
+/// order is a numeric comparison against the fallback *before* any
+/// speed claim, not a performance-tuned kernel from the start.
+///
+/// Rounds to BF16 with the same round-to-nearest-even rule as
+/// [`crate::ops::f32_to_bf16_round`] (not simple truncation), for
+/// consistency with that function even though, for every value this
+/// format can actually produce, the two are provably identical: each
+/// of `FP4_TABLE`'s 16 entries needs at most 3 significand bits, and
+/// scaling by a power of two shifts the exponent without touching the
+/// mantissa at all, so a legally-quantized MXFP4 value's low 16
+/// mantissa bits (BF16 truncates) are already all zero -- except the
+/// deliberate `scale_byte == 255` (OCP's spec-reserved "whole block is
+/// NaN") case, handled explicitly so the same NaN-mantissa-corruption
+/// concern `f32_to_bf16_round`'s own doc comment raises for a NaN
+/// *input* doesn't apply to a NaN this kernel itself constructs.
+#[cfg(feature = "gpu")]
+const MXFP4_BLOCKS_TO_BF16_BITS_KERNEL_SRC: &str = r#"
+__device__ static const float MXFP4_FP4_TABLE[16] = {
+    0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+};
+
+extern "C" __global__ void mxfp4_blocks_to_bf16_bits(
+    unsigned short *out,
+    const unsigned char *blocks,
+    const unsigned char *scales,
+    size_t out_features,
+    size_t in_features,
+    size_t groups) {
+    size_t in_idx = blockIdx.x;
+    size_t out_idx = blockIdx.y * blockDim.x + threadIdx.x;
+    if (in_idx < in_features && out_idx < out_features) {
+        size_t g = in_idx / 32;
+        size_t local = in_idx % 32;
+        size_t byte_idx = out_idx * groups * 16 + g * 16 + local / 2;
+        unsigned char raw_byte = blocks[byte_idx];
+        unsigned char nibble = (local % 2 == 0) ? (raw_byte & 0x0F) : (raw_byte >> 4);
+        unsigned char scale_byte = scales[out_idx * groups + g];
+        float value;
+        if (scale_byte == 255) {
+            value = nanf("");
+        } else {
+            value = MXFP4_FP4_TABLE[nibble] * exp2f((float)((int)scale_byte) - 127.0f);
+        }
+        unsigned int bits = __float_as_uint(value);
+        unsigned short bf16_bits;
+        if (isnan(value)) {
+            bf16_bits = (unsigned short)((bits >> 16) | 0x0040u);
+        } else {
+            unsigned int rounding_bias = 0x00007fffu + ((bits >> 16) & 1u);
+            bf16_bits = (unsigned short)((bits + rounding_bias) >> 16);
+        }
+        out[in_idx * out_features + out_idx] = bf16_bits;
+    }
+}
+"#;
+
+/// Thread-block width for [`MXFP4_BLOCKS_TO_BF16_BITS_KERNEL_SRC`]'s
+/// `out_idx` (column) dimension -- same value and same reasoning as
+/// [`INT8_WIDEN_BLOCK_DIM_X`].
+#[cfg(feature = "gpu")]
+const MXFP4_WIDEN_BLOCK_DIM_X: u32 = 1024;
+
+/// Builds the 2D [`LaunchConfig`] [`MXFP4_BLOCKS_TO_BF16_BITS_KERNEL_SRC`]
+/// needs -- same shape as [`int8_widen_launch_config`], with `in_idx`
+/// on `grid_dim.x` instead of the row being widened (see that kernel's
+/// own doc comment for why `out_idx`, not `in_idx`, has to be the fast
+/// dimension here).
+#[cfg(feature = "gpu")]
+fn mxfp4_widen_launch_config(out_features: usize, in_features: usize) -> LaunchConfig {
+    LaunchConfig {
+        grid_dim: (in_features as u32, (out_features as u32).div_ceil(MXFP4_WIDEN_BLOCK_DIM_X), 1),
+        block_dim: (MXFP4_WIDEN_BLOCK_DIM_X, 1, 1),
+        shared_mem_bytes: 0,
+    }
+}
+
 /// Builds the 2D [`LaunchConfig`] [`INT8_BITS_TO_F32_KERNEL_SRC`] needs:
 /// `grid_dim.x == rows` puts each row in its own block column (see the
 /// kernel's own doc comment for why rows go on `.x`, not `.y`/`.z`), so
@@ -1096,6 +1209,51 @@ impl Matmul {
         None
     }
 
+    /// MXFP4-native sibling of
+    /// [`Matmul::try_matmul_wt_batched_cached_bf16_native`] -- issue
+    /// #134 point 3 step 2, see
+    /// [`GpuMatmul::matmul_wt_batched_cached_mxfp4_native`]'s own doc
+    /// comment for the full rationale (the real GPU kernel step the
+    /// already-validated loader/decode-math step, #134 point 3 step 1,
+    /// was waiting on). `None` whenever there's no GPU active, the
+    /// MXFP4->BF16 kernel didn't compile on this machine, any batch
+    /// index isn't MXFP4-backed, or the call itself fails -- every
+    /// case the caller already has its own unmodified fallback for
+    /// (the existing int8/bf16/f32 chain, already hardware-verified
+    /// end to end against this exact checkpoint). Not wired into any
+    /// call site by default; `gpt_oss.rs` is the only intended caller,
+    /// gated behind its own opt-in env var, kept side by side with
+    /// the existing fallback specifically so the two can be A/B
+    /// compared.
+    ///
+    /// Numerically **not** expected to match the existing F32-cache
+    /// fallback bit-for-bit, for the same reason
+    /// `try_matmul_wt_batched_cached_bf16_native`'s own doc comment
+    /// gives: this path narrows the *activation* to BF16 too (cuBLAS
+    /// requires matching A/B dtypes), a strictly lower-precision
+    /// computation than the fallback's `f32`-throughout one. A caller
+    /// verifying this path's output against that fallback needs a
+    /// BF16-precision tolerance, not exact equality.
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    pub fn try_matmul_wt_batched_cached_mxfp4_native<Wbytes>(&self, a_batch: &[&[f32]], keys: &[&str], mxfp4_w_batch: &[Box<dyn Fn() -> Option<(Wbytes, Wbytes)> + '_>], t: usize, n: usize, m: usize, native_layout: bool) -> Option<Vec<Vec<f32>>>
+    where
+        Wbytes: std::ops::Deref<Target = [u8]>,
+    {
+        #[cfg(feature = "gpu")]
+        if let Some(gpu) = &self.gpu {
+            match gpu.matmul_wt_batched_cached_mxfp4_native(a_batch, keys, mxfp4_w_batch, t, n, m, native_layout) {
+                Some(Ok(y)) => return Some(y),
+                Some(Err(e)) => tracing::warn!(error = %e, "GPU MXFP4-native batched matmul failed for this call; falling back to the existing int8/bf16/f32 path"),
+                None => {}
+            }
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            let _ = (a_batch, keys, mxfp4_w_batch, t, n, m, native_layout);
+        }
+        None
+    }
+
     /// Diagnostic-only, read-only peek at whether `key` is currently
     /// resident in the GPU BF16 weight cache -- issue #134's own
     /// `MoeKeyDiag` (`gpt_oss.rs`), gated behind an explicit opt-in env
@@ -1293,6 +1451,13 @@ pub struct GpuMatmul {
     /// `weight_cache_bf16`'s. See [`GpuMatmul::live_combined_budget_bytes`]
     /// for how all three caches share one real VRAM budget.
     weight_cache_int8: Mutex<BoundedCache<String, Arc<Int8Upload>>>,
+    /// Device-resident *raw packed MXFP4 nibbles plus per-block scale
+    /// bytes* uploads (issue #134 point 3 step 2) -- roughly a quarter
+    /// of `weight_cache_bf16`'s own per-element cost (4.25 bits vs 16),
+    /// an eighth of `weight_cache`'s (vs 32). See
+    /// [`GpuMatmul::live_combined_budget_bytes`] for how all four
+    /// caches share one real VRAM budget.
+    weight_cache_mxfp4: Mutex<BoundedCache<String, Arc<Mxfp4Upload>>>,
     /// Cumulative `cached_upload` hit/miss counts and miss bytes (issue
     /// #103 -- profiling the single-request GPU decode path instead of
     /// guessing at it a second time, same posture as #90). Relaxed
@@ -1408,6 +1573,15 @@ pub struct GpuMatmul {
     /// [`ops::apply_rope`](crate::ops::apply_rope) on the CPU for every
     /// call.
     apply_rope: Option<CudaFunction>,
+    /// Same tolerate-`nvrtc`-failure contract as the others above, for
+    /// [`MXFP4_BLOCKS_TO_BF16_BITS_KERNEL_SRC`] (issue #134 point 3
+    /// step 2): `None` on the same `nvrtc`-unavailable failure, in
+    /// which case [`Matmul::try_matmul_wt_batched_cached_mxfp4_native`]
+    /// returns `None` for every call, same as a real launch/runtime
+    /// error would -- the caller's own existing fallback chain (the
+    /// F32-cache path already validated end to end) still works either
+    /// way.
+    mxfp4_to_bf16_bits: Option<CudaFunction>,
 }
 
 /// A quantized weight's device-resident upload (issue #118): the raw
@@ -1425,6 +1599,21 @@ pub struct GpuMatmul {
 struct Int8Upload {
     data: CudaSlice<u8>,
     scales: CudaSlice<f32>,
+}
+
+/// An MXFP4-packed expert's device-resident upload (issue #134 point 3
+/// step 2): the raw packed nibbles (`blocks`) and per-block scale bytes
+/// (`scales`), both uploaded and cached completely as-is -- no
+/// host-side or device-side decode of any kind happens for either
+/// buffer at upload time, same "no decode on a hit or a miss" posture
+/// as [`Int8Upload`]'s own doc comment. Kept as one struct for the
+/// same reason `Int8Upload` is: these two buffers are only ever useful
+/// together (the widening kernel needs both) and must be evicted
+/// together.
+#[cfg(feature = "gpu")]
+struct Mxfp4Upload {
+    blocks: CudaSlice<u8>,
+    scales: CudaSlice<u8>,
 }
 
 #[cfg(feature = "gpu")]
@@ -1530,20 +1719,34 @@ impl GpuMatmul {
                 None
             }
         };
+        // Same tolerate-and-degrade posture as every kernel above
+        // (issue #134 point 3 step 2).
+        let mxfp4_to_bf16_bits = match cudarc::nvrtc::compile_ptx_with_opts(MXFP4_BLOCKS_TO_BF16_BITS_KERNEL_SRC, Default::default())
+            .map_err(|e| format!("nvrtc compile failed: {e:?}"))
+            .and_then(|ptx| ctx.load_module(ptx).map_err(|e| format!("module load failed: {e:?}")))
+            .and_then(|module| module.load_function("mxfp4_blocks_to_bf16_bits").map_err(|e| format!("function lookup failed: {e:?}")))
+        {
+            Ok(f) => Some(f),
+            Err(e) => {
+                tracing::warn!(error = %e, "MXFP4->BF16 GPU conversion kernel unavailable; MXFP4 weights will fall back to the host-decode GPU f32 path");
+                None
+            }
+        };
         Ok(Self {
             ctx,
             blas,
             max_vram_pct,
-            // All three start at this same construction-time figure;
+            // All four start at this same construction-time figure;
             // it's only ever a starting point now, not the real ceiling
             // any of them enforces -- the first `cached_upload`/
-            // `cached_upload_bf16`/`cached_upload_int8` call on any one
-            // of them immediately overwrites it with
-            // [`GpuMatmul::live_combined_budget_bytes`]'s own,
-            // freshly-queried figure before actually inserting.
+            // `cached_upload_bf16`/`cached_upload_int8`/
+            // `cached_upload_mxfp4` call on any one of them immediately
+            // overwrites it with [`GpuMatmul::live_combined_budget_bytes`]'s
+            // own, freshly-queried figure before actually inserting.
             weight_cache: Mutex::new(BoundedCache::new(budget_bytes)),
             weight_cache_bf16: Mutex::new(BoundedCache::new(budget_bytes)),
             weight_cache_int8: Mutex::new(BoundedCache::new(budget_bytes)),
+            weight_cache_mxfp4: Mutex::new(BoundedCache::new(budget_bytes)),
             cache_hits: std::sync::atomic::AtomicU64::new(0),
             cache_misses: std::sync::atomic::AtomicU64::new(0),
             cache_miss_bytes: std::sync::atomic::AtomicU64::new(0),
@@ -1558,6 +1761,7 @@ impl GpuMatmul {
             causal_gqa_attention,
             rmsnorm,
             apply_rope,
+            mxfp4_to_bf16_bits,
         })
     }
 
@@ -1799,6 +2003,7 @@ impl GpuMatmul {
         // is ever held at once.
         let bf16_used = self.weight_cache_bf16.lock().unwrap().used_bytes();
         let int8_used = self.weight_cache_int8.lock().unwrap().used_bytes();
+        let mxfp4_used = self.weight_cache_mxfp4.lock().unwrap().used_bytes();
         let mut cache = self.weight_cache.lock().unwrap();
         if let Some(cached) = cache.get(key) {
             // Another thread inserted this same key between our own miss
@@ -1807,7 +2012,7 @@ impl GpuMatmul {
             // perspective (it *did* decode/upload `w`), already counted.
             return Ok(cached);
         }
-        let combined_budget = self.live_combined_budget_bytes(cache.used_bytes() + bf16_used + int8_used);
+        let combined_budget = self.live_combined_budget_bytes(cache.used_bytes() + bf16_used + int8_used + mxfp4_used);
         // `combined_budget` is how much *all three* caches together may
         // hold, not this cache's own ceiling. `insert_if_idle` below
         // only ever looks at *this* cache's own `used_bytes()` against
@@ -1817,7 +2022,7 @@ impl GpuMatmul {
         // other two already hold, summing to as much as three times the
         // intended ceiling. Subtracting what the other two already hold
         // turns that shared ceiling into this cache's own.
-        cache.set_budget_bytes(combined_budget.saturating_sub(bf16_used + int8_used));
+        cache.set_budget_bytes(combined_budget.saturating_sub(bf16_used + int8_used + mxfp4_used));
         cache.insert_if_idle(key.to_string(), Arc::clone(&uploaded), bytes, |v| Arc::strong_count(v) <= 1);
         Ok(uploaded)
     }
@@ -1891,16 +2096,17 @@ impl GpuMatmul {
         // from ever holding two of the three locks at once.
         let f32_used = self.weight_cache.lock().unwrap().used_bytes();
         let int8_used = self.weight_cache_int8.lock().unwrap().used_bytes();
+        let mxfp4_used = self.weight_cache_mxfp4.lock().unwrap().used_bytes();
         let mut cache = self.weight_cache_bf16.lock().unwrap();
         if let Some(cached) = cache.get(key) {
             return Ok(cached);
         }
-        let combined_budget = self.live_combined_budget_bytes(cache.used_bytes() + f32_used + int8_used);
+        let combined_budget = self.live_combined_budget_bytes(cache.used_bytes() + f32_used + int8_used + mxfp4_used);
         // Same reasoning as `cached_upload`'s own mirror-image line above:
-        // `combined_budget` bounds all three caches *together*, so this
+        // `combined_budget` bounds all four caches *together*, so this
         // cache's own ceiling is that figure minus whatever the other
-        // two already hold, not the combined figure itself.
-        cache.set_budget_bytes(combined_budget.saturating_sub(f32_used + int8_used));
+        // three already hold, not the combined figure itself.
+        cache.set_budget_bytes(combined_budget.saturating_sub(f32_used + int8_used + mxfp4_used));
         cache.insert_if_idle(key.to_string(), Arc::clone(&uploaded), bytes, |v| Arc::strong_count(v) <= 1);
         Ok(uploaded)
     }
@@ -1936,12 +2142,52 @@ impl GpuMatmul {
         // caches -- see that method's doc comment.
         let f32_used = self.weight_cache.lock().unwrap().used_bytes();
         let bf16_used = self.weight_cache_bf16.lock().unwrap().used_bytes();
+        let mxfp4_used = self.weight_cache_mxfp4.lock().unwrap().used_bytes();
         let mut cache = self.weight_cache_int8.lock().unwrap();
         if let Some(cached) = cache.get(key) {
             return Ok(cached);
         }
-        let combined_budget = self.live_combined_budget_bytes(cache.used_bytes() + f32_used + bf16_used);
-        cache.set_budget_bytes(combined_budget.saturating_sub(f32_used + bf16_used));
+        let combined_budget = self.live_combined_budget_bytes(cache.used_bytes() + f32_used + bf16_used + mxfp4_used);
+        cache.set_budget_bytes(combined_budget.saturating_sub(f32_used + bf16_used + mxfp4_used));
+        cache.insert_if_idle(key.to_string(), Arc::clone(&uploaded), bytes, |v| Arc::strong_count(v) <= 1);
+        Ok(uploaded)
+    }
+
+    /// Returns `key`'s cached device upload of an MXFP4-packed expert's
+    /// raw `blocks`/`scales` bytes (issue #134 point 3 step 2) -- same
+    /// caching/eviction contract and the same narrow concurrency hazard
+    /// as [`GpuMatmul::cached_upload`]'s own doc comment describes,
+    /// just for `weight_cache_mxfp4` instead of `weight_cache`, and
+    /// with no decode of any kind on either a hit or a miss (same
+    /// posture as [`GpuMatmul::cached_upload_int8`]): `blocks`/`scales`
+    /// are already exactly the bytes this uploads, straight from
+    /// `weights::mxfp4::Mxfp4ExpertTensor::raw_expert_bytes`'s own
+    /// zero-copy slices.
+    fn cached_upload_mxfp4(&self, stream: &Arc<CudaStream>, key: &str, blocks: &[u8], scales: &[u8]) -> Result<Arc<Mxfp4Upload>, String> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if let Some(cached) = self.weight_cache_mxfp4.lock().unwrap().get(key) {
+            self.cache_hits.fetch_add(1, Relaxed);
+            return Ok(cached);
+        }
+        let upload_start = std::time::Instant::now();
+        let blocks_dev = stream.clone_htod(blocks).map_err(|e| format!("host->device copy (w, mxfp4 blocks) failed: {e:?}"))?;
+        let scales_dev = stream.clone_htod(scales).map_err(|e| format!("host->device copy (w, mxfp4 scales) failed: {e:?}"))?;
+        let bytes = (blocks.len() + scales.len()) as u64;
+        self.upload_ns.fetch_add(upload_start.elapsed().as_nanos() as u64, Relaxed);
+        self.cache_misses.fetch_add(1, Relaxed);
+        self.cache_miss_bytes.fetch_add(bytes, Relaxed);
+        let uploaded = Arc::new(Mxfp4Upload { blocks: blocks_dev, scales: scales_dev });
+        // Mirror image of `cached_upload`'s own read of the other
+        // caches -- see that method's doc comment.
+        let f32_used = self.weight_cache.lock().unwrap().used_bytes();
+        let bf16_used = self.weight_cache_bf16.lock().unwrap().used_bytes();
+        let int8_used = self.weight_cache_int8.lock().unwrap().used_bytes();
+        let mut cache = self.weight_cache_mxfp4.lock().unwrap();
+        if let Some(cached) = cache.get(key) {
+            return Ok(cached);
+        }
+        let combined_budget = self.live_combined_budget_bytes(cache.used_bytes() + f32_used + bf16_used + int8_used);
+        cache.set_budget_bytes(combined_budget.saturating_sub(f32_used + bf16_used + int8_used));
         cache.insert_if_idle(key.to_string(), Arc::clone(&uploaded), bytes, |v| Arc::strong_count(v) <= 1);
         Ok(uploaded)
     }
@@ -2372,6 +2618,47 @@ impl GpuMatmul {
         Ok(Arc::new(w_f32))
     }
 
+    /// MXFP4 mirror of [`GpuMatmul::upload_and_widen_int8`] (issue #134
+    /// point 3 step 2): uploads `key`'s raw packed `blocks`/`scales`
+    /// bytes (via [`GpuMatmul::cached_upload_mxfp4`], cached -- this is
+    /// the call's only persistent VRAM cost) and widens them to a
+    /// fresh, *uncached* BF16-bits scratch buffer of `out_features *
+    /// in_features` elements -- re-decoded on every call, hit or miss,
+    /// exactly the same trade [`GpuMatmul::widen_bf16_arc`] already
+    /// makes for its own (already 2x-smaller) cached BF16 bits. Output
+    /// feeds straight into [`GpuMatmul::run_batched_gemm_bf16_native`]
+    /// unchanged -- see [`MXFP4_BLOCKS_TO_BF16_BITS_KERNEL_SRC`]'s own
+    /// doc comment for why BF16 bits, not `f32`.
+    #[allow(clippy::too_many_arguments)]
+    fn upload_and_widen_mxfp4_to_bf16_bits(&self, stream: &Arc<CudaStream>, mxfp4_to_bf16_bits: &CudaFunction, key: &str, blocks: &[u8], scales: &[u8], out_features: usize, in_features: usize, groups: usize) -> Result<Arc<CudaSlice<u16>>, String> {
+        let w_dev = self.cached_upload_mxfp4(stream, key, blocks, scales)?;
+        let mut w_bf16 = stream.alloc_zeros::<u16>(out_features * in_features).map_err(|e| format!("device alloc (mxfp4->bf16-bits scratch) failed: {e:?}"))?;
+        let convert_start = std::time::Instant::now();
+        // Safety: `out_features`/`in_features`/`groups` are exactly
+        // the dimensions `w_dev.blocks`/`w_dev.scales` were uploaded
+        // for (`Mxfp4ExpertTensor::validate`'s own checked byte-length
+        // match, carried all the way from the checkpoint header down
+        // to this call's own arguments -- the caller, `gpt_oss.rs`,
+        // never constructs these independently of that validated
+        // struct), and `w_bf16` was just allocated to exactly
+        // `out_features * in_features` elements, the kernel's own
+        // total output size.
+        unsafe {
+            stream
+                .launch_builder(mxfp4_to_bf16_bits)
+                .arg(&mut w_bf16)
+                .arg(&w_dev.blocks)
+                .arg(&w_dev.scales)
+                .arg(&out_features)
+                .arg(&in_features)
+                .arg(&groups)
+                .launch(mxfp4_widen_launch_config(out_features, in_features))
+        }
+        .map_err(|e| format!("MXFP4->BF16 conversion kernel launch failed: {e:?}"))?;
+        self.convert_ns.fetch_add(convert_start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(Arc::new(w_bf16))
+    }
+
     /// Direct-BF16 GPU GEMM path (issue #134's follow-up, step 2 of a
     /// 3-step plan after a real `nsys` trace on an 80GB H100, zero
     /// eviction, found `bf16_bits_to_f32` -- the kernel
@@ -2448,6 +2735,87 @@ impl GpuMatmul {
                 return None;
             };
             match self.cached_upload_bf16(&stream, keys[i], &|| &*bits) {
+                Ok(dev) => w_dev.push(dev),
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        Some(self.run_batched_gemm_bf16_native(&stream, a_batch, w_dev, t, n, m, native_layout))
+    }
+
+    /// MXFP4-native sibling of
+    /// [`GpuMatmul::matmul_wt_batched_cached_bf16_native`] (issue #134
+    /// point 3 step 2): `mxfp4_w_batch[i]()` returns `Some((blocks,
+    /// scales))` when index `i`'s tensor is MXFP4-backed, `None`
+    /// otherwise -- same "whole batch bows out to `None` the moment
+    /// any one index isn't" contract as that method's own (no
+    /// partial-batch fallback; the caller's separate, unmodified
+    /// fallback chain retries the entire batch). `n`/`m` are
+    /// `in_features`/`out_features` respectively, same convention as
+    /// every other call in this module.
+    ///
+    /// Unlike `matmul_wt_batched_cached_bf16_native`, there is no
+    /// "skip the closure entirely on a cache hit" optimization here:
+    /// that method's own closure does real CPU-side work worth
+    /// avoiding (a transpose); this one's closure only ever hands back
+    /// already-resolved byte slices (`Mxfp4ExpertTensor::
+    /// raw_expert_bytes`'s own zero-copy slicing, not a decode), so
+    /// calling it again costs nothing worth the extra code to skip.
+    /// What actually matters for a repeat call -- the H2D upload -- is
+    /// still skipped on a hit, inside
+    /// [`GpuMatmul::cached_upload_mxfp4`] itself; only the device-side
+    /// widen kernel runs again every time, by design (see
+    /// [`MXFP4_BLOCKS_TO_BF16_BITS_KERNEL_SRC`]'s own doc comment).
+    ///
+    /// `native_layout` must be `true`:
+    /// [`MXFP4_BLOCKS_TO_BF16_BITS_KERNEL_SRC`]'s widen kernel always
+    /// writes `[in_features, out_features]` row-major (the one layout
+    /// `dequantize_expert` itself produces), regardless of this flag's
+    /// value -- unlike `matmul_wt_batched_cached_bf16_native`'s own
+    /// `w_dev`, which a caller can hand over in either layout. Passing
+    /// `false` would make `run_batched_gemm_bf16_native` read that
+    /// buffer as if it were the *other* (transposed) layout, silently
+    /// computing a wrong answer -- so this returns an explicit error
+    /// instead, rather than relying on every future caller to already
+    /// know this.
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    pub fn matmul_wt_batched_cached_mxfp4_native<Wbytes>(&self, a_batch: &[&[f32]], keys: &[&str], mxfp4_w_batch: &[Box<dyn Fn() -> Option<(Wbytes, Wbytes)> + '_>], t: usize, n: usize, m: usize, native_layout: bool) -> Option<Result<Vec<Vec<f32>>, String>>
+    where
+        Wbytes: std::ops::Deref<Target = [u8]>,
+    {
+        let mxfp4_to_bf16_bits = self.mxfp4_to_bf16_bits.as_ref()?;
+        if !native_layout {
+            return Some(Err("matmul_wt_batched_cached_mxfp4_native: native_layout=false is not supported (the widen kernel's output is always native-layout) -- see this method's own doc comment".to_string()));
+        }
+        let batch_size = a_batch.len();
+        if keys.len() != batch_size || mxfp4_w_batch.len() != batch_size {
+            return Some(Err(format!(
+                "matmul_wt_batched_cached_mxfp4_native: mismatched batch lengths (a={batch_size}, keys={}, mxfp4_w={})",
+                keys.len(),
+                mxfp4_w_batch.len()
+            )));
+        }
+        if batch_size == 0 {
+            return Some(Ok(Vec::new()));
+        }
+        if !n.is_multiple_of(crate::weights::mxfp4::BLOCK_SIZE) {
+            return Some(Err(format!("matmul_wt_batched_cached_mxfp4_native: in_features={n} isn't a multiple of BLOCK_SIZE={}", crate::weights::mxfp4::BLOCK_SIZE)));
+        }
+        let groups = n / crate::weights::mxfp4::BLOCK_SIZE;
+        let stream = self.ctx.default_stream();
+        let mut w_dev: Vec<Arc<CudaSlice<u16>>> = Vec::with_capacity(batch_size);
+        for i in 0..batch_size {
+            let prep_start = std::time::Instant::now();
+            let resolved = mxfp4_w_batch[i]();
+            self.prep_ns.fetch_add(prep_start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            let Some((blocks, scales)) = resolved else {
+                // This index's tensor isn't MXFP4-backed -- this path
+                // has no fallback of its own (see this method's own
+                // doc comment), so the whole batch bows out and leaves
+                // the retry to the caller's separate, unmodified
+                // dispatcher.
+                return None;
+            };
+            match self.upload_and_widen_mxfp4_to_bf16_bits(&stream, mxfp4_to_bf16_bits, keys[i], &blocks, &scales, m, n, groups) {
                 Ok(dev) => w_dev.push(dev),
                 Err(e) => return Some(Err(e)),
             }
@@ -3932,5 +4300,134 @@ mod tests {
         let gpu = GpuMatmul::new(DEFAULT_MAX_VRAM_PCT).expect("device available per the check above");
         let result = gpu.matmul_wt_batched_cached_bf16_native(&a_batch, &key_refs, &bf16_closures, t, n, m, true);
         assert!(result.is_none(), "one non-BF16 index must make the whole batch bow out with None, not a partial result");
+    }
+
+    /// Issue #134 point 3 step 2's real MXFP4 GPU kernel, checked
+    /// against a CPU reference that goes through the exact same steps
+    /// as the real `gpt_oss.rs` call sites: random raw MXFP4
+    /// `blocks`/`scales` decoded via
+    /// [`crate::weights::mxfp4::dequantize_expert`] (the same function
+    /// the CPU-fallback path already uses), then narrowed to BF16 via
+    /// [`crate::ops::f32_to_bf16_round`] on both the weight and the
+    /// activation (matching `run_batched_gemm_bf16_native`'s own
+    /// narrowing of `a`), then a plain `f32` `matmul` -- BF16-precision
+    /// tolerance, not exact equality, for the same reason
+    /// `try_matmul_wt_batched_cached_mxfp4_native`'s own doc comment
+    /// gives.
+    #[test]
+    #[cfg(feature = "gpu")]
+    #[allow(clippy::type_complexity)]
+    fn matmul_wt_batched_cached_mxfp4_native_matches_dequantized_reference_for_decode_and_batch() {
+        if !available() {
+            eprintln!("skipping: no CUDA device available");
+            return;
+        }
+        let (n, m) = (64, 5); // n=in_features (2 groups of 32), m=out_features
+        let groups = n / crate::weights::mxfp4::BLOCK_SIZE;
+        let mut rng = crate::rng::Rng::new(1342);
+        let batch_size = 3;
+
+        for (label, t) in [("decode", 1usize), ("batch", 4usize)] {
+            let a_raw: Vec<f32> = (0..t * n).map(|_| rng.uniform() * 2.0 - 1.0).collect();
+            let a_narrowed: Vec<f32> = a_raw.iter().map(|&x| f32::from_bits((crate::ops::f32_to_bf16_round(x) as u32) << 16)).collect();
+            let a_batch: Vec<&[f32]> = (0..batch_size).map(|_| a_raw.as_slice()).collect();
+
+            let mut raw_pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(batch_size);
+            let mut expected: Vec<Vec<f32>> = Vec::with_capacity(batch_size);
+            for _ in 0..batch_size {
+                let blocks: Vec<u8> = (0..m * groups * crate::weights::mxfp4::BLOCK_BYTES).map(|_| (rng.uniform() * 256.0) as u8).collect();
+                // Legal scale bytes only (0xFF is the reserved "block is
+                // NaN" case -- a real checkpoint never emits it either,
+                // see `weights::mxfp4`'s own module doc comment).
+                let scales: Vec<u8> = (0..m * groups).map(|_| (rng.uniform() * 255.0) as u8).collect();
+                let decoded = crate::weights::mxfp4::dequantize_expert(&blocks, &scales, m, n);
+                let w_narrowed: Vec<f32> = decoded.iter().map(|&x| f32::from_bits((crate::ops::f32_to_bf16_round(x) as u32) << 16)).collect();
+                expected.push(crate::ops::matmul(&a_narrowed, &w_narrowed, t, n, m));
+                raw_pairs.push((blocks, scales));
+            }
+
+            let gpu = GpuMatmul::new(DEFAULT_MAX_VRAM_PCT).expect("device available per the check above");
+            let keys: Vec<String> = (0..batch_size).map(|i| format!("native-mxfp4.{label}.weight.{i}")).collect();
+            let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+            let mxfp4_closures: Vec<Box<dyn Fn() -> Option<(Vec<u8>, Vec<u8>)>>> = raw_pairs.iter().cloned().map(|pair| Box::new(move || Some(pair.clone())) as Box<dyn Fn() -> Option<(Vec<u8>, Vec<u8>)>>).collect();
+
+            let actual = gpu
+                .matmul_wt_batched_cached_mxfp4_native(&a_batch, &key_refs, &mxfp4_closures, t, n, m, true)
+                .unwrap_or_else(|| panic!("[{label}] every index is MXFP4-backed, so this path must not bow out"))
+                .unwrap_or_else(|e| panic!("[{label}] direct-MXFP4 batched gemm should succeed on a real device: {e}"));
+            assert_eq!(actual.len(), expected.len(), "[{label}]");
+            for (i, (e, g)) in expected.iter().zip(actual.iter()).enumerate() {
+                for (ev, gv) in e.iter().zip(g.iter()) {
+                    assert!((ev - gv).abs() < 1e-3, "[{label}] batch index {i}: expected {ev}, got {gv}");
+                }
+            }
+        }
+    }
+
+    /// Same "whole batch bows out to `None`" contract as
+    /// `matmul_wt_batched_cached_bf16_native_returns_none_when_any_index_is_not_bf16_on_disk`,
+    /// for the MXFP4-native path.
+    #[test]
+    #[cfg(feature = "gpu")]
+    #[allow(clippy::type_complexity)]
+    fn matmul_wt_batched_cached_mxfp4_native_returns_none_when_any_index_is_not_mxfp4_backed() {
+        if !available() {
+            eprintln!("skipping: no CUDA device available");
+            return;
+        }
+        let (t, n, m) = (1, 32, 2);
+        let groups = n / crate::weights::mxfp4::BLOCK_SIZE;
+        let mut rng = crate::rng::Rng::new(1343);
+        let batch_size = 3;
+        let a: Vec<f32> = (0..t * n).map(|_| rng.uniform() * 2.0 - 1.0).collect();
+        let a_batch: Vec<&[f32]> = (0..batch_size).map(|_| a.as_slice()).collect();
+        let keys: Vec<String> = (0..batch_size).map(|i| format!("native-mxfp4-none.weight.{i}")).collect();
+        let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let mxfp4_closures: Vec<Box<dyn Fn() -> Option<(Vec<u8>, Vec<u8>)>>> = (0..batch_size)
+            .map(|i| {
+                if i == 1 {
+                    Box::new(|| None) as Box<dyn Fn() -> Option<(Vec<u8>, Vec<u8>)>>
+                } else {
+                    let blocks: Vec<u8> = (0..m * groups * crate::weights::mxfp4::BLOCK_BYTES).map(|_| (rng.uniform() * 256.0) as u8).collect();
+                    let scales: Vec<u8> = (0..m * groups).map(|_| (rng.uniform() * 255.0) as u8).collect();
+                    Box::new(move || Some((blocks.clone(), scales.clone()))) as Box<dyn Fn() -> Option<(Vec<u8>, Vec<u8>)>>
+                }
+            })
+            .collect();
+
+        let gpu = GpuMatmul::new(DEFAULT_MAX_VRAM_PCT).expect("device available per the check above");
+        let result = gpu.matmul_wt_batched_cached_mxfp4_native(&a_batch, &key_refs, &mxfp4_closures, t, n, m, true);
+        assert!(result.is_none(), "one non-MXFP4 index must make the whole batch bow out with None, not a partial result");
+    }
+
+    /// `native_layout=false` must be an explicit `Err`, not a silently
+    /// wrong answer -- see `matmul_wt_batched_cached_mxfp4_native`'s
+    /// own doc comment for why this path can't honor that flag the way
+    /// `matmul_wt_batched_cached_bf16_native` does.
+    #[test]
+    #[cfg(feature = "gpu")]
+    #[allow(clippy::type_complexity)]
+    fn matmul_wt_batched_cached_mxfp4_native_rejects_native_layout_false() {
+        if !available() {
+            eprintln!("skipping: no CUDA device available");
+            return;
+        }
+        let (t, n, m) = (1, 32, 2);
+        let groups = n / crate::weights::mxfp4::BLOCK_SIZE;
+        let mut rng = crate::rng::Rng::new(1344);
+        let a: Vec<f32> = (0..t * n).map(|_| rng.uniform() * 2.0 - 1.0).collect();
+        let a_batch: Vec<&[f32]> = vec![a.as_slice()];
+        let keys = ["native-mxfp4-layout.weight.0"];
+        let blocks: Vec<u8> = (0..m * groups * crate::weights::mxfp4::BLOCK_BYTES).map(|_| (rng.uniform() * 256.0) as u8).collect();
+        let scales: Vec<u8> = (0..m * groups).map(|_| (rng.uniform() * 255.0) as u8).collect();
+        let mxfp4_closures: Vec<Box<dyn Fn() -> Option<(Vec<u8>, Vec<u8>)>>> = vec![Box::new(move || Some((blocks.clone(), scales.clone())))];
+
+        let gpu = GpuMatmul::new(DEFAULT_MAX_VRAM_PCT).expect("device available per the check above");
+        let result = gpu.matmul_wt_batched_cached_mxfp4_native(&a_batch, &keys, &mxfp4_closures, t, n, m, false);
+        match result {
+            Some(Err(e)) => assert!(e.contains("native_layout=false"), "unexpected error message: {e}"),
+            Some(Ok(_)) => panic!("native_layout=false must not silently succeed"),
+            None => panic!("native_layout=false must still return Some(Err(..)), not None"),
+        }
     }
 }

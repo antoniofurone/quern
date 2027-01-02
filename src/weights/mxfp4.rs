@@ -324,8 +324,20 @@ impl Mxfp4ExpertTensor {
     /// plain BF16 `down_proj`/`gate_up_proj` tensor would already be
     /// read as.
     pub fn decode_expert(&self, weights: &ModelWeights, expert_idx: usize) -> Result<Vec<f32>, String> {
+        let (blocks, scales) = self.raw_expert_bytes(weights, expert_idx)?;
+        Ok(dequantize_expert(blocks, scales, self.out_features, self.in_features))
+    }
+
+    /// Like [`Mxfp4ExpertTensor::decode_expert`], but returns expert
+    /// `expert_idx`'s own raw, still-packed `blocks`/`scales` byte
+    /// slices instead of decoding them -- issue #134 point 3 step 2's
+    /// own GPU kernel (`gpu.rs`'s `matmul_wt_batched_cached_mxfp4_native`)
+    /// widens these directly on the device, so nothing here should
+    /// ever materialize a decoded `f32` value; this method's entire
+    /// job is the *validated* slicing (bounds, not math), zero-copy.
+    pub fn raw_expert_bytes<'a>(&self, weights: &'a ModelWeights, expert_idx: usize) -> Result<(&'a [u8], &'a [u8]), String> {
         if expert_idx >= self.num_experts {
-            return Err(format!("decode_expert: expert_idx={expert_idx} fuori range (num_experts={})", self.num_experts));
+            return Err(format!("raw_expert_bytes: expert_idx={expert_idx} fuori range (num_experts={})", self.num_experts));
         }
         let blocks_all = weights.get_raw_bytes(&self.blocks_name)?;
         let scales_all = weights.get_raw_bytes(&self.scales_name)?;
@@ -342,7 +354,7 @@ impl Mxfp4ExpertTensor {
         let s_end = s_start.checked_add(self.scales_per_expert).ok_or_else(|| format!("'{}': offset calcolato per expert {expert_idx} va in overflow su usize", self.scales_name))?;
         let blocks = blocks_all.get(b_start..b_end).ok_or_else(|| format!("'{}': offset fuori range per expert {expert_idx}", self.blocks_name))?;
         let scales = scales_all.get(s_start..s_end).ok_or_else(|| format!("'{}': offset fuori range per expert {expert_idx}", self.scales_name))?;
-        Ok(dequantize_expert(blocks, scales, self.out_features, self.in_features))
+        Ok((blocks, scales))
     }
 }
 
@@ -535,6 +547,42 @@ mod tests {
         let mx = Mxfp4ExpertTensor::validate(&weights, "w_blocks", "w_scales", 1, 1, BLOCK_SIZE).unwrap();
 
         let err = mx.decode_expert(&weights, 1).unwrap_err(); // only expert 0 exists
+        assert!(err.contains("fuori range"), "error should say the expert index is out of range, got: {err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `raw_expert_bytes` must slice out the *same* bytes
+    /// `decode_expert` itself decodes (same bounds-checking helper,
+    /// just stopping before the math) -- issue #134 point 3 step 2's
+    /// GPU kernel calls this instead of `decode_expert`, so a bug that
+    /// sliced the wrong expert here would silently feed the kernel a
+    /// different expert's weights than the one it was asked for.
+    #[test]
+    fn raw_expert_bytes_matches_what_decode_expert_itself_slices() {
+        let dir = std::env::temp_dir().join("quern_test_mxfp4_raw_bytes");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut expert0_block = vec![0u8; BLOCK_BYTES];
+        expert0_block[0] = 0x12;
+        let mut expert1_block = vec![0u8; BLOCK_BYTES];
+        expert1_block[0] = 0x34;
+        let mut blocks = expert0_block.clone();
+        blocks.extend(&expert1_block);
+        let scales = vec![120u8, 130u8];
+        write_u8_safetensors(&dir.join("model.safetensors"), &[("w_blocks", &[2, 1, 1, BLOCK_BYTES], &blocks), ("w_scales", &[2, 1, 1], &scales)]);
+        let weights = ModelWeights::load_dir(dir.to_str().unwrap(), u64::MAX, false).unwrap();
+        let mx = Mxfp4ExpertTensor::validate(&weights, "w_blocks", "w_scales", 2, 1, BLOCK_SIZE).unwrap();
+
+        let (raw_blocks1, raw_scales1) = mx.raw_expert_bytes(&weights, 1).unwrap();
+        assert_eq!(raw_blocks1, expert1_block.as_slice(), "expert 1's raw blocks must not be expert 0's");
+        assert_eq!(raw_scales1, &[130u8]);
+        // decoding those same raw bytes by hand must match
+        // `decode_expert(1)`'s own result, confirming the slice this
+        // method hands back is the real input the kernel needs, not
+        // just bytes of the right length.
+        let expected = dequantize_expert(raw_blocks1, raw_scales1, 1, BLOCK_SIZE);
+        assert_eq!(mx.decode_expert(&weights, 1).unwrap(), expected);
+
+        let err = mx.raw_expert_bytes(&weights, 2).unwrap_err(); // only experts 0/1 exist
         assert!(err.contains("fuori range"), "error should say the expert index is out of range, got: {err}");
         std::fs::remove_dir_all(&dir).ok();
     }
