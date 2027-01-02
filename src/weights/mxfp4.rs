@@ -356,6 +356,18 @@ impl Mxfp4ExpertTensor {
         let scales = scales_all.get(s_start..s_end).ok_or_else(|| format!("'{}': offset fuori range per expert {expert_idx}", self.scales_name))?;
         Ok((blocks, scales))
     }
+
+    /// One expert's own raw `blocks`+`scales` byte count --
+    /// `blocks_per_expert + scales_per_expert`, the same two already-
+    /// checked quantities [`Mxfp4ExpertTensor::raw_expert_bytes`]
+    /// itself slices with. For a diagnostic caller (`gpt_oss.rs`'s
+    /// `MoeKeyDiag`) reporting how much data the MXFP4-native kernel's
+    /// own cache actually holds per expert -- much smaller than the
+    /// BF16 or F32 byte count the same caller reports for the other
+    /// paths, since this is the still-packed size, not a decoded one.
+    pub fn raw_expert_byte_len(&self) -> u64 {
+        (self.blocks_per_expert + self.scales_per_expert) as u64
+    }
 }
 
 #[cfg(test)]

@@ -23,7 +23,12 @@
 #   - NEW: QUERN_GPT_OSS_MXFP4_NATIVE_KERNEL=1 -- every MXFP4 expert's
 #     raw packed bytes are cached as-is (`cached_upload_mxfp4`, ~1/8
 #     the size of the f32 cache's own per-expert footprint) and widened
-#     to BF16 bits on the device only transiently, at GEMM time.
+#     to BF16 bits on the device only transiently, at GEMM time. Still
+#     a widen-then-GEMM kernel, not a matmul running directly on the
+#     packed 4-bit blocks -- what this A/B can show is whether
+#     *caching* the compressed bytes (instead of a decoded f32 copy)
+#     keeps the real checkpoint's experts resident in 24GB, not
+#     whether the compute itself runs in a lower-precision format.
 #
 # `cached_upload`/`cached_upload_mxfp4` (src/gpu.rs) both increment
 # the exact same shared cache_hits/cache_misses/cache_miss_bytes
@@ -36,6 +41,25 @@
 # reported afterwards (the quern process itself frees all VRAM on
 # exit, so there is no "after" snapshot to read -- it has to be
 # sampled live).
+#
+# User review (2027-01-02) added two more safeguards before this run,
+# on top of the fallback-warning grep the numeric-correctness step
+# already had:
+#   1. A *positive* counter of successful kernel calls
+#      (`gpu_mxfp4_native_kernel_calls`, printed by
+#      analyze_gpt_oss_breakdown.py) -- the warning's absence alone
+#      doesn't rule out every silent fallback (e.g.
+#      `matmul_wt_batched_cached_mxfp4_native` bowing out to `None`
+#      produces no warning either, since that's a normal "doesn't
+#      apply here" path). A NEW rep where this stays 0 means the
+#      kernel path never actually ran, whatever the rest of the log
+#      says.
+#   2. MXFP4-specific cold/eviction classification (`MoeKeyDiag`, now
+#      checking the *MXFP4* cache's own residency via
+#      `gpu_cache_contains_mxfp4` instead of being skipped entirely
+#      for MXFP4 experts) -- the aggregate gpu_cache_hits/misses alone
+#      can't show whether experts stay resident once loaded; the
+#      eviction count specifically can.
 set -euo pipefail
 
 BRANCH="${1:?usage: gpt_oss_mxfp4_native_kernel_ab_4090.sh <branch-or-commit>}"
@@ -134,7 +158,9 @@ run_one() {
     echo "!! variant=$variant: fallback warning seen in log -- the MXFP4-native kernel did NOT run for at least one call" | tee -a "$RESULT_FILE"
   fi
   grep '"generation complete"' "$LOG_FILE" | tail -1 | tee -a "$RESULT_FILE" || echo "(no 'generation complete' line found)" | tee -a "$RESULT_FILE"
-  python3 "$HOME/quern/cloud/runpod/remote/analyze_gpt_oss_breakdown.py" "$LOG_FILE" 2>&1 | grep -E "GPU weight cache|No GPU cache stats" | tee -a "$RESULT_FILE" || true
+  python3 "$HOME/quern/cloud/runpod/remote/analyze_gpt_oss_breakdown.py" "$LOG_FILE" 2>&1 \
+    | grep -E "GPU weight cache|No GPU cache stats|MXFP4-native kernel calls|MoE GPU-cache-miss classification|cold=|cross_layout=|eviction=" \
+    | tee -a "$RESULT_FILE" || true
   echo "peak VRAM used (MiB): $(awk -F, 'NR>1{print $2}' "$MEM_LOG" | sort -n | tail -1)" | tee -a "$RESULT_FILE"
   if [[ "$exit_code" -ne 0 ]]; then
     echo "== RESULT_MARKER exit=$exit_code (rep $rep, variant=$variant failed -- see log above) ==" | tee -a "$RESULT_FILE"

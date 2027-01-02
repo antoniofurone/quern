@@ -34,6 +34,14 @@ CUMULATIVE_FIELDS = [
     # call silently defaults to 0 for any field that was never captured
     # into a record in the first place.
     "gpu_bf16_native_narrow_ns",
+    # Issue #134 point 3 step 2's real MXFP4 GPU kernel: counts only
+    # successful GpuMatmul::matmul_wt_batched_cached_mxfp4_native
+    # calls (see that counter's own doc comment) -- the positive
+    # evidence that the kernel path actually ran, since a fallback
+    # warning's absence in the log alone doesn't prove it (a user
+    # review, 2027-01-02, caught that gap). 0 unless
+    # QUERN_GPT_OSS_MXFP4_NATIVE_KERNEL was set.
+    "gpu_mxfp4_native_kernel_calls",
     "ram_decode_ns", "ram_lock_ns",
     # Only nonzero when QUERN_GPT_OSS_MOE_KEY_DIAG was set for this run
     # (issue #134's own MoeKeyDiag) -- classifies each GPU-cache miss
@@ -277,6 +285,10 @@ if "gpu_cache_hits" in decode[-1] and "gpu_cache_hits" in prefill:
     print(f"GPU weight cache over all {n} decode steps (cumulative, not just steady-state): hits={hits} misses={misses} hit_rate={hit_rate:.1f}% miss_bytes={miss_bytes} ({miss_bytes / 1e6:.1f} MB decoded+uploaded on misses)")
 else:
     print("No GPU cache stats in the log (not built with --features gpu, or GPU inactive).")
+
+if "gpu_mxfp4_native_kernel_calls" in decode[-1]:
+    calls = decode[-1]["gpu_mxfp4_native_kernel_calls"]
+    print(f"MXFP4-native kernel calls (cumulative, positive evidence the kernel path ran, not just a fallback warning's absence): {calls}")
 
 if "ram_cache_hits" in decode[-1] and "ram_cache_hits" in prefill:
     hits = decode[-1]["ram_cache_hits"] - prefill["ram_cache_hits"]

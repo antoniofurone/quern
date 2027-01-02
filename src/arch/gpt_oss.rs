@@ -1041,7 +1041,11 @@ impl GptOssModel {
         // keeps its own) no GPU active at all.
         let key_gu = format!("{layer_idx}.mlp.experts.gate_up_proj#{expert_idx}.native");
         if let Some(diag) = &self.moe_key_diag {
-            if layer.gate_up_mxfp4.is_none() {
+            if let Some(mx) = &layer.gate_up_mxfp4 {
+                if self.mxfp4_native_kernel {
+                    diag.record(&key_gu, (layer_idx, false, expert_idx), mx.raw_expert_byte_len(), self.matmul.gpu_cache_contains_mxfp4(&key_gu));
+                }
+            } else {
                 diag.record(&key_gu, (layer_idx, false, expert_idx), (d * 2 * ff * 2) as u64, self.matmul.gpu_cache_contains_bf16(&key_gu));
             }
         }
@@ -1090,7 +1094,11 @@ impl GptOssModel {
 
         let key_down = format!("{layer_idx}.mlp.experts.down_proj#{expert_idx}.native");
         if let Some(diag) = &self.moe_key_diag {
-            if layer.down_mxfp4.is_none() {
+            if let Some(mx) = &layer.down_mxfp4 {
+                if self.mxfp4_native_kernel {
+                    diag.record(&key_down, (layer_idx, true, expert_idx), mx.raw_expert_byte_len(), self.matmul.gpu_cache_contains_mxfp4(&key_down));
+                }
+            } else {
                 diag.record(&key_down, (layer_idx, true, expert_idx), (ff * d * 2) as u64, self.matmul.gpu_cache_contains_bf16(&key_down));
             }
         }
@@ -1224,10 +1232,18 @@ impl GptOssModel {
         // every one of these calls got classified as a real miss
         // (cold or eviction) even though no actual GPU cache was ever
         // touched.
-        if self.matmul.is_gpu_active() && layer.gate_up_mxfp4.is_none() {
+        if self.matmul.is_gpu_active() {
             if let Some(diag) = &self.moe_key_diag {
-                for (key, &(e, _)) in gu_key_refs.iter().zip(picks.iter()) {
-                    diag.record(key, (layer_idx, false, e), (d * 2 * ff * 2) as u64, self.matmul.gpu_cache_contains_bf16(key));
+                if let Some(mx) = &layer.gate_up_mxfp4 {
+                    if self.mxfp4_native_kernel {
+                        for (key, &(e, _)) in gu_key_refs.iter().zip(picks.iter()) {
+                            diag.record(key, (layer_idx, false, e), mx.raw_expert_byte_len(), self.matmul.gpu_cache_contains_mxfp4(key));
+                        }
+                    }
+                } else {
+                    for (key, &(e, _)) in gu_key_refs.iter().zip(picks.iter()) {
+                        diag.record(key, (layer_idx, false, e), (d * 2 * ff * 2) as u64, self.matmul.gpu_cache_contains_bf16(key));
+                    }
                 }
             }
         }
@@ -1285,10 +1301,18 @@ impl GptOssModel {
         let down_f32: Vec<F32Closure<'s>> = picks.iter().map(|&(e, _)| Box::new(move || self.expert_tensor_row(&layer.down_w, &layer.down_mxfp4, e, ff * d).into_owned()) as F32Closure<'s>).collect();
         let down_mxfp4: Vec<Mxfp4Closure<'s>> = picks.iter().map(|&(e, _)| Box::new(move || layer.down_mxfp4.as_ref().and_then(|mx| mx.raw_expert_bytes(&self.tensors, e).ok())) as Mxfp4Closure<'s>).collect();
         // Same `is_gpu_active()` guard as the gate_up block above.
-        if self.matmul.is_gpu_active() && layer.down_mxfp4.is_none() {
+        if self.matmul.is_gpu_active() {
             if let Some(diag) = &self.moe_key_diag {
-                for (key, &(e, _)) in down_key_refs.iter().zip(picks.iter()) {
-                    diag.record(key, (layer_idx, true, e), (ff * d * 2) as u64, self.matmul.gpu_cache_contains_bf16(key));
+                if let Some(mx) = &layer.down_mxfp4 {
+                    if self.mxfp4_native_kernel {
+                        for (key, &(e, _)) in down_key_refs.iter().zip(picks.iter()) {
+                            diag.record(key, (layer_idx, true, e), mx.raw_expert_byte_len(), self.matmul.gpu_cache_contains_mxfp4(key));
+                        }
+                    }
+                } else {
+                    for (key, &(e, _)) in down_key_refs.iter().zip(picks.iter()) {
+                        diag.record(key, (layer_idx, true, e), (ff * d * 2) as u64, self.matmul.gpu_cache_contains_bf16(key));
+                    }
                 }
             }
         }
@@ -1587,6 +1611,7 @@ impl GptOssModel {
         // of `gpu_timing_stats`'s shared tuple -- see
         // `gpu_bf16_native_narrow_ns`'s own doc comment for why.
         let bf16_native_narrow_ns = self.matmul.gpu_bf16_native_narrow_ns().unwrap_or(0);
+        let mxfp4_native_kernel_calls = self.matmul.gpu_mxfp4_native_kernel_calls().unwrap_or(0);
         let (decode_ns, lock_ns) = self.tensors.ram_timing_stats().unwrap_or((0, 0));
         // `(0, 0, 0, 0, 0, 0)` when `moe_key_diag` is off (the default)
         // -- see `MoeKeyDiag`'s own doc comment on why this is opt-in,
@@ -1612,6 +1637,7 @@ impl GptOssModel {
             ram_cache_hits = rh, ram_cache_misses = rm, ram_cache_miss_bytes = rb,
             gpu_upload_ns = upload_ns, gpu_gemm_ns = gemm_ns, gpu_dtoh_ns = dtoh_ns, gpu_convert_ns = convert_ns, gpu_prep_ns = prep_ns,
             gpu_bf16_native_narrow_ns = bf16_native_narrow_ns,
+            gpu_mxfp4_native_kernel_calls = mxfp4_native_kernel_calls,
             ram_decode_ns = decode_ns, ram_lock_ns = lock_ns,
             cpu_moe_decode_ns, cpu_moe_matmul_ns, cpu_moe_decode_minflt, cpu_moe_decode_majflt,
             embed_gpu_miss, embed_gpu_miss_bytes, embed_ram_miss, embed_ram_miss_bytes,

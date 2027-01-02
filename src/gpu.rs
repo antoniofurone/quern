@@ -1322,6 +1322,40 @@ impl Matmul {
         }
     }
 
+    /// `GpuMatmul::mxfp4_native_kernel_calls`'s own passthrough, `None`
+    /// on the CPU path -- see that method's doc comment for why this
+    /// positive counter, not a fallback warning's absence, is the real
+    /// evidence the MXFP4-native kernel path ran.
+    pub fn gpu_mxfp4_native_kernel_calls(&self) -> Option<u64> {
+        #[cfg(feature = "gpu")]
+        {
+            self.gpu.as_deref().map(GpuMatmul::mxfp4_native_kernel_calls)
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            None
+        }
+    }
+
+    /// Diagnostic-only, read-only peek at whether `key` is currently
+    /// resident in the GPU MXFP4 weight cache -- same rationale as
+    /// [`Matmul::gpu_cache_contains_bf16`]'s own doc comment, just for
+    /// [`GpuMatmul::weight_cache_mxfp4`] instead of the BF16 cache:
+    /// `MoeKeyDiag`'s existing BF16-cache check is meaningless for an
+    /// MXFP4-backed expert on the MXFP4-native kernel path, which
+    /// never touches the BF16 cache at all.
+    pub fn gpu_cache_contains_mxfp4(&self, key: &str) -> bool {
+        #[cfg(feature = "gpu")]
+        {
+            self.gpu.as_deref().is_some_and(|g| g.contains_mxfp4(key))
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            let _ = key;
+            false
+        }
+    }
+
     /// The BF16 weight cache's own currently-configured byte budget, or
     /// `None` on the CPU path -- see `GpuMatmul::weight_cache_bf16_budget_bytes`'s
     /// own doc comment.
@@ -1538,6 +1572,20 @@ pub struct GpuMatmul {
     /// call that doesn't go through that path, same "only real work
     /// counts" contract as every other counter here.
     bf16_native_narrow_ns: std::sync::atomic::AtomicU64,
+    /// Issue #134 review fix (2027-01-02): a user review pointed out
+    /// that the fallback warning's *absence* in a run's log doesn't by
+    /// itself prove the MXFP4-native kernel path actually ran --
+    /// `matmul_wt_batched_cached_mxfp4_native` bowing out to `None`
+    /// (not all indices MXFP4-backed, or the widen kernel never
+    /// compiled) produces no warning either, since that's a normal,
+    /// silent "this call doesn't apply here" path, not a failure. This
+    /// counter is the positive signal instead: incremented only on
+    /// [`GpuMatmul::matmul_wt_batched_cached_mxfp4_native`]'s own
+    /// `Ok(..)` return, i.e. only when the kernel actually launched and
+    /// the GEMM actually ran through it -- a run where this stays `0`
+    /// took the kernel path zero times, regardless of what the log
+    /// does or doesn't say about fallbacks.
+    mxfp4_native_kernel_calls: std::sync::atomic::AtomicU64,
     /// Compiled once, lazily tolerant of failure, at construction time
     /// (issue #111, see this module's own doc comment) -- `None` when
     /// `nvrtc` itself, or compiling/loading/looking up this specific
@@ -1756,6 +1804,7 @@ impl GpuMatmul {
             convert_ns: std::sync::atomic::AtomicU64::new(0),
             prep_ns: std::sync::atomic::AtomicU64::new(0),
             bf16_native_narrow_ns: std::sync::atomic::AtomicU64::new(0),
+            mxfp4_native_kernel_calls: std::sync::atomic::AtomicU64::new(0),
             bf16_to_f32,
             int8_to_f32,
             causal_gqa_attention,
@@ -1791,6 +1840,15 @@ impl GpuMatmul {
     /// [`GpuMatmul::timing_stats`]'s own tuple.
     pub fn bf16_native_narrow_ns(&self) -> u64 {
         self.bf16_native_narrow_ns.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Cumulative count of successful
+    /// [`GpuMatmul::matmul_wt_batched_cached_mxfp4_native`] calls since
+    /// construction -- see `mxfp4_native_kernel_calls`'s own doc
+    /// comment for why this, not the absence of a fallback warning, is
+    /// the real evidence that the MXFP4-native kernel path ran.
+    pub fn mxfp4_native_kernel_calls(&self) -> u64 {
+        self.mxfp4_native_kernel_calls.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// `weight_cache_bf16`'s own currently-configured byte budget
@@ -2075,6 +2133,13 @@ impl GpuMatmul {
     /// this project's profiling already relies on.
     fn contains_bf16(&self, key: &str) -> bool {
         self.weight_cache_bf16.lock().unwrap().contains_key(key)
+    }
+
+    /// [`GpuMatmul::contains_bf16`]'s sibling for
+    /// [`GpuMatmul::weight_cache_mxfp4`] -- see
+    /// [`Matmul::gpu_cache_contains_mxfp4`]'s own doc comment.
+    fn contains_mxfp4(&self, key: &str) -> bool {
+        self.weight_cache_mxfp4.lock().unwrap().contains_key(key)
     }
 
     fn cached_upload_bf16<W: std::ops::Deref<Target = [u16]>>(&self, stream: &Arc<CudaStream>, key: &str, w: &dyn Fn() -> W) -> Result<Arc<CudaSlice<u16>>, String> {
@@ -2844,7 +2909,11 @@ impl GpuMatmul {
                 Err(e) => return Some(Err(e)),
             }
         }
-        Some(self.run_batched_gemm_bf16_native(&stream, a_batch, w_dev, t, n, m, native_layout))
+        let result = self.run_batched_gemm_bf16_native(&stream, a_batch, w_dev, t, n, m, native_layout);
+        if result.is_ok() {
+            self.mxfp4_native_kernel_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Some(result)
     }
 
     /// [`GpuMatmul::run_batched_sgemm`]'s direct-BF16 sibling -- see
