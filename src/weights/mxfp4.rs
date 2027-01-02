@@ -219,6 +219,27 @@ pub struct Mxfp4ExpertTensor {
     num_experts: usize,
     out_features: usize,
     in_features: usize,
+    /// `out_features * (in_features / BLOCK_SIZE) * BLOCK_BYTES`,
+    /// checked once in [`Mxfp4ExpertTensor::validate`] and reused as-is
+    /// by [`Mxfp4ExpertTensor::decode_expert`] -- so the per-expert
+    /// byte offset it computes from this is never itself a fresh,
+    /// unchecked multiplication.
+    blocks_per_expert: usize,
+    /// `out_features * (in_features / BLOCK_SIZE)`, same role as
+    /// `blocks_per_expert` for the `scales` tensor.
+    scales_per_expert: usize,
+}
+
+/// `terms.iter().product()`, but returns `None` instead of silently
+/// wrapping on overflow -- metadata here (`num_experts`,
+/// `out_features`, `in_features`) ultimately comes from a checkpoint's
+/// own header, which a malformed or adversarial file can set to
+/// anything, so every product derived from it needs an explicit error
+/// instead of a wrapped byte-length check that would compare wrong
+/// against the tensor's real length, or a later out-of-range panic
+/// inside [`Mxfp4ExpertTensor::decode_expert`].
+fn checked_product(terms: &[usize]) -> Option<usize> {
+    terms.iter().copied().try_fold(1usize, |acc, x| acc.checked_mul(x))
 }
 
 impl Mxfp4ExpertTensor {
@@ -245,6 +266,27 @@ impl Mxfp4ExpertTensor {
         }
         let groups = in_features / BLOCK_SIZE;
 
+        let blocks_per_expert = checked_product(&[out_features, groups, BLOCK_BYTES])
+            .ok_or_else(|| format!("'{blocks_name}': out_features={out_features} * groups={groups} * BLOCK_BYTES={BLOCK_BYTES} va in overflow su usize"))?;
+        let scales_per_expert =
+            checked_product(&[out_features, groups]).ok_or_else(|| format!("'{scales_name}': out_features={out_features} * groups={groups} va in overflow su usize"))?;
+        let expect_blocks_bytes =
+            num_experts.checked_mul(blocks_per_expert).ok_or_else(|| format!("'{blocks_name}': num_experts={num_experts} * (byte per esperto)={blocks_per_expert} va in overflow su usize"))?;
+        let expect_scales_bytes =
+            num_experts.checked_mul(scales_per_expert).ok_or_else(|| format!("'{scales_name}': num_experts={num_experts} * (byte per esperto)={scales_per_expert} va in overflow su usize"))?;
+        // What `decode_expert`'s own `dequantize_expert` call will
+        // allocate for one expert, decoded to F32 -- checked here too,
+        // since a header can declare `out_features`/`in_features` far
+        // beyond what `blocks`/`scales`'s own (much smaller, packed)
+        // byte length would suggest is reasonable.
+        let f32_output_elems =
+            checked_product(&[out_features, in_features]).ok_or_else(|| format!("'{blocks_name}'/'{scales_name}': out_features={out_features} * in_features={in_features} va in overflow su usize"))?;
+        if f32_output_elems.checked_mul(4).is_none_or(|bytes| bytes > isize::MAX as usize) {
+            return Err(format!(
+                "'{blocks_name}'/'{scales_name}': un esperto decodificato in F32 (out_features={out_features} * in_features={in_features} * 4 byte) supererebbe isize::MAX byte"
+            ));
+        }
+
         let (blocks_dtype, blocks_shape) = weights.tensor_info(blocks_name)?;
         if blocks_dtype != "U8" {
             return Err(format!("'{blocks_name}': dtype {blocks_dtype}, atteso U8 per blocchi MXFP4"));
@@ -264,17 +306,15 @@ impl Mxfp4ExpertTensor {
         }
 
         let blocks_bytes = weights.get_raw_bytes(blocks_name)?;
-        let expect_blocks_bytes = num_experts * out_features * groups * BLOCK_BYTES;
         if blocks_bytes.len() != expect_blocks_bytes {
             return Err(format!("'{blocks_name}': {} byte, attesi {expect_blocks_bytes} per shape {expect_blocks_shape:?}", blocks_bytes.len()));
         }
         let scales_bytes = weights.get_raw_bytes(scales_name)?;
-        let expect_scales_bytes = num_experts * out_features * groups;
         if scales_bytes.len() != expect_scales_bytes {
             return Err(format!("'{scales_name}': {} byte, attesi {expect_scales_bytes} per shape {expect_scales_shape:?}", scales_bytes.len()));
         }
 
-        Ok(Mxfp4ExpertTensor { blocks_name: blocks_name.to_string(), scales_name: scales_name.to_string(), num_experts, out_features, in_features })
+        Ok(Mxfp4ExpertTensor { blocks_name: blocks_name.to_string(), scales_name: scales_name.to_string(), num_experts, out_features, in_features, blocks_per_expert, scales_per_expert })
     }
 
     /// Decodes just expert `expert_idx`'s own weight matrix (its own
@@ -287,15 +327,21 @@ impl Mxfp4ExpertTensor {
         if expert_idx >= self.num_experts {
             return Err(format!("decode_expert: expert_idx={expert_idx} fuori range (num_experts={})", self.num_experts));
         }
-        let groups = self.in_features / BLOCK_SIZE;
         let blocks_all = weights.get_raw_bytes(&self.blocks_name)?;
         let scales_all = weights.get_raw_bytes(&self.scales_name)?;
-        let blocks_per_expert = self.out_features * groups * BLOCK_BYTES;
-        let scales_per_expert = self.out_features * groups;
-        let b_start = expert_idx * blocks_per_expert;
-        let s_start = expert_idx * scales_per_expert;
-        let blocks = blocks_all.get(b_start..b_start + blocks_per_expert).ok_or_else(|| format!("'{}': offset fuori range per expert {expert_idx}", self.blocks_name))?;
-        let scales = scales_all.get(s_start..s_start + scales_per_expert).ok_or_else(|| format!("'{}': offset fuori range per expert {expert_idx}", self.scales_name))?;
+        // `blocks_per_expert`/`scales_per_expert` were already checked
+        // once in `validate` (as factors of `num_experts * (...)`,
+        // which didn't overflow); `expert_idx < self.num_experts` just
+        // above makes this `checked_mul`/`checked_add` pair provably
+        // safe too, but it's still spelled out explicitly rather than
+        // a bare `*`/`+`, so a future change to either value can't
+        // silently reintroduce an unchecked overflow here.
+        let b_start = expert_idx.checked_mul(self.blocks_per_expert).ok_or_else(|| format!("'{}': offset calcolato per expert {expert_idx} va in overflow su usize", self.blocks_name))?;
+        let b_end = b_start.checked_add(self.blocks_per_expert).ok_or_else(|| format!("'{}': offset calcolato per expert {expert_idx} va in overflow su usize", self.blocks_name))?;
+        let s_start = expert_idx.checked_mul(self.scales_per_expert).ok_or_else(|| format!("'{}': offset calcolato per expert {expert_idx} va in overflow su usize", self.scales_name))?;
+        let s_end = s_start.checked_add(self.scales_per_expert).ok_or_else(|| format!("'{}': offset calcolato per expert {expert_idx} va in overflow su usize", self.scales_name))?;
+        let blocks = blocks_all.get(b_start..b_end).ok_or_else(|| format!("'{}': offset fuori range per expert {expert_idx}", self.blocks_name))?;
+        let scales = scales_all.get(s_start..s_end).ok_or_else(|| format!("'{}': offset fuori range per expert {expert_idx}", self.scales_name))?;
         Ok(dequantize_expert(blocks, scales, self.out_features, self.in_features))
     }
 }
@@ -490,6 +536,51 @@ mod tests {
 
         let err = mx.decode_expert(&weights, 1).unwrap_err(); // only expert 0 exists
         assert!(err.contains("fuori range"), "error should say the expert index is out of range, got: {err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `validate` must reject overflowing metadata with an explicit
+    /// error, not wrap the byte-length check into comparing against a
+    /// wrong (wrapped) number or panic later inside `decode_expert`.
+    /// This never reaches `weights.tensor_info` at all -- the checked
+    /// products overflow purely from `num_experts`/`out_features`/
+    /// `in_features` themselves, so any real (or nonexistent)
+    /// checkpoint dir works here.
+    #[test]
+    fn validate_rejects_metadata_whose_byte_length_product_overflows_usize() {
+        let dir = std::env::temp_dir().join("quern_test_mxfp4_overflow");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (blocks, scales) = tiny_valid_pair();
+        write_u8_safetensors(&dir.join("model.safetensors"), &[("w_blocks", &[1, 1, 1, BLOCK_BYTES], &blocks), ("w_scales", &[1, 1, 1], &scales)]);
+        let weights = ModelWeights::load_dir(dir.to_str().unwrap(), u64::MAX, false).unwrap();
+
+        let err = Mxfp4ExpertTensor::validate(&weights, "w_blocks", "w_scales", usize::MAX, usize::MAX, BLOCK_SIZE).unwrap_err();
+        assert!(err.contains("overflow"), "error should say the product overflows, got: {err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The F32-output-size check specifically (in_features/out_features
+    /// whose product is well within `usize` but whose *byte* size, once
+    /// multiplied by 4 for the eventual F32 allocation, isn't) -- a
+    /// second overflow this module's own comment calls out separately
+    /// from the blocks/scales byte-length one above.
+    #[test]
+    fn validate_rejects_dimensions_whose_f32_output_size_overflows() {
+        let dir = std::env::temp_dir().join("quern_test_mxfp4_f32_overflow");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (blocks, scales) = tiny_valid_pair();
+        write_u8_safetensors(&dir.join("model.safetensors"), &[("w_blocks", &[1, 1, 1, BLOCK_BYTES], &blocks), ("w_scales", &[1, 1, 1], &scales)]);
+        let weights = ModelWeights::load_dir(dir.to_str().unwrap(), u64::MAX, false).unwrap();
+
+        // out_features * in_features (2^56 * 32 = 2^61) stays well
+        // under usize::MAX (2^64-1), and so does blocks_per_expert/
+        // expect_blocks_bytes (2^60) -- but the F32 byte size those
+        // elements would need (2^61 * 4 = 2^63) exceeds isize::MAX
+        // (2^63-1), which is the allocation this check exists to catch
+        // before `decode_expert` ever gets there.
+        let huge_out_features = 1usize << 56;
+        let err = Mxfp4ExpertTensor::validate(&weights, "w_blocks", "w_scales", 1, huge_out_features, BLOCK_SIZE).unwrap_err();
+        assert!(err.contains("isize::MAX"), "error should say the F32 output size exceeds isize::MAX, got: {err}");
         std::fs::remove_dir_all(&dir).ok();
     }
 

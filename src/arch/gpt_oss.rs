@@ -295,6 +295,17 @@ fn thread_page_faults() -> (u64, u64) {
 /// Opt-in (env var `QUERN_GPT_OSS_MOE_KEY_DIAG`, checked once at
 /// `load()`), classifies every GPU weight-cache miss the MoE dispatch
 /// sees into one of three disjoint causes the aggregate `hit_rate`
+///
+/// Every call site skips `record` entirely for an MXFP4-backed expert
+/// (`layer.gate_up_mxfp4`/`down_mxfp4` is `Some`): this diagnostic's
+/// `resident` bit comes from [`gpu::Matmul::gpu_cache_contains_bf16`],
+/// which only ever answers for the BF16 weight cache, while an
+/// MXFP4-backed tensor always takes the F32 cache path instead (its
+/// `expert_tensor_bf16_bits_row` always returns `None`). Recording
+/// anyway would misreport every resident MXFP4 expert as a fresh
+/// miss, and count its byte length as the BF16 size instead of the
+/// real F32 size actually uploaded -- disabled here rather than fixed,
+/// until this diagnostic gets its own F32-cache-aware accounting.
 /// this module already logs can't tell apart on its own (issue #134,
 /// from a Copilot review of a 73.7% figure measured on a real RunPod
 /// run): a `cold` miss (this *logical* expert -- the same `(layer_idx,
@@ -866,12 +877,9 @@ impl GptOssModel {
     /// entire flattened `[in_features, out_features]` slice", nothing
     /// further to reconcile between the two.
     fn expert_tensor_row(&self, name: &str, mxfp4: &Option<Mxfp4ExpertTensor>, expert_idx: usize, row_len: usize) -> TensorView<'_> {
-        match self.tensors.get_f32_row(name, expert_idx, row_len) {
-            Ok(v) => v,
-            Err(e) => match mxfp4 {
-                Some(mx) => TensorView::Owned(mx.decode_expert(&self.tensors, expert_idx).unwrap_or_else(|e2| panic!("decodifica MXFP4 di '{name}' esperto {expert_idx}: {e2}"))),
-                None => panic!("riga {expert_idx} di '{name}' risolta a load() ma non a forward(): {e}"),
-            },
+        match mxfp4 {
+            Some(mx) => TensorView::Owned(mx.decode_expert(&self.tensors, expert_idx).unwrap_or_else(|e| panic!("decodifica MXFP4 di '{name}' esperto {expert_idx}: {e}"))),
+            None => self.tensors.get_f32_row(name, expert_idx, row_len).unwrap_or_else(|e| panic!("riga {expert_idx} di '{name}' risolta a load() ma non a forward(): {e}")),
         }
     }
 
@@ -1018,12 +1026,14 @@ impl GptOssModel {
         // keeps its own) no GPU active at all.
         let key_gu = format!("{layer_idx}.mlp.experts.gate_up_proj#{expert_idx}.native");
         if let Some(diag) = &self.moe_key_diag {
-            diag.record(&key_gu, (layer_idx, false, expert_idx), (d * 2 * ff * 2) as u64, self.matmul.gpu_cache_contains_bf16(&key_gu));
+            if layer.gate_up_mxfp4.is_none() {
+                diag.record(&key_gu, (layer_idx, false, expert_idx), (d * 2 * ff * 2) as u64, self.matmul.gpu_cache_contains_bf16(&key_gu));
+            }
         }
         let gu_keys = [key_gu.as_str()];
         let gu_int8 = [Box::new(|| None::<(&'s [i8], &'s [f32])>) as Box<dyn Fn() -> Option<(&'s [i8], &'s [f32])> + 's>];
         let gu_bf16 = [Box::new(move || self.expert_tensor_bf16_bits_row(&layer.gate_up_w, &layer.gate_up_mxfp4, expert_idx, d * 2 * ff)) as Box<dyn Fn() -> Option<std::borrow::Cow<'s, [u16]>> + 's>];
-        let gu_f32 = [Box::new(move || self.expert_tensor_row(&layer.gate_up_w, &layer.gate_up_mxfp4, expert_idx, d * 2 * ff).to_vec()) as Box<dyn Fn() -> Vec<f32> + 's>];
+        let gu_f32 = [Box::new(move || self.expert_tensor_row(&layer.gate_up_w, &layer.gate_up_mxfp4, expert_idx, d * 2 * ff).into_owned()) as Box<dyn Fn() -> Vec<f32> + 's>];
         // Issue #134's direct-BF16 GEMM path (opt-in, see
         // `bf16_native_gemm`'s own doc comment): same A/B arrangement as
         // `moe_single_token_batched_gpu`'s own two call sites, just a
@@ -1045,12 +1055,14 @@ impl GptOssModel {
 
         let key_down = format!("{layer_idx}.mlp.experts.down_proj#{expert_idx}.native");
         if let Some(diag) = &self.moe_key_diag {
-            diag.record(&key_down, (layer_idx, true, expert_idx), (ff * d * 2) as u64, self.matmul.gpu_cache_contains_bf16(&key_down));
+            if layer.down_mxfp4.is_none() {
+                diag.record(&key_down, (layer_idx, true, expert_idx), (ff * d * 2) as u64, self.matmul.gpu_cache_contains_bf16(&key_down));
+            }
         }
         let down_keys = [key_down.as_str()];
         let down_int8 = [Box::new(|| None::<(&'s [i8], &'s [f32])>) as Box<dyn Fn() -> Option<(&'s [i8], &'s [f32])> + 's>];
         let down_bf16 = [Box::new(move || self.expert_tensor_bf16_bits_row(&layer.down_w, &layer.down_mxfp4, expert_idx, ff * d)) as Box<dyn Fn() -> Option<std::borrow::Cow<'s, [u16]>> + 's>];
-        let down_f32 = [Box::new(move || self.expert_tensor_row(&layer.down_w, &layer.down_mxfp4, expert_idx, ff * d).to_vec()) as Box<dyn Fn() -> Vec<f32> + 's>];
+        let down_f32 = [Box::new(move || self.expert_tensor_row(&layer.down_w, &layer.down_mxfp4, expert_idx, ff * d).into_owned()) as Box<dyn Fn() -> Vec<f32> + 's>];
         // Same opt-in direct-BF16 path as the gate_up block above.
         let down_batched = if self.bf16_native_gemm {
             self.matmul
@@ -1149,7 +1161,7 @@ impl GptOssModel {
             .iter()
             .map(|&(e, _)| Box::new(move || self.expert_tensor_bf16_bits_row(&layer.gate_up_w, &layer.gate_up_mxfp4, e, d * 2 * ff)) as Bf16Closure<'s>)
             .collect();
-        let gu_f32: Vec<F32Closure<'s>> = picks.iter().map(|&(e, _)| Box::new(move || self.expert_tensor_row(&layer.gate_up_w, &layer.gate_up_mxfp4, e, d * 2 * ff).to_vec()) as F32Closure<'s>).collect();
+        let gu_f32: Vec<F32Closure<'s>> = picks.iter().map(|&(e, _)| Box::new(move || self.expert_tensor_row(&layer.gate_up_w, &layer.gate_up_mxfp4, e, d * 2 * ff).into_owned()) as F32Closure<'s>).collect();
         // `is_gpu_active()` guard (issue #134 bug fix, found via a real
         // CPU-mode profiling run reporting a nonsense 415-cold/1409-
         // eviction classification): this whole method runs on *every*
@@ -1161,7 +1173,7 @@ impl GptOssModel {
         // every one of these calls got classified as a real miss
         // (cold or eviction) even though no actual GPU cache was ever
         // touched.
-        if self.matmul.is_gpu_active() {
+        if self.matmul.is_gpu_active() && layer.gate_up_mxfp4.is_none() {
             if let Some(diag) = &self.moe_key_diag {
                 for (key, &(e, _)) in gu_key_refs.iter().zip(picks.iter()) {
                     diag.record(key, (layer_idx, false, e), (d * 2 * ff * 2) as u64, self.matmul.gpu_cache_contains_bf16(key));
@@ -1207,9 +1219,9 @@ impl GptOssModel {
             .iter()
             .map(|&(e, _)| Box::new(move || self.expert_tensor_bf16_bits_row(&layer.down_w, &layer.down_mxfp4, e, ff * d)) as Bf16Closure<'s>)
             .collect();
-        let down_f32: Vec<F32Closure<'s>> = picks.iter().map(|&(e, _)| Box::new(move || self.expert_tensor_row(&layer.down_w, &layer.down_mxfp4, e, ff * d).to_vec()) as F32Closure<'s>).collect();
+        let down_f32: Vec<F32Closure<'s>> = picks.iter().map(|&(e, _)| Box::new(move || self.expert_tensor_row(&layer.down_w, &layer.down_mxfp4, e, ff * d).into_owned()) as F32Closure<'s>).collect();
         // Same `is_gpu_active()` guard as the gate_up block above.
-        if self.matmul.is_gpu_active() {
+        if self.matmul.is_gpu_active() && layer.down_mxfp4.is_none() {
             if let Some(diag) = &self.moe_key_diag {
                 for (key, &(e, _)) in down_key_refs.iter().zip(picks.iter()) {
                     diag.record(key, (layer_idx, true, e), (ff * d * 2) as u64, self.matmul.gpu_cache_contains_bf16(key));
