@@ -166,6 +166,50 @@ for cat in ("embed", "attn", "mlp_norm", "router", "experts", "lm_head"):
     rb = sum(r.get(f"{cat}_ram_miss_bytes", 0) for r in steady)
     print(f"{cat:>10}  {gm:>10}  {gb/1e6:>10.1f}  {rm:>10}  {rb/1e6:>10.1f}")
 
+# Issue #134's point-2 follow-up: "how slow does the GPU path stay once
+# it isn't loading weights at all" can't be answered from the steady-
+# state aggregate above alone, since that window is chosen specifically
+# to *exclude* the early cold-miss steps it also needs to compare
+# against -- this re-walks every decode step (prefill excluded, same as
+# the per-step table above), buckets each one by whether *that step's
+# own* gpu_cache_misses delta was 0, and averages each bucket
+# separately. A miss-step's own gpu_upload_ns is expected to dominate;
+# a no-miss step's shouldn't have any (nothing to upload), so whatever
+# it still spends on gemm/dtoh/convert/prep/narrow is the real per-
+# token GPU-compute floor this fix (and any future one) is actually
+# narrowing.
+if "gpu_upload_ns" in decode[-1] and "gpu_upload_ns" in prefill:
+    print("")
+    print(f"Per-step miss/no-miss split over all {n} decode steps (not just the steady-state window above -- the comparison needs both groups present):")
+    miss_steps, nomiss_steps = [], []
+    step_prev = prefill
+    timer_fields = ("gpu_upload_ns", "gpu_gemm_ns", "gpu_dtoh_ns", "gpu_convert_ns", "gpu_prep_ns", "gpu_bf16_native_narrow_ns")
+    for rec in decode:
+        miss_d = cumulative_delta(rec, step_prev, "gpu_cache_misses") or 0
+        entry = {"experts_ms": rec["experts_ms"]}
+        for f in timer_fields:
+            d = cumulative_delta(rec, step_prev, f)
+            entry[f] = d if d is not None else 0
+        (miss_steps if miss_d > 0 else nomiss_steps).append(entry)
+        step_prev = rec
+
+    def avg_group(group, label):
+        if not group:
+            print(f"  {label}: 0 steps")
+            return
+        gn = len(group)
+        avg_experts = sum(g["experts_ms"] for g in group) / gn
+        avgs = {f: sum(g[f] for g in group) / gn / 1e6 for f in timer_fields}
+        print(
+            f"  {label}: n={gn:<3}  avg_experts_ms={avg_experts:7.3f}  "
+            f"avg_upload_ms={avgs['gpu_upload_ns']:7.3f}  avg_gemm_ms={avgs['gpu_gemm_ns']:6.3f}  "
+            f"avg_dtoh_ms={avgs['gpu_dtoh_ns']:7.3f}  avg_convert_ms={avgs['gpu_convert_ns']:6.3f}  "
+            f"avg_prep_ms={avgs['gpu_prep_ns']:6.3f}  avg_narrow_ms={avgs['gpu_bf16_native_narrow_ns']:6.3f}"
+        )
+
+    avg_group(miss_steps, "miss-steps   ")
+    avg_group(nomiss_steps, "no-miss-steps")
+
 if "gpu_upload_ns" in decode[-1] and "gpu_upload_ns" in prefill:
     steady_prev = decode[warmup - 1] if warmup > 0 else prefill
     upload_ns = decode[-1]["gpu_upload_ns"] - steady_prev["gpu_upload_ns"]

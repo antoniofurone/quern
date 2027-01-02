@@ -1009,6 +1009,24 @@ pub(crate) fn complete(
     let start = toks.len(); // from here on these are generated tokens, not the prompt
     let mut rng = Rng::new(seed);
 
+    // Issue #134's A/B validation between gpt-oss's widen-based and
+    // direct-BF16 GEMM paths needed a numeric comparison of the actual
+    // logits `sample()` below is called with -- not just the sampled
+    // token id/text, which a rare argmax tie (or one just outside
+    // BF16's narrowing precision) could flip without the generated
+    // text ever diverging on a particular prompt, and wouldn't catch a
+    // real but small-magnitude drift at all. `QUERN_DUMP_LOGITS=<path>`
+    // writes one record per generated token -- a 4-byte little-endian
+    // step index, a 4-byte little-endian vocab length, then that many
+    // little-endian `f32`s -- covering both the prefill-derived logits
+    // (the first generated token, step 0) and every decode step after
+    // it, exactly the two phases this check needs to cover. One file
+    // per process, truncated on open: meant for the CLI's one-
+    // completion-per-process usage these benchmarking scripts already
+    // rely on, not `quern serve`, where a second request would
+    // silently overwrite the first's dump.
+    let mut logits_dump = std::env::var_os("QUERN_DUMP_LOGITS").map(|path| std::io::BufWriter::new(fs::File::create(&path).unwrap_or_else(|e| panic!("QUERN_DUMP_LOGITS: cannot create {path:?}: {e}"))));
+
     // Issue #21: reuse an earlier prefill's KV cache when this prompt
     // starts with its exact tokens, so only the tokens past that point
     // (`prefix_hit_tokens..`) need a real forward pass below.
@@ -1068,6 +1086,13 @@ pub(crate) fn complete(
     let mut context_truncated = false;
     let decode_start = Instant::now();
     for i in 0..max_new {
+        if let Some(w) = logits_dump.as_mut() {
+            w.write_all(&(i as u32).to_le_bytes()).expect("QUERN_DUMP_LOGITS write");
+            w.write_all(&(logits.len() as u32).to_le_bytes()).expect("QUERN_DUMP_LOGITS write");
+            for &v in &logits {
+                w.write_all(&v.to_le_bytes()).expect("QUERN_DUMP_LOGITS write");
+            }
+        }
         let next = sample(&logits, sampling, &counts, &mut rng);
         if tool_stop_id == Some(next as u32) {
             finish_reason = "tool_calls";
@@ -1110,6 +1135,9 @@ pub(crate) fn complete(
         let pos = window.len();
         window.push(next);
         logits = forward_step(model, batcher, &[next], pos, &mut cache);
+    }
+    if let Some(w) = logits_dump.as_mut() {
+        w.flush().expect("QUERN_DUMP_LOGITS flush");
     }
     // Whatever's left in `pending_bytes` is a UTF-8 sequence that never
     // got completed (generation stopped mid-character -- unusual, but
