@@ -39,6 +39,27 @@ PROMPT="Tell me a short fact about the planet Mars."
 # so it doesn't bias the BEFORE/AFTER comparison.
 MAX_RAM_PCT=20
 
+# The real generated text and the RUST_LOG=debug JSON tracing lines
+# share one stdout/stderr stream this script redirects into a log
+# file. The old `grep -v '"message":"forward pass'` filter matches
+# generate.rs's own "forward pass batch"/"forward pass step" lines but
+# not qwen3.rs's own "forward_batch breakdown" line, emitted on every
+# forward_batch call -- so "Generated text" sections here were showing
+# trailing debug JSON instead of the model's real streamed output (same
+# bug class gpt-oss hit and fixed, issue #134 commit 6ed6c46, just
+# narrower here: "forward pass" doesn't match "forward_batch"). Each
+# JSON tracing line is self-contained with its own trailing newline, so
+# stripping every `{"timestamp":...}\n` match leaves only the real
+# text, regardless of its message field.
+extract_generated_text() {
+  python3 -I -c '
+import re, sys
+with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
+    data = f.read()
+sys.stdout.write(re.sub(r"\{\"timestamp\":.*?\}\n", "", data))
+' "$1"
+}
+
 {
   echo "== $(date -u +%FT%TZ) =="
   echo "== nvidia-smi =="
@@ -134,7 +155,7 @@ run_generation() {
     exit "$run_exit"
   fi
   echo "== Generated text ($label) ==" | tee -a "$RESULT_FILE"
-  grep -v '"message":"forward pass' "$log_file" | tail -5 | tee -a "$RESULT_FILE"
+  extract_generated_text "$log_file" | tee -a "$RESULT_FILE"
 }
 
 run_generation "BEFORE (#101 not applied, $BEFORE_REF)" "$HOME/quern-before/target/release/quern" "$HOME/before.log"
