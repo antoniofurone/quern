@@ -1,0 +1,142 @@
+== 2027-01-02T16:03:18Z ==
+== gpt-oss MXFP4 end-to-end validation: branch=issue-134-gpt-oss-20b ==
+== nvidia-smi ==
+Sat Jan  2 16:03:18 2027       
++-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 595.112.07             Driver Version: 595.112.07     CUDA Version: 13.2     |
++-----------------------------------------+------------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|                                         |                        |               MIG M. |
+|=========================================+========================+======================|
+|   0  NVIDIA H100 80GB HBM3          On  |   00000000:4C:00.0 Off |                    0 |
+| N/A   31C    P0             72W /  700W |       0MiB /  81559MiB |      0%      Default |
+|                                         |                        |             Disabled |
++-----------------------------------------+------------------------+----------------------+
+
++-----------------------------------------------------------------------------------------+
+| Processes:                                                                              |
+|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |
+|        ID   ID                                                               Usage      |
+|=========================================================================================|
+|  No running processes found                                                             |
++-----------------------------------------------------------------------------------------+
+== free -h ==
+               total        used        free      shared  buff/cache   available
+Mem:           2.0Ti       112Gi       458Gi       1.3Gi       1.4Ti       1.9Ti
+Swap:             0B          0B          0B
+== df -h $HOME ==
+Filesystem      Size  Used Avail Use% Mounted on
+overlay         150G   16M  150G   1% /
+== Checking for cuBLAS runtime (matches quern's pinned cuda-12000 feature) ==
+libcublas.so already present -- skipping install
+== Installing Rust (rustup, stable) ==
+rustc 1.101.0 (4fe83d837 2026-12-22)
+== Cloning quern @ issue-134-gpt-oss-20b ==
+2523db54943960188f41d44c679a396bf2fec7e1
+== cargo build --release --features gpu ==
+   Compiling chunked_transfer v1.5.0
+   Compiling either v1.19.0
+   Compiling bit-set v0.8.0
+   Compiling tracing-log v0.2.0
+   Compiling tiny_http v0.12.0
+   Compiling aho-corasick v1.1.5
+   Compiling syn v3.0.10
+   Compiling memmap2 v0.9.12
+   Compiling sysinfo v0.40.5
+   Compiling rayon v1.12.0
+   Compiling regex-automata v0.4.19
+   Compiling tracing-serde v0.2.1
+   Compiling tracing-attributes v0.1.32
+   Compiling minijinja-contrib v3.1.0
+   Compiling tracing v0.1.45
+   Compiling matchers v0.2.0
+   Compiling fancy-regex v0.22.0
+   Compiling tracing-subscriber v0.3.24
+   Compiling quern v0.1.1 (/root/quern)
+    Finished `release` profile [optimized] target(s) in 17.35s
+== Downloading unsloth/gpt-oss-20b-BF16 (BF16 mirror, reference, ~38GB) ==
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/config.json -> /root/models/gpt-oss-20b-BF16/config.json
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/tokenizer.json -> /root/models/gpt-oss-20b-BF16/tokenizer.json
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/tokenizer_config.json -> /root/models/gpt-oss-20b-BF16/tokenizer_config.json
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/chat_template.jinja -> /root/models/gpt-oss-20b-BF16/chat_template.jinja
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model.safetensors.index.json -> /root/models/gpt-oss-20b-BF16/model.safetensors.index.json
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00001-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00001-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00002-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00002-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00003-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00003-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00004-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00004-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00005-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00005-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00006-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00006-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00007-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00007-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00008-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00008-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00009-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00009-of-00009.safetensors
+fatto: modello pronto in /root/models/gpt-oss-20b-BF16
+== Downloading openai/gpt-oss-20b (real MXFP4 checkpoint, smaller -- 4-bit experts) ==
+scarico https://huggingface.co/openai/gpt-oss-20b/resolve/main/config.json -> /root/models/gpt-oss-20b/config.json
+scarico https://huggingface.co/openai/gpt-oss-20b/resolve/main/tokenizer.json -> /root/models/gpt-oss-20b/tokenizer.json
+scarico https://huggingface.co/openai/gpt-oss-20b/resolve/main/tokenizer_config.json -> /root/models/gpt-oss-20b/tokenizer_config.json
+scarico https://huggingface.co/openai/gpt-oss-20b/resolve/main/chat_template.jinja -> /root/models/gpt-oss-20b/chat_template.jinja
+scarico https://huggingface.co/openai/gpt-oss-20b/resolve/main/model.safetensors.index.json -> /root/models/gpt-oss-20b/model.safetensors.index.json
+scarico https://huggingface.co/openai/gpt-oss-20b/resolve/main/model-00000-of-00002.safetensors -> /root/models/gpt-oss-20b/model-00000-of-00002.safetensors
+scarico https://huggingface.co/openai/gpt-oss-20b/resolve/main/model-00001-of-00002.safetensors -> /root/models/gpt-oss-20b/model-00001-of-00002.safetensors
+scarico https://huggingface.co/openai/gpt-oss-20b/resolve/main/model-00002-of-00002.safetensors -> /root/models/gpt-oss-20b/model-00002-of-00002.safetensors
+fatto: modello pronto in /root/models/gpt-oss-20b
+
+== Logit-level correctness: openai/gpt-oss-20b vs unsloth/gpt-oss-20b-BF16, 12 tokens/prompt, --gpu, no BF16-native, no --quantize ==
+-- prompt 0: Tell me a short fact about the planet Mars. --
+  [prompt 0] step 0: top1 MATCH (a=279@16.4890, b=279@16.4890)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 0] step 1: top1 MATCH (a=145473@21.5822, b=145473@21.5822)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 0] step 2: top1 MATCH (a=382@18.9687, b=382@18.9687)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 0] step 3: top1 MATCH (a=4783@19.4006, b=4783@19.4006)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 0] step 4: top1 MATCH (a=4358@21.5288, b=4358@21.5288)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 0] step 5: top1 MATCH (a=290@22.3632, b=290@22.3632)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 0] step 6: top1 MATCH (a=392@22.7985, b=392@22.7985)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 0] step 7: top1 MATCH (a=7805@35.4719, b=7805@35.4719)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 0] step 8: top1 MATCH (a=40880@31.9852, b=40880@31.9852)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 0] step 9: top1 MATCH (a=1@25.2173, b=1@25.2173)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 0] step 10: top1 MATCH (a=2236@22.4939, b=2236@22.4939)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 0] step 11: top1 MATCH (a=328@20.7879, b=328@20.7879)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 0] summary over 12 steps: argmax_match=12/12  max_abs_diff_overall=0.000000  avg_mean_abs_diff=0.00000000
+-- prompt 1: What is the capital of Japan? --
+  [prompt 1] step 0: top1 MATCH (a=2207@13.2553, b=2207@13.2553)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 1] step 1: top1 MATCH (a=271@16.8260, b=271@16.8260)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 1] step 2: top1 MATCH (a=1862@14.7038, b=1862@14.7038)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 1] step 3: top1 MATCH (a=271@23.2567, b=271@23.2567)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 1] step 4: top1 MATCH (a=405@18.0001, b=405@18.0001)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 1] step 5: top1 MATCH (a=309@23.2993, b=309@23.2993)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 1] step 6: top1 MATCH (a=461@19.0695, b=461@19.0695)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 1] step 7: top1 MATCH (a=14921@19.8347, b=14921@19.8347)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 1] step 8: top1 MATCH (a=2337@22.3797, b=2337@22.3797)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 1] step 9: top1 MATCH (a=461@20.6599, b=461@20.6599)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 1] step 10: top1 MATCH (a=20600@17.9763, b=20600@17.9763)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 1] step 11: top1 MATCH (a=11955@19.8930, b=11955@19.8930)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 1] summary over 12 steps: argmax_match=12/12  max_abs_diff_overall=0.000000  avg_mean_abs_diff=0.00000000
+-- prompt 2: Explain photosynthesis in one sentence. --
+  [prompt 2] step 0: top1 MATCH (a=410@14.1215, b=410@14.1215)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 2] step 1: top1 MATCH (a=4066@15.5649, b=4066@15.5649)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 2] step 2: top1 MATCH (a=256@17.7083, b=256@17.7083)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 2] step 3: top1 MATCH (a=425@15.4817, b=425@15.4817)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 2] step 4: top1 MATCH (a=38941@16.5412, b=38941@16.5412)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 2] step 5: top1 MATCH (a=73972@20.7248, b=73972@20.7248)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 2] step 6: top1 MATCH (a=382@19.3538, b=382@19.3538)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 2] step 7: top1 MATCH (a=290@20.6714, b=290@20.6714)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 2] step 8: top1 MATCH (a=2273@24.0544, b=2273@24.0544)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 2] step 9: top1 MATCH (a=656@21.2864, b=656@21.2864)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 2] step 10: top1 MATCH (a=1118@23.9263, b=1118@23.9263)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 2] step 11: top1 MATCH (a=8851@24.7674, b=8851@24.7674)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 2] summary over 12 steps: argmax_match=12/12  max_abs_diff_overall=0.000000  avg_mean_abs_diff=0.00000000
+-- prompt 3: Write a haiku about the ocean. --
+  [prompt 3] step 0: top1 MATCH (a=279@15.0543, b=279@15.0543)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 3] step 1: top1 MATCH (a=54@21.3467, b=54@21.3467)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 3] step 2: top1 MATCH (a=6808@25.7892, b=6808@25.7892)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 3] step 3: top1 MATCH (a=20840@18.5562, b=20840@18.5562)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 3] step 4: top1 MATCH (a=402@18.4701, b=402@18.4701)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 3] step 5: top1 MATCH (a=290@20.1471, b=290@20.1471)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 3] step 6: top1 MATCH (a=47584@24.0353, b=47584@24.0353)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 3] step 7: top1 MATCH (a=412@19.1688, b=412@19.1688)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 3] step 8: top1 MATCH (a=72368@20.4398, b=72368@20.4398)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 3] step 9: top1 MATCH (a=29158@18.0669, b=29158@18.0669)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 3] step 10: top1 MATCH (a=65651@18.2965, b=65651@18.2965)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 3] step 11: top1 MATCH (a=290@21.6866, b=290@21.6866)  max_abs_diff=0.000000  mean_abs_diff=0.00000000
+  [prompt 3] summary over 12 steps: argmax_match=12/12  max_abs_diff_overall=0.000000  avg_mean_abs_diff=0.00000000
+== RESULT_MARKER exit=0 ==
