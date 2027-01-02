@@ -32,6 +32,13 @@
 //!   differing at all between this module's formula and the mirror's
 //!   stored BF16 values.
 //!
+//! Verified for both of the checkpoint's fused expert tensors, not
+//! just one: the same real-vs-mirror check above was repeated against
+//! `gate_up_proj_blocks`/`..._scales` (out_features=5760, a different
+//! shape from `down_proj`'s 2880) -- also an exact match, and 5 more
+//! golden `(packed_byte, scale_byte)` pairs from it are baked into
+//! [`dequantize_block`]'s own test below alongside `down_proj`'s.
+//!
 //! Also confirms the layout mapping this module's [`dequantize_expert`]
 //! relies on: one expert's raw `*_blocks`/`*_scales` are stored
 //! `[out_features, in_features/BLOCK_SIZE, BLOCK_BYTES]` /
@@ -46,6 +53,21 @@
 //! `_convert_moe_packed_tensors`, which dequantizes in the raw
 //! `[out, in]` order and then transposes before handing the tensor to
 //! the rest of the model.
+//!
+//! **Not yet covered by this module, left to the caller for now**:
+//! `dequantize_expert` eagerly decodes a whole expert to `f32`, which
+//! is correct but defeats MXFP4's entire memory point if it's also
+//! the *only* path a GPU-resident loader ever uses -- it is meant as
+//! this step's correctness reference/fallback, not issue #134 point
+//! 3's eventual performance path (a GPU kernel consuming the packed
+//! `blocks`/`scales` directly, still to be written). Also not yet
+//! done: validating a real tensor's dtype/shape/`blocks`-`scales`
+//! pairing before calling any function here -- the loader integration
+//! that follows this module needs to reject a malformed or
+//! unexpected-shape tensor with an explicit error before reaching
+//! this module's own `assert_eq!`s, which are deliberately a hard
+//! panic (a programmer-error contract violation), not a recoverable
+//! `Result`, for code that's already validated its inputs.
 
 /// The 16 values a 4-bit E2M1 element can hold, indexed by its raw bit
 /// pattern (sign in bit 3, 2-bit exponent in bits 2:1, 1-bit mantissa
@@ -63,21 +85,45 @@ pub const BLOCK_BYTES: usize = BLOCK_SIZE / 2;
 /// Decodes one 16-byte packed block (32 FP4 elements) plus its shared
 /// `E8M0` scale byte into `out` (must be exactly [`BLOCK_SIZE`] long).
 /// `scale_byte` is the raw, still-biased byte as stored on disk (bias
-/// 127, i.e. the applied scale is `2^(scale_byte as i32 - 127)`) -- not
-/// yet unbiased, so every caller in this module takes the same raw
-/// byte the checkpoint stores, with no separate "remember to subtract
-/// 127" step to get wrong.
+/// 127, i.e. the applied scale is `2^(scale_byte as i32 - 127)` for
+/// every value 0..=254) -- not yet unbiased, so every caller in this
+/// module takes the same raw byte the checkpoint stores, with no
+/// separate "remember to subtract 127" step to get wrong.
 ///
-/// `2f32.powi(exp)` (not a lookup table or `ldexp` FFI call) for the
-/// scale: exact for every representable power of two, and it saturates
-/// to `0.0`/`inf` the same way `f32` arithmetic (and PyTorch's own
-/// `torch.ldexp`, which HF's reference dequant uses) already does for
-/// an out-of-range exponent, rather than this function needing its own
-/// special case for one.
+/// `scale_byte == 0xFF` is the OCP Microscaling Formats spec's
+/// reserved "this whole block is NaN" encoding, not "multiply by
+/// 2^128" -- handled explicitly (the whole block becomes `f32::NAN`),
+/// *not* by falling through to the `2^(255-127)` arithmetic below.
+/// Hugging Face `transformers`' own reference dequant (module doc
+/// comment) does not special-case this byte at all: its `torch.ldexp`
+/// call would overflow `2^128` to `+inf`, which then multiplies every
+/// nonzero `FP4_VALUES` entry to `+-inf` -- except the two `+-0.0`
+/// entries, where `0.0 * inf` is `NaN` by IEEE-754's own rule, not
+/// `0.0`. So that reference's gap doesn't even produce a uniform wrong
+/// answer (a block that's partly `+-inf` and partly `NaN` depending on
+/// which nibble each byte happens to hold) -- real checkpoints never
+/// emit `0xFF` (every sampled scale byte in the real
+/// `openai/gpt-oss-20b` checkpoint's `down_proj`/`gate_up_proj`
+/// tensors falls in 117..=128, see module doc comment), so this gap
+/// has never been observed to matter in practice, but this module
+/// handles it correctly per the spec rather than reproducing it.
+///
+/// For every other byte value, `2f32.powi(exp)` (not a lookup table or
+/// an `ldexp` FFI call) computes the scale: exact for every power of
+/// two in the valid unbiased range (`exp` in `-127..=127`, covering
+/// `scale_byte` 0..=254), since neither end over/underflows `f32`
+/// (`2^-127` is a representable subnormal, ~2^-149 being `f32`'s
+/// smallest; `2^127` is within `f32`'s largest finite value, ~2^128) --
+/// confirmed, not just asserted, by this module's own tests at both
+/// extremes (`scale_byte` 0 and 254).
 #[allow(dead_code)] // not yet wired into the loader -- see module doc comment, this is step 1's decode-only deliverable
 pub fn dequantize_block(packed: &[u8], scale_byte: u8, out: &mut [f32]) {
     assert_eq!(packed.len(), BLOCK_BYTES, "dequantize_block: packed must be {BLOCK_BYTES} bytes, got {}", packed.len());
     assert_eq!(out.len(), BLOCK_SIZE, "dequantize_block: out must be {BLOCK_SIZE} f32s, got {}", out.len());
+    if scale_byte == 0xFF {
+        out.fill(f32::NAN);
+        return;
+    }
     let scale = 2f32.powi(scale_byte as i32 - 127);
     for (i, &byte) in packed.iter().enumerate() {
         out[2 * i] = FP4_VALUES[(byte & 0x0F) as usize] * scale;
@@ -209,6 +255,24 @@ mod tests {
         assert_eq!(out[1], -0.5);
     }
 
+    struct RealCase {
+        packed_byte: u8,
+        scale_byte: u8,
+        expect_lo: f32,
+        expect_hi: f32,
+    }
+
+    fn assert_real_cases(cases: &[RealCase]) {
+        for c in cases {
+            let mut packed = [0u8; BLOCK_BYTES];
+            packed[0] = c.packed_byte;
+            let mut out = [0.0f32; BLOCK_SIZE];
+            dequantize_block(&packed, c.scale_byte, &mut out);
+            assert_eq!(out[0], c.expect_lo, "low nibble of 0x{:02x} at scale_byte={}", c.packed_byte, c.scale_byte);
+            assert_eq!(out[1], c.expect_hi, "high nibble of 0x{:02x} at scale_byte={}", c.packed_byte, c.scale_byte);
+        }
+    }
+
     /// Real bytes from the official `openai/gpt-oss-20b` checkpoint's
     /// `model.layers.0.mlp.experts.down_proj_blocks`/`..._scales`,
     /// expert 0 -- each `(out_idx, block_idx, byte_idx)` spread across
@@ -221,32 +285,106 @@ mod tests {
     /// formula checked against the real model's real numbers, bit for
     /// bit.
     #[test]
-    fn dequantize_block_matches_real_checkpoint_samples() {
-        struct Case {
-            packed_byte: u8,
-            scale_byte: u8,
-            expect_lo: f32,
-            expect_hi: f32,
-        }
-        let cases = [
+    fn dequantize_block_matches_real_checkpoint_samples_down_proj() {
+        assert_real_cases(&[
             // out_idx=0 block=0 byte=0
-            Case { packed_byte: 0x7b, scale_byte: 121, expect_lo: -0.0234375, expect_hi: 0.09375 },
+            RealCase { packed_byte: 0x7b, scale_byte: 121, expect_lo: -0.0234375, expect_hi: 0.09375 },
             // out_idx=0 block=0 byte=1
-            Case { packed_byte: 0xdc, scale_byte: 121, expect_lo: -0.03125, expect_hi: -0.046875 },
+            RealCase { packed_byte: 0xdc, scale_byte: 121, expect_lo: -0.03125, expect_hi: -0.046875 },
             // out_idx=1 block=5 byte=3
-            Case { packed_byte: 0x4d, scale_byte: 121, expect_lo: -0.046875, expect_hi: 0.03125 },
+            RealCase { packed_byte: 0x4d, scale_byte: 121, expect_lo: -0.046875, expect_hi: 0.03125 },
             // out_idx=17 block=42 byte=7
-            Case { packed_byte: 0xba, scale_byte: 119, expect_lo: -0.00390625, expect_hi: -0.005859375 },
+            RealCase { packed_byte: 0xba, scale_byte: 119, expect_lo: -0.00390625, expect_hi: -0.005859375 },
             // out_idx=2879 block=89 byte=15 (last byte of the last row)
-            Case { packed_byte: 0x59, scale_byte: 121, expect_lo: -0.0078125, expect_hi: 0.046875 },
-        ];
-        for c in cases {
-            let mut packed = [0u8; BLOCK_BYTES];
-            packed[0] = c.packed_byte;
+            RealCase { packed_byte: 0x59, scale_byte: 121, expect_lo: -0.0078125, expect_hi: 0.046875 },
+        ]);
+    }
+
+    /// Same check as the `down_proj` one above, but against
+    /// `gate_up_proj_blocks`/`..._scales` (expert 0), the checkpoint's
+    /// *other* fused MoE tensor -- a different `out_features` (5760 vs
+    /// `down_proj`'s 2880) and a separately fetched/diffed real sample
+    /// (see module doc comment), not just the same tensor re-checked.
+    #[test]
+    fn dequantize_block_matches_real_checkpoint_samples_gate_up_proj() {
+        assert_real_cases(&[
+            // out_idx=0 block=0 byte=0
+            RealCase { packed_byte: 0x00, scale_byte: 122, expect_lo: 0.0, expect_hi: 0.0 },
+            // out_idx=1 block=10 byte=5
+            RealCase { packed_byte: 0xcb, scale_byte: 122, expect_lo: -0.046875, expect_hi: -0.0625 },
+            // out_idx=99 block=50 byte=12
+            RealCase { packed_byte: 0x95, scale_byte: 121, expect_lo: 0.046875, expect_hi: -0.0078125 },
+            // out_idx=1000 block=3 byte=9
+            RealCase { packed_byte: 0xda, scale_byte: 121, expect_lo: -0.015625, expect_hi: -0.046875 },
+            // out_idx=5759 block=89 byte=15 (last byte of the last row)
+            RealCase { packed_byte: 0xf5, scale_byte: 121, expect_lo: 0.046875, expect_hi: -0.09375 },
+        ]);
+    }
+
+    /// Every one of the 16 possible nibble values, individually, with
+    /// an unscaled (`scale_byte=127`) block -- `assert_eq!` on `f32`
+    /// treats `+0.0 == -0.0`, which would hide a sign-bit bug in the
+    /// `FP4_VALUES[0]` (`+0.0`) vs `FP4_VALUES[8]` (`-0.0`) entries;
+    /// `to_bits()` compares the raw bit pattern instead, so a value
+    /// that's numerically right but has the wrong sign of zero still
+    /// fails this test.
+    #[test]
+    fn dequantize_block_every_nibble_matches_fp4_values_by_bit_pattern() {
+        for nibble in 0u8..16 {
+            let packed = [nibble | (nibble << 4); BLOCK_BYTES];
             let mut out = [0.0f32; BLOCK_SIZE];
-            dequantize_block(&packed, c.scale_byte, &mut out);
-            assert_eq!(out[0], c.expect_lo, "low nibble of 0x{:02x} at scale_byte={}", c.packed_byte, c.scale_byte);
-            assert_eq!(out[1], c.expect_hi, "high nibble of 0x{:02x} at scale_byte={}", c.packed_byte, c.scale_byte);
+            dequantize_block(&packed, 127, &mut out);
+            let expect_bits = FP4_VALUES[nibble as usize].to_bits();
+            for (i, v) in out.iter().enumerate() {
+                assert_eq!(v.to_bits(), expect_bits, "nibble {nibble} at element {i}: got {v:?} (bits {:#010x}), want bits {:#010x}", v.to_bits(), expect_bits);
+            }
+        }
+    }
+
+    #[test]
+    fn dequantize_block_scale_byte_zero_is_the_smallest_valid_exponent() {
+        // scale_byte=0 -> exp=-127 -> 2^-127, a representable f32
+        // subnormal (f32's smallest subnormal is 2^-149), not 0.0 or a
+        // denormalized-to-zero result.
+        let packed = [0x01u8; BLOCK_BYTES]; // lo=1 (0.5), hi=0 (0.0)
+        let mut out = [0.0f32; BLOCK_SIZE];
+        dequantize_block(&packed, 0, &mut out);
+        let expect = 0.5f32 * 2f32.powi(-127);
+        assert!(expect > 0.0 && expect.is_finite(), "test setup: 0.5*2^-127 should itself be a nonzero finite f32, got {expect:?}");
+        assert_eq!(out[0], expect);
+        assert_eq!(out[1].to_bits(), 0.0f32.to_bits()); // 0.0 * anything finite is +0.0, not NaN
+    }
+
+    #[test]
+    fn dequantize_block_scale_byte_254_is_the_largest_valid_exponent() {
+        // scale_byte=254 -> exp=127 -> 2^127, within f32's finite
+        // range (max finite f32 is just under 2^128), not inf.
+        let packed = [0x12u8; BLOCK_BYTES]; // lo=2 (1.0), hi=1 (0.5)
+        let mut out = [0.0f32; BLOCK_SIZE];
+        dequantize_block(&packed, 254, &mut out);
+        let expect_lo = 1.0f32 * 2f32.powi(127);
+        let expect_hi = 0.5f32 * 2f32.powi(127);
+        assert!(expect_lo.is_finite() && expect_hi.is_finite(), "test setup: 2^127-scaled values should still be finite f32s");
+        assert_eq!(out[0], expect_lo);
+        assert_eq!(out[1], expect_hi);
+    }
+
+    #[test]
+    fn dequantize_block_scale_byte_255_is_nan_for_the_whole_block_not_2_pow_128() {
+        // Every nibble, including the two that encode +-0.0 (which,
+        // under the naive "just overflow 2^(255-127) to inf" approach
+        // this explicitly does NOT do, would produce 0.0*inf=NaN by
+        // accident rather than by design, while every other nibble
+        // would produce +-inf instead) -- this asserts every element
+        // is NaN uniformly, not a mix of inf and accidental NaN.
+        let mut packed = [0u8; BLOCK_BYTES];
+        for (i, b) in packed.iter_mut().enumerate() {
+            *b = ((i as u8) % 16) | (((i as u8 + 1) % 16) << 4);
+        }
+        let mut out = [0.0f32; BLOCK_SIZE];
+        dequantize_block(&packed, 0xFF, &mut out);
+        for (i, v) in out.iter().enumerate() {
+            assert!(v.is_nan(), "element {i} should be NaN for scale_byte=0xFF, got {v:?}");
         }
     }
 
@@ -295,5 +433,50 @@ mod tests {
     fn dequantize_expert_rejects_in_features_not_a_multiple_of_block_size() {
         let result = std::panic::catch_unwind(|| dequantize_expert(&[], &[], 1, BLOCK_SIZE - 1));
         assert!(result.is_err());
+    }
+
+    /// `out_features != in_features` (non-square, like the real
+    /// checkpoint's own tensors: `gate_up_proj` is 5760x2880), 2 blocks
+    /// per row (64 `in_features`, not just 1 block's worth), and a
+    /// different scale on every single block -- each out_idx's 2
+    /// blocks get their own pair of scales, so this also confirms a
+    /// scale never leaks across a block boundary *within* one row (not
+    /// just across rows, which `dequantize_row_concatenates_its_
+    /// blocks_in_order` above already covers in isolation) once
+    /// `dequantize_expert`'s own row/transpose logic is involved too.
+    #[test]
+    fn dequantize_expert_handles_multiple_blocks_per_row_varying_scales_non_square() {
+        let out_features = 3;
+        let in_features = 2 * BLOCK_SIZE; // 2 blocks per row
+        let groups = in_features / BLOCK_SIZE;
+        let mut blocks = vec![0u8; out_features * groups * BLOCK_BYTES];
+        let mut scales = vec![0u8; out_features * groups];
+        // For out_idx `o`, block `g`: first packed byte's low nibble
+        // encodes a distinctive value (o*2+g+1, wrapped into 1..=7 to
+        // stay positive and nonzero), each block's scale is a distinct
+        // power of two (127 + o*2 + g), so both the value and the
+        // scale differ per (o, g) -- a bug that mixed up which scale
+        // applies to which block, or which block belongs to which
+        // out_idx, would show up as a wrong value at a specific (in,
+        // out) coordinate.
+        for o in 0..out_features {
+            for g in 0..groups {
+                let nibble = 1 + ((o * 2 + g) % 7) as u8;
+                blocks[(o * groups + g) * BLOCK_BYTES] = nibble; // low nibble only; high nibble 0
+                scales[o * groups + g] = 127 + (o * 2 + g) as u8;
+            }
+        }
+        let out = dequantize_expert(&blocks, &scales, out_features, in_features);
+        assert_eq!(out.len(), in_features * out_features);
+        for o in 0..out_features {
+            for g in 0..groups {
+                let nibble = 1 + ((o * 2 + g) % 7) as u8;
+                let scale_byte = 127 + (o * 2 + g) as u8;
+                let expect = FP4_VALUES[nibble as usize] * 2f32.powi(scale_byte as i32 - 127);
+                let in_idx = g * BLOCK_SIZE; // first element of this block
+                let got = out[in_idx * out_features + o];
+                assert_eq!(got, expect, "out_idx={o} block={g} (in_idx={in_idx}): expected this block's own nibble*scale, not another block's or out_idx's");
+            }
+        }
     }
 }
