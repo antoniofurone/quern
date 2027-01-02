@@ -54,20 +54,24 @@
 //! `[out, in]` order and then transposes before handing the tensor to
 //! the rest of the model.
 //!
-//! **Not yet covered by this module, left to the caller for now**:
-//! `dequantize_expert` eagerly decodes a whole expert to `f32`, which
-//! is correct but defeats MXFP4's entire memory point if it's also
-//! the *only* path a GPU-resident loader ever uses -- it is meant as
-//! this step's correctness reference/fallback, not issue #134 point
-//! 3's eventual performance path (a GPU kernel consuming the packed
-//! `blocks`/`scales` directly, still to be written). Also not yet
-//! done: validating a real tensor's dtype/shape/`blocks`-`scales`
-//! pairing before calling any function here -- the loader integration
-//! that follows this module needs to reject a malformed or
-//! unexpected-shape tensor with an explicit error before reaching
-//! this module's own `assert_eq!`s, which are deliberately a hard
-//! panic (a programmer-error contract violation), not a recoverable
-//! `Result`, for code that's already validated its inputs.
+//! [`Mxfp4ExpertTensor`] is the loader-facing half: it validates a
+//! `blocks`/`scales` pair's dtype, shape, and byte length once (with
+//! an explicit `Result`, not this module's own `assert_eq!`s, which
+//! stay a hard panic -- a programmer-error contract for code that's
+//! already validated its inputs, not the right response to a
+//! malformed tensor read from disk), then decodes one expert at a
+//! time on demand via [`Mxfp4ExpertTensor::decode_expert`] -- never
+//! the whole fused tensor eagerly, so loading a checkpoint this way
+//! doesn't materialize every expert's `f32` weights up front (which
+//! would defeat MXFP4's entire memory point before a single token is
+//! even generated). That decode is still this issue's correctness
+//! reference/fallback, explicitly not its eventual performance path:
+//! the real target, a GPU kernel consuming `blocks`/`scales` directly
+//! without ever materializing a full `f32` matrix, is issue #134
+//! point 3's separate, still-unwritten step 2 -- loading the
+//! checkpoint this way does not by itself imply any throughput gain.
+
+use crate::weights::safetensors::ModelWeights;
 
 /// The 16 values a 4-bit E2M1 element can hold, indexed by its raw bit
 /// pattern (sign in bit 3, 2-bit exponent in bits 2:1, 1-bit mantissa
@@ -95,18 +99,32 @@ pub const BLOCK_BYTES: usize = BLOCK_SIZE / 2;
 /// 2^128" -- handled explicitly (the whole block becomes `f32::NAN`),
 /// *not* by falling through to the `2^(255-127)` arithmetic below.
 /// Hugging Face `transformers`' own reference dequant (module doc
-/// comment) does not special-case this byte at all: its `torch.ldexp`
-/// call would overflow `2^128` to `+inf`, which then multiplies every
-/// nonzero `FP4_VALUES` entry to `+-inf` -- except the two `+-0.0`
-/// entries, where `0.0 * inf` is `NaN` by IEEE-754's own rule, not
-/// `0.0`. So that reference's gap doesn't even produce a uniform wrong
-/// answer (a block that's partly `+-inf` and partly `NaN` depending on
-/// which nibble each byte happens to hold) -- real checkpoints never
-/// emit `0xFF` (every sampled scale byte in the real
-/// `openai/gpt-oss-20b` checkpoint's `down_proj`/`gate_up_proj`
-/// tensors falls in 117..=128, see module doc comment), so this gap
-/// has never been observed to matter in practice, but this module
-/// handles it correctly per the spec rather than reproducing it.
+/// comment) does not special-case this byte value at all: it calls
+/// `torch.ldexp` with the unbiased exponent 128, which is out of
+/// `f32`'s representable range. This module does not claim to know
+/// exactly what that call produces -- `ldexp` is typically implemented
+/// by adjusting a float's exponent bits directly, not by computing
+/// `2^e` as its own value and multiplying, so its overflow behavior
+/// isn't necessarily identical to this module's own `powi`-then-
+/// multiply approach at this same out-of-range exponent, and neither
+/// has been checked against the other specifically at this value. The
+/// only verified fact here is what's true of *this module's* formula,
+/// unguarded: `2f32.powi(128)` overflows to `f32::INFINITY`, which
+/// then multiplies every nonzero `FP4_VALUES` entry to `+-inf` --
+/// except the two `+-0.0` entries, where `0.0 * inf` is `NaN` by
+/// IEEE-754's own rule, not `0.0` -- i.e. an unguarded version of
+/// *this* formula would produce a block that's partly `+-inf` and
+/// partly `NaN` depending on which nibble each byte happens to hold,
+/// not the uniform `NaN` the spec calls for. Real checkpoints are not
+/// expected to emit `0xFF` -- every scale byte in the small, specific
+/// sample this module's tests check (expert 0's `down_proj`/
+/// `gate_up_proj`, layer 0 of `openai/gpt-oss-20b`, see module doc
+/// comment) falls in 117..=128 -- but that sample is nowhere near the
+/// full checkpoint (32 experts x 24 layers x 2 tensors), so this is
+/// not a claim that `0xFF` is absent everywhere in it, only that this
+/// module handles the byte correctly per spec if it ever does appear,
+/// rather than leaving that case to depend on unverified overflow
+/// behavior either way.
 ///
 /// For every other byte value, `2f32.powi(exp)` (not a lookup table or
 /// an `ldexp` FFI call) computes the scale: exact for every power of
@@ -116,7 +134,6 @@ pub const BLOCK_BYTES: usize = BLOCK_SIZE / 2;
 /// smallest; `2^127` is within `f32`'s largest finite value, ~2^128) --
 /// confirmed, not just asserted, by this module's own tests at both
 /// extremes (`scale_byte` 0 and 254).
-#[allow(dead_code)] // not yet wired into the loader -- see module doc comment, this is step 1's decode-only deliverable
 pub fn dequantize_block(packed: &[u8], scale_byte: u8, out: &mut [f32]) {
     assert_eq!(packed.len(), BLOCK_BYTES, "dequantize_block: packed must be {BLOCK_BYTES} bytes, got {}", packed.len());
     assert_eq!(out.len(), BLOCK_SIZE, "dequantize_block: out must be {BLOCK_SIZE} f32s, got {}", out.len());
@@ -135,7 +152,6 @@ pub fn dequantize_block(packed: &[u8], scale_byte: u8, out: &mut [f32]) {
 /// of a raw MXFP4 tensor owns: `blocks_row.len() / BLOCK_BYTES` blocks,
 /// each with its own scale byte in `scales_row`) into that row's
 /// `in_features` values, in order.
-#[allow(dead_code)] // not yet wired into the loader -- see module doc comment, this is step 1's decode-only deliverable
 pub fn dequantize_row(blocks_row: &[u8], scales_row: &[u8]) -> Vec<f32> {
     assert_eq!(
         blocks_row.len(),
@@ -161,7 +177,6 @@ pub fn dequantize_row(blocks_row: &[u8], scales_row: &[u8]) -> Vec<f32> {
 /// `gate_up_proj` tensor -- this function's output is meant to be a
 /// drop-in replacement for reading that tensor directly off disk, not
 /// a new layout callers need to learn.
-#[allow(dead_code)] // not yet wired into the loader -- see module doc comment, this is step 1's decode-only deliverable
 pub fn dequantize_expert(blocks: &[u8], scales: &[u8], out_features: usize, in_features: usize) -> Vec<f32> {
     assert_eq!(in_features % BLOCK_SIZE, 0, "dequantize_expert: in_features={in_features} isn't a multiple of BLOCK_SIZE={BLOCK_SIZE}");
     let groups = in_features / BLOCK_SIZE;
@@ -188,9 +203,295 @@ pub fn dequantize_expert(blocks: &[u8], scales: &[u8], out_features: usize, in_f
     out
 }
 
+/// A checkpoint's MXFP4-packed `<name>_blocks`/`<name>_scales` pair
+/// for one fused multi-expert weight tensor (gpt-oss's
+/// `gate_up_proj`/`down_proj`), validated once against the real
+/// tensors' own on-disk dtype/shape/byte-length (see
+/// [`Mxfp4ExpertTensor::validate`]) -- so a loader's caller
+/// (`arch/gpt_oss.rs`) gets one explicit, load-time error for a
+/// malformed or unexpected-shape tensor instead of a panic or a wrong
+/// answer discovered deep inside a forward pass, and never has to
+/// re-check that metadata before every per-expert decode.
+#[derive(Debug)]
+pub struct Mxfp4ExpertTensor {
+    blocks_name: String,
+    scales_name: String,
+    num_experts: usize,
+    out_features: usize,
+    in_features: usize,
+}
+
+impl Mxfp4ExpertTensor {
+    /// Validates `blocks_name`/`scales_name` (both fetched
+    /// independently by name, via `weights`'s own dispatch -- they can
+    /// legally live in two different shards of a sharded checkpoint:
+    /// each is its own top-level entry in `model.safetensors.index.
+    /// json`'s `weight_map`, with no requirement a sharder keeps a
+    /// `_blocks`/`_scales` pair together) against the exact shape this
+    /// fused tensor's own `num_experts`/`out_features`/`in_features`
+    /// imply: `blocks` must be `U8` with shape `[num_experts,
+    /// out_features, in_features/BLOCK_SIZE, BLOCK_BYTES]`, `scales`
+    /// must be `U8` with shape `[num_experts, out_features,
+    /// in_features/BLOCK_SIZE]` -- and each tensor's *actual* byte
+    /// length must match what that shape implies, not just the
+    /// header's own declared shape, so a safetensors header whose
+    /// `data_offsets` don't really span `shape.product()` bytes is
+    /// caught here, as an explicit error, rather than later as an
+    /// out-of-range slice panic inside [`Mxfp4ExpertTensor::
+    /// decode_expert`].
+    pub fn validate(weights: &ModelWeights, blocks_name: &str, scales_name: &str, num_experts: usize, out_features: usize, in_features: usize) -> Result<Self, String> {
+        if !in_features.is_multiple_of(BLOCK_SIZE) {
+            return Err(format!("'{blocks_name}'/'{scales_name}': in_features={in_features} non e' un multiplo di BLOCK_SIZE={BLOCK_SIZE}"));
+        }
+        let groups = in_features / BLOCK_SIZE;
+
+        let (blocks_dtype, blocks_shape) = weights.tensor_info(blocks_name)?;
+        if blocks_dtype != "U8" {
+            return Err(format!("'{blocks_name}': dtype {blocks_dtype}, atteso U8 per blocchi MXFP4"));
+        }
+        let expect_blocks_shape = [num_experts, out_features, groups, BLOCK_BYTES];
+        if blocks_shape != expect_blocks_shape {
+            return Err(format!("'{blocks_name}': shape {blocks_shape:?}, attesa {expect_blocks_shape:?}"));
+        }
+
+        let (scales_dtype, scales_shape) = weights.tensor_info(scales_name)?;
+        if scales_dtype != "U8" {
+            return Err(format!("'{scales_name}': dtype {scales_dtype}, atteso U8 per le scale MXFP4"));
+        }
+        let expect_scales_shape = [num_experts, out_features, groups];
+        if scales_shape != expect_scales_shape {
+            return Err(format!("'{scales_name}': shape {scales_shape:?}, attesa {expect_scales_shape:?}"));
+        }
+
+        let blocks_bytes = weights.get_raw_bytes(blocks_name)?;
+        let expect_blocks_bytes = num_experts * out_features * groups * BLOCK_BYTES;
+        if blocks_bytes.len() != expect_blocks_bytes {
+            return Err(format!("'{blocks_name}': {} byte, attesi {expect_blocks_bytes} per shape {expect_blocks_shape:?}", blocks_bytes.len()));
+        }
+        let scales_bytes = weights.get_raw_bytes(scales_name)?;
+        let expect_scales_bytes = num_experts * out_features * groups;
+        if scales_bytes.len() != expect_scales_bytes {
+            return Err(format!("'{scales_name}': {} byte, attesi {expect_scales_bytes} per shape {expect_scales_shape:?}", scales_bytes.len()));
+        }
+
+        Ok(Mxfp4ExpertTensor { blocks_name: blocks_name.to_string(), scales_name: scales_name.to_string(), num_experts, out_features, in_features })
+    }
+
+    /// Decodes just expert `expert_idx`'s own weight matrix (its own
+    /// slice of `blocks`/`scales`, not the whole fused tensor -- see
+    /// module doc comment on why this matters) into the project's
+    /// `[in_features, out_features]` row-major layout, the same one a
+    /// plain BF16 `down_proj`/`gate_up_proj` tensor would already be
+    /// read as.
+    pub fn decode_expert(&self, weights: &ModelWeights, expert_idx: usize) -> Result<Vec<f32>, String> {
+        if expert_idx >= self.num_experts {
+            return Err(format!("decode_expert: expert_idx={expert_idx} fuori range (num_experts={})", self.num_experts));
+        }
+        let groups = self.in_features / BLOCK_SIZE;
+        let blocks_all = weights.get_raw_bytes(&self.blocks_name)?;
+        let scales_all = weights.get_raw_bytes(&self.scales_name)?;
+        let blocks_per_expert = self.out_features * groups * BLOCK_BYTES;
+        let scales_per_expert = self.out_features * groups;
+        let b_start = expert_idx * blocks_per_expert;
+        let s_start = expert_idx * scales_per_expert;
+        let blocks = blocks_all.get(b_start..b_start + blocks_per_expert).ok_or_else(|| format!("'{}': offset fuori range per expert {expert_idx}", self.blocks_name))?;
+        let scales = scales_all.get(s_start..s_start + scales_per_expert).ok_or_else(|| format!("'{}': offset fuori range per expert {expert_idx}", self.scales_name))?;
+        Ok(dequantize_expert(blocks, scales, self.out_features, self.in_features))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+
+    /// Writes a single-file safetensors with exactly the `U8` tensors
+    /// given (name, shape, raw bytes) -- a minimal fixture builder for
+    /// [`Mxfp4ExpertTensor`]'s own tests, not reusing `safetensors.rs`'s
+    /// private F32/BF16 helpers (this module needs `U8`, which those
+    /// don't write).
+    fn write_u8_safetensors(path: &std::path::Path, tensors: &[(&str, &[usize], &[u8])]) {
+        let mut offset = 0usize;
+        let mut entries = Vec::new();
+        let mut data = Vec::new();
+        for (name, shape, bytes) in tensors {
+            let shape_str = shape.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",");
+            entries.push(format!(r#""{name}":{{"dtype":"U8","shape":[{shape_str}],"data_offsets":[{offset},{}]}}"#, offset + bytes.len()));
+            data.extend_from_slice(bytes);
+            offset += bytes.len();
+        }
+        let header = format!("{{{}}}", entries.join(","));
+        let header_bytes = header.as_bytes();
+        let mut file = std::fs::File::create(path).unwrap();
+        file.write_all(&(header_bytes.len() as u64).to_le_bytes()).unwrap();
+        file.write_all(header_bytes).unwrap();
+        file.write_all(&data).unwrap();
+    }
+
+    /// 1 expert, 1 out_feature, 1 block (32 in_features): the smallest
+    /// well-formed `blocks`/`scales` pair, for tests that only care
+    /// about validation succeeding/failing, not about decoding real
+    /// values.
+    fn tiny_valid_pair() -> (Vec<u8>, Vec<u8>) {
+        (vec![0u8; BLOCK_BYTES], vec![127u8])
+    }
+
+    #[test]
+    fn validate_accepts_a_well_formed_pair_and_decode_expert_matches_dequantize_expert() {
+        let dir = std::env::temp_dir().join("quern_test_mxfp4_valid");
+        std::fs::create_dir_all(&dir).unwrap();
+        // 2 experts, 1 out_feature, 1 block each -- distinct nibble per
+        // expert so decode_expert(1) can't accidentally read expert 0's
+        // bytes.
+        let mut blocks = vec![0u8; BLOCK_BYTES]; // expert 0: lo=0(0.0) hi=0(0.0)
+        let mut expert1_block = vec![0u8; BLOCK_BYTES];
+        expert1_block[0] = 0x21; // first byte only: lo=1(0.5) hi=2(1.0); the rest of the block stays 0x00 (both nibbles 0.0)
+        blocks.extend(expert1_block);
+        let scales = vec![127u8, 127u8];
+        write_u8_safetensors(&dir.join("model.safetensors"), &[("w_blocks", &[2, 1, 1, BLOCK_BYTES], &blocks), ("w_scales", &[2, 1, 1], &scales)]);
+        let weights = ModelWeights::load_dir(dir.to_str().unwrap(), u64::MAX, false).unwrap();
+
+        let mx = Mxfp4ExpertTensor::validate(&weights, "w_blocks", "w_scales", 2, 1, BLOCK_SIZE).expect("well-formed pair must validate");
+        let expert0 = mx.decode_expert(&weights, 0).unwrap();
+        let expert1 = mx.decode_expert(&weights, 1).unwrap();
+        assert_eq!(expert0, vec![0.0; BLOCK_SIZE]);
+        let mut expect1 = vec![0.0f32; BLOCK_SIZE];
+        expect1[0] = 0.5;
+        expect1[1] = 1.0;
+        assert_eq!(expert1, expect1);
+
+        // Same result reachable the "raw" way (dequantize_expert called
+        // directly on this expert's own byte slice), confirming
+        // decode_expert's slicing picked the right expert, not just a
+        // coincidentally-right answer.
+        let raw_expert1 = dequantize_expert(&blocks[BLOCK_BYTES..], &scales[1..], 1, BLOCK_SIZE);
+        assert_eq!(expert1, raw_expert1);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn validate_rejects_wrong_dtype() {
+        let dir = std::env::temp_dir().join("quern_test_mxfp4_wrong_dtype");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (blocks, scales) = tiny_valid_pair();
+        // blocks declared F32 instead of U8 -- same byte length, wrong
+        // dtype string, which validate must catch before ever treating
+        // these bytes as packed FP4.
+        let header = format!(r#"{{"w_blocks":{{"dtype":"F32","shape":[1,1,1,{BLOCK_BYTES}],"data_offsets":[0,{}]}},"w_scales":{{"dtype":"U8","shape":[1,1,1],"data_offsets":[{},{}]}}}}"#, blocks.len(), blocks.len(), blocks.len() + scales.len());
+        let mut data = blocks.clone();
+        data.extend_from_slice(&scales);
+        let header_bytes = header.as_bytes();
+        let mut file = std::fs::File::create(dir.join("model.safetensors")).unwrap();
+        file.write_all(&(header_bytes.len() as u64).to_le_bytes()).unwrap();
+        file.write_all(header_bytes).unwrap();
+        file.write_all(&data).unwrap();
+        drop(file);
+        let weights = ModelWeights::load_dir(dir.to_str().unwrap(), u64::MAX, false).unwrap();
+
+        let err = Mxfp4ExpertTensor::validate(&weights, "w_blocks", "w_scales", 1, 1, BLOCK_SIZE).unwrap_err();
+        assert!(err.contains("F32"), "error should name the unexpected dtype, got: {err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn validate_rejects_wrong_shape() {
+        let dir = std::env::temp_dir().join("quern_test_mxfp4_wrong_shape");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (blocks, scales) = tiny_valid_pair();
+        // Declared shape says 2 experts, but validate is asked to check
+        // against num_experts=1 -- a real-world case of a checkpoint
+        // whose header doesn't match the config.json num_local_experts
+        // the loader expected.
+        let mut blocks2 = blocks.clone();
+        blocks2.extend_from_slice(&blocks);
+        write_u8_safetensors(&dir.join("model.safetensors"), &[("w_blocks", &[2, 1, 1, BLOCK_BYTES], &blocks2), ("w_scales", &[1, 1, 1], &scales)]);
+        let weights = ModelWeights::load_dir(dir.to_str().unwrap(), u64::MAX, false).unwrap();
+
+        let err = Mxfp4ExpertTensor::validate(&weights, "w_blocks", "w_scales", 1, 1, BLOCK_SIZE).unwrap_err();
+        assert!(err.contains("shape"), "error should mention the shape mismatch, got: {err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn validate_rejects_missing_scales_tensor() {
+        let dir = std::env::temp_dir().join("quern_test_mxfp4_missing_scales");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (blocks, _scales) = tiny_valid_pair();
+        write_u8_safetensors(&dir.join("model.safetensors"), &[("w_blocks", &[1, 1, 1, BLOCK_BYTES], &blocks)]);
+        let weights = ModelWeights::load_dir(dir.to_str().unwrap(), u64::MAX, false).unwrap();
+
+        let err = Mxfp4ExpertTensor::validate(&weights, "w_blocks", "w_scales", 1, 1, BLOCK_SIZE).unwrap_err();
+        assert!(err.contains("w_scales"), "error should name the missing tensor, got: {err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn validate_rejects_a_byte_length_that_does_not_match_the_declared_shape() {
+        let dir = std::env::temp_dir().join("quern_test_mxfp4_byte_mismatch");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut blocks, scales) = tiny_valid_pair();
+        blocks.push(0u8); // one extra byte the declared shape doesn't account for
+        // Write the header's declared shape as if it still matched the
+        // *intended* (pre-corruption) length, but the actual data
+        // segment is now longer -- a lying/corrupted header, which the
+        // byte-length check (not just the shape check) must catch.
+        let shape_str = format!("1,1,1,{BLOCK_BYTES}");
+        let header = format!(
+            r#"{{"w_blocks":{{"dtype":"U8","shape":[{shape_str}],"data_offsets":[0,{}]}},"w_scales":{{"dtype":"U8","shape":[1,1,1],"data_offsets":[{},{}]}}}}"#,
+            blocks.len(),
+            blocks.len(),
+            blocks.len() + scales.len()
+        );
+        let mut data = blocks.clone();
+        data.extend_from_slice(&scales);
+        let header_bytes = header.as_bytes();
+        let mut file = std::fs::File::create(dir.join("model.safetensors")).unwrap();
+        file.write_all(&(header_bytes.len() as u64).to_le_bytes()).unwrap();
+        file.write_all(header_bytes).unwrap();
+        file.write_all(&data).unwrap();
+        drop(file);
+        let weights = ModelWeights::load_dir(dir.to_str().unwrap(), u64::MAX, false).unwrap();
+
+        let err = Mxfp4ExpertTensor::validate(&weights, "w_blocks", "w_scales", 1, 1, BLOCK_SIZE).unwrap_err();
+        assert!(err.contains("byte"), "error should mention the byte-length mismatch, got: {err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `blocks` and `scales` in two *different* shard files (see
+    /// `Mxfp4ExpertTensor::validate`'s own doc comment on why this
+    /// case matters: nothing in the safetensors/HF sharding convention
+    /// guarantees a `_blocks`/`_scales` pair lands in the same shard).
+    #[test]
+    fn validate_and_decode_expert_work_across_two_different_shards() {
+        let dir = std::env::temp_dir().join("quern_test_mxfp4_cross_shard");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (blocks, scales) = tiny_valid_pair();
+        write_u8_safetensors(&dir.join("shard0.safetensors"), &[("w_blocks", &[1, 1, 1, BLOCK_BYTES], &blocks)]);
+        write_u8_safetensors(&dir.join("shard1.safetensors"), &[("w_scales", &[1, 1, 1], &scales)]);
+        let index = r#"{"metadata":{"total_size":0},"weight_map":{"w_blocks":"shard0.safetensors","w_scales":"shard1.safetensors"}}"#;
+        std::fs::write(dir.join("model.safetensors.index.json"), index).unwrap();
+        let weights = ModelWeights::load_dir(dir.to_str().unwrap(), u64::MAX, false).unwrap();
+
+        let mx = Mxfp4ExpertTensor::validate(&weights, "w_blocks", "w_scales", 1, 1, BLOCK_SIZE).expect("cross-shard pair must still validate");
+        let decoded = mx.decode_expert(&weights, 0).unwrap();
+        assert_eq!(decoded, vec![0.0; BLOCK_SIZE]); // all-zero blocks, scale_byte=127 -> all 0.0
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn decode_expert_rejects_an_out_of_range_expert_index() {
+        let dir = std::env::temp_dir().join("quern_test_mxfp4_oob_expert");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (blocks, scales) = tiny_valid_pair();
+        write_u8_safetensors(&dir.join("model.safetensors"), &[("w_blocks", &[1, 1, 1, BLOCK_BYTES], &blocks), ("w_scales", &[1, 1, 1], &scales)]);
+        let weights = ModelWeights::load_dir(dir.to_str().unwrap(), u64::MAX, false).unwrap();
+        let mx = Mxfp4ExpertTensor::validate(&weights, "w_blocks", "w_scales", 1, 1, BLOCK_SIZE).unwrap();
+
+        let err = mx.decode_expert(&weights, 1).unwrap_err(); // only expert 0 exists
+        assert!(err.contains("fuori range"), "error should say the expert index is out of range, got: {err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn fp4_values_cover_every_4_bit_pattern_with_no_duplicates_except_signed_zero() {

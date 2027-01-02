@@ -108,6 +108,7 @@ use crate::gpu;
 use crate::hw;
 use crate::json;
 use crate::ops::{add_bias, add_in_place, moe_dispatch_grouped_by_expert, moe_topk, RopeScaling, YarnRopeScaling};
+use crate::weights::mxfp4::Mxfp4ExpertTensor;
 use crate::weights::safetensors::{ModelWeights, TensorView};
 use rayon::prelude::*;
 use std::fs;
@@ -164,6 +165,45 @@ struct Layer {
     gate_up_b: String,
     down_w: String,
     down_b: String,
+    /// `Some` when this layer's checkpoint stores `gate_up_w`/`down_w`
+    /// MXFP4-packed (`<name>_blocks`/`<name>_scales`, issue #134 point
+    /// 3 -- see `weights::mxfp4`'s own module doc comment) rather than
+    /// as a plain BF16/F32 tensor under that exact name. `None` for
+    /// every checkpoint this project has ever actually loaded before
+    /// this field existed (the BF16 mirror): `tensor_row`/
+    /// `tensor_bf16_bits_row` behave exactly as before whenever both of
+    /// these stay `None`, which is the only case any existing test
+    /// exercises.
+    gate_up_mxfp4: Option<Mxfp4ExpertTensor>,
+    down_mxfp4: Option<Mxfp4ExpertTensor>,
+}
+
+/// Detects whether `name` is stored as MXFP4-packed `<name>_blocks`/
+/// `<name>_scales` instead of the plain tensor `GptOssModel::load`'s
+/// usual `get_f32_row` validation (right after the layer-building loop
+/// this is called from) expects. `Ok(None)` whenever the plain tensor
+/// is present (every checkpoint this project has ever actually loaded
+/// before this function existed, i.e. the BF16 mirror) *or* when
+/// neither form exists at all (that case is left to the validation
+/// loop's own `get_f32_row(name, ...)` call to report as "missing",
+/// exactly as it always has -- this function only ever turns a
+/// genuinely-missing tensor into `Ok(None)`, never swallows it as a
+/// false negative for the MXFP4 case). `Err` only for a checkpoint
+/// whose `_blocks`/`_scales` exist but don't pass
+/// [`Mxfp4ExpertTensor::validate`]'s own dtype/shape/byte-length
+/// checks -- failing loudly here, at load time, instead of reading as
+/// "must be the plain-tensor case" and panicking much later inside
+/// `forward`.
+fn resolve_mxfp4_expert_tensor(tensors: &ModelWeights, name: &str, num_experts: usize, out_features: usize, in_features: usize) -> Result<Option<Mxfp4ExpertTensor>, String> {
+    if tensors.tensor_info(name).is_ok() {
+        return Ok(None);
+    }
+    let blocks_name = format!("{name}_blocks");
+    if tensors.tensor_info(&blocks_name).is_err() {
+        return Ok(None);
+    }
+    let scales_name = format!("{name}_scales");
+    Mxfp4ExpertTensor::validate(tensors, &blocks_name, &scales_name, num_experts, out_features, in_features).map(Some)
 }
 
 pub struct GptOssModel {
@@ -684,6 +724,16 @@ impl GptOssModel {
                 Some("full_attention") => None,
                 other => return Err(format!("config.json: layer_types[{l}] = {other:?}, atteso 'sliding_attention' o 'full_attention'")),
             };
+            let gate_up_w = format!("{p}mlp.experts.gate_up_proj");
+            let down_w = format!("{p}mlp.experts.down_proj");
+            // MXFP4 detection (issue #134 point 3): `out_features`/
+            // `in_features` here match this struct's own "un-
+            // transposed [in,out]" convention documented on this
+            // module's own doc comment -- `gate_up_w` is
+            // `[num_experts, d, 2*ff]` (in=d, out=2*ff), `down_w` is
+            // `[num_experts, ff, d]` (in=ff, out=d).
+            let gate_up_mxfp4 = resolve_mxfp4_expert_tensor(&tensors, &gate_up_w, num_local_experts, 2 * ff, d)?;
+            let down_mxfp4 = resolve_mxfp4_expert_tensor(&tensors, &down_w, num_local_experts, d, ff)?;
             layers.push(Layer {
                 ln1_w: format!("{p}input_layernorm.weight"),
                 q_w: format!("{p}self_attn.q_proj.weight"),
@@ -699,10 +749,12 @@ impl GptOssModel {
                 ln2_w: format!("{p}post_attention_layernorm.weight"),
                 router_w: format!("{p}mlp.router.weight"),
                 router_b: format!("{p}mlp.router.bias"),
-                gate_up_w: format!("{p}mlp.experts.gate_up_proj"),
+                gate_up_w,
                 gate_up_b: format!("{p}mlp.experts.gate_up_proj_bias"),
-                down_w: format!("{p}mlp.experts.down_proj"),
+                down_w,
                 down_b: format!("{p}mlp.experts.down_proj_bias"),
+                gate_up_mxfp4,
+                down_mxfp4,
             });
         }
 
@@ -711,7 +763,17 @@ impl GptOssModel {
         // `gate_up_w`/`down_w`/their biases are validated via
         // `get_f32_row` (one expert's own row window), never
         // `get_f32_view` (the whole fused, all-experts tensor) -- see
-        // this struct's own doc comment for why.
+        // this struct's own doc comment for why. `gate_up_w`/`down_w`
+        // themselves are skipped here when `gate_up_mxfp4`/
+        // `down_mxfp4` is `Some`: `resolve_mxfp4_expert_tensor` above
+        // already validated that pair (dtype/shape/byte-length) via
+        // `Mxfp4ExpertTensor::validate`, and the plain tensor this
+        // `get_f32_row` call would look for genuinely doesn't exist on
+        // an MXFP4 checkpoint. Biases stay unconditional: the real
+        // checkpoint's own `gate_up_proj_bias`/`down_proj_bias` are
+        // plain BF16 even when the weight itself is MXFP4-packed
+        // (confirmed directly from its safetensors header, see
+        // `weights::mxfp4`'s module doc comment).
         for name in ["model.embed_tokens.weight", "model.norm.weight", "lm_head.weight"] {
             tensors.get_f32_view(name)?;
         }
@@ -720,9 +782,13 @@ impl GptOssModel {
             {
                 tensors.get_f32_view(name)?;
             }
-            tensors.get_f32_row(&layer.gate_up_w, 0, d * 2 * ff)?;
+            if layer.gate_up_mxfp4.is_none() {
+                tensors.get_f32_row(&layer.gate_up_w, 0, d * 2 * ff)?;
+            }
             tensors.get_f32_row(&layer.gate_up_b, 0, 2 * ff)?;
-            tensors.get_f32_row(&layer.down_w, 0, ff * d)?;
+            if layer.down_mxfp4.is_none() {
+                tensors.get_f32_row(&layer.down_w, 0, ff * d)?;
+            }
             tensors.get_f32_row(&layer.down_b, 0, d)?;
         }
 
@@ -784,6 +850,44 @@ impl GptOssModel {
     /// directly -- only a row within the whole-experts tensor).
     fn tensor_bf16_bits_row(&self, name: &str, row: usize, row_len: usize) -> Option<std::borrow::Cow<'_, [u16]>> {
         self.tensors.get_bf16_bits_row(name, row, row_len).unwrap_or_else(|e| panic!("riga {row} di '{name}' risolta a load() ma non a forward(): {e}"))
+    }
+
+    /// Like [`GptOssModel::tensor_row`], but for the two tensors
+    /// (`gate_up_w`/`down_w`) that may be MXFP4-packed (issue #134
+    /// point 3) instead of a plain BF16/F32 tensor under `name` --
+    /// falls back to [`Mxfp4ExpertTensor::decode_expert`] when `name`
+    /// isn't found at all *and* `mxfp4` is `Some` (this layer's own
+    /// `gate_up_mxfp4`/`down_mxfp4`, `None` for every checkpoint
+    /// without this path, unchanged behavior then). `expert_idx` here
+    /// is both `tensor_row`'s own `row` argument (plain-tensor case)
+    /// and `decode_expert`'s own `expert_idx` (packed case) -- the
+    /// project's per-expert row convention for this fused tensor and
+    /// MXFP4's own per-expert decode are both "this one expert's
+    /// entire flattened `[in_features, out_features]` slice", nothing
+    /// further to reconcile between the two.
+    fn expert_tensor_row(&self, name: &str, mxfp4: &Option<Mxfp4ExpertTensor>, expert_idx: usize, row_len: usize) -> TensorView<'_> {
+        match self.tensors.get_f32_row(name, expert_idx, row_len) {
+            Ok(v) => v,
+            Err(e) => match mxfp4 {
+                Some(mx) => TensorView::Owned(mx.decode_expert(&self.tensors, expert_idx).unwrap_or_else(|e2| panic!("decodifica MXFP4 di '{name}' esperto {expert_idx}: {e2}"))),
+                None => panic!("riga {expert_idx} di '{name}' risolta a load() ma non a forward(): {e}"),
+            },
+        }
+    }
+
+    /// Like [`GptOssModel::tensor_bf16_bits_row`], but for
+    /// `gate_up_w`/`down_w`: returns `None` immediately, without
+    /// attempting the plain-BF16 lookup at all, whenever `mxfp4` is
+    /// `Some` -- an MXFP4-packed tensor has no BF16 bits on disk under
+    /// `name` (`get_bf16_bits_row` would otherwise panic on "tensore
+    /// mancante" instead of returning the `None` every caller already
+    /// reads as "fall back to the f32 path", which is the correct
+    /// outcome here, not an error).
+    fn expert_tensor_bf16_bits_row(&self, name: &str, mxfp4: &Option<Mxfp4ExpertTensor>, expert_idx: usize, row_len: usize) -> Option<std::borrow::Cow<'_, [u16]>> {
+        if mxfp4.is_some() {
+            return None;
+        }
+        self.tensor_bf16_bits_row(name, expert_idx, row_len)
     }
 
     /// `name`'s raw int8 data and per-row scales, or `None` if this model
@@ -861,7 +965,7 @@ impl GptOssModel {
             use std::sync::atomic::Ordering::Relaxed;
             let t0 = Instant::now();
             let (minflt0, majflt0) = thread_page_faults();
-            let gate_up_bits = self.tensor_bf16_bits_row(&layer.gate_up_w, expert_idx, d * 2 * ff);
+            let gate_up_bits = self.expert_tensor_bf16_bits_row(&layer.gate_up_w, &layer.gate_up_mxfp4, expert_idx, d * 2 * ff);
             let (minflt1, majflt1) = thread_page_faults();
             self.cpu_moe_decode_ns.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
             self.cpu_moe_decode_minflt.fetch_add(minflt1.saturating_sub(minflt0), Relaxed);
@@ -869,14 +973,14 @@ impl GptOssModel {
             let t1 = Instant::now();
             let mut gate_up = match &gate_up_bits {
                 Some(bits) => crate::ops::matmul_bf16_native(gathered, bits, rows, d, 2 * ff),
-                None => crate::ops::matmul(gathered, &self.tensor_row(&layer.gate_up_w, expert_idx, d * 2 * ff), rows, d, 2 * ff),
+                None => crate::ops::matmul(gathered, &self.expert_tensor_row(&layer.gate_up_w, &layer.gate_up_mxfp4, expert_idx, d * 2 * ff), rows, d, 2 * ff),
             };
             self.cpu_moe_matmul_ns.fetch_add(t1.elapsed().as_nanos() as u64, Relaxed);
             add_bias(&mut gate_up, &self.tensor_row(&layer.gate_up_b, expert_idx, 2 * ff), rows, 2 * ff);
             let fused = Self::clamped_swiglu(&gate_up, rows, ff, self.cfg.swiglu_limit, self.cfg.swiglu_alpha);
             let t2 = Instant::now();
             let (minflt2, majflt2) = thread_page_faults();
-            let down_bits = self.tensor_bf16_bits_row(&layer.down_w, expert_idx, ff * d);
+            let down_bits = self.expert_tensor_bf16_bits_row(&layer.down_w, &layer.down_mxfp4, expert_idx, ff * d);
             let (minflt3, majflt3) = thread_page_faults();
             self.cpu_moe_decode_ns.fetch_add(t2.elapsed().as_nanos() as u64, Relaxed);
             self.cpu_moe_decode_minflt.fetch_add(minflt3.saturating_sub(minflt2), Relaxed);
@@ -884,7 +988,7 @@ impl GptOssModel {
             let t3 = Instant::now();
             let mut down = match &down_bits {
                 Some(bits) => crate::ops::matmul_bf16_native(&fused, bits, rows, ff, d),
-                None => crate::ops::matmul(&fused, &self.tensor_row(&layer.down_w, expert_idx, ff * d), rows, ff, d),
+                None => crate::ops::matmul(&fused, &self.expert_tensor_row(&layer.down_w, &layer.down_mxfp4, expert_idx, ff * d), rows, ff, d),
             };
             self.cpu_moe_matmul_ns.fetch_add(t3.elapsed().as_nanos() as u64, Relaxed);
             add_bias(&mut down, &self.tensor_row(&layer.down_b, expert_idx, d), rows, d);
@@ -918,8 +1022,8 @@ impl GptOssModel {
         }
         let gu_keys = [key_gu.as_str()];
         let gu_int8 = [Box::new(|| None::<(&'s [i8], &'s [f32])>) as Box<dyn Fn() -> Option<(&'s [i8], &'s [f32])> + 's>];
-        let gu_bf16 = [Box::new(move || self.tensor_bf16_bits_row(&layer.gate_up_w, expert_idx, d * 2 * ff)) as Box<dyn Fn() -> Option<std::borrow::Cow<'s, [u16]>> + 's>];
-        let gu_f32 = [Box::new(move || self.tensor_row(&layer.gate_up_w, expert_idx, d * 2 * ff).to_vec()) as Box<dyn Fn() -> Vec<f32> + 's>];
+        let gu_bf16 = [Box::new(move || self.expert_tensor_bf16_bits_row(&layer.gate_up_w, &layer.gate_up_mxfp4, expert_idx, d * 2 * ff)) as Box<dyn Fn() -> Option<std::borrow::Cow<'s, [u16]>> + 's>];
+        let gu_f32 = [Box::new(move || self.expert_tensor_row(&layer.gate_up_w, &layer.gate_up_mxfp4, expert_idx, d * 2 * ff).to_vec()) as Box<dyn Fn() -> Vec<f32> + 's>];
         // Issue #134's direct-BF16 GEMM path (opt-in, see
         // `bf16_native_gemm`'s own doc comment): same A/B arrangement as
         // `moe_single_token_batched_gpu`'s own two call sites, just a
@@ -933,7 +1037,7 @@ impl GptOssModel {
         };
         let mut gate_up = match gate_up_batched {
             Some(mut v) => v.remove(0),
-            None => crate::ops::matmul(gathered, &self.tensor_row(&layer.gate_up_w, expert_idx, d * 2 * ff), rows, d, 2 * ff),
+            None => crate::ops::matmul(gathered, &self.expert_tensor_row(&layer.gate_up_w, &layer.gate_up_mxfp4, expert_idx, d * 2 * ff), rows, d, 2 * ff),
         };
         add_bias(&mut gate_up, &self.tensor_row(&layer.gate_up_b, expert_idx, 2 * ff), rows, 2 * ff);
 
@@ -945,8 +1049,8 @@ impl GptOssModel {
         }
         let down_keys = [key_down.as_str()];
         let down_int8 = [Box::new(|| None::<(&'s [i8], &'s [f32])>) as Box<dyn Fn() -> Option<(&'s [i8], &'s [f32])> + 's>];
-        let down_bf16 = [Box::new(move || self.tensor_bf16_bits_row(&layer.down_w, expert_idx, ff * d)) as Box<dyn Fn() -> Option<std::borrow::Cow<'s, [u16]>> + 's>];
-        let down_f32 = [Box::new(move || self.tensor_row(&layer.down_w, expert_idx, ff * d).to_vec()) as Box<dyn Fn() -> Vec<f32> + 's>];
+        let down_bf16 = [Box::new(move || self.expert_tensor_bf16_bits_row(&layer.down_w, &layer.down_mxfp4, expert_idx, ff * d)) as Box<dyn Fn() -> Option<std::borrow::Cow<'s, [u16]>> + 's>];
+        let down_f32 = [Box::new(move || self.expert_tensor_row(&layer.down_w, &layer.down_mxfp4, expert_idx, ff * d).to_vec()) as Box<dyn Fn() -> Vec<f32> + 's>];
         // Same opt-in direct-BF16 path as the gate_up block above.
         let down_batched = if self.bf16_native_gemm {
             self.matmul
@@ -957,7 +1061,7 @@ impl GptOssModel {
         };
         let mut down = match down_batched {
             Some(mut v) => v.remove(0),
-            None => crate::ops::matmul(&fused, &self.tensor_row(&layer.down_w, expert_idx, ff * d), rows, ff, d),
+            None => crate::ops::matmul(&fused, &self.expert_tensor_row(&layer.down_w, &layer.down_mxfp4, expert_idx, ff * d), rows, ff, d),
         };
         add_bias(&mut down, &self.tensor_row(&layer.down_b, expert_idx, d), rows, d);
         down
@@ -1043,9 +1147,9 @@ impl GptOssModel {
         let gu_int8: Vec<Int8Closure<'s>> = picks.iter().map(|_| Box::new(|| None) as Int8Closure<'s>).collect();
         let gu_bf16: Vec<Bf16Closure<'s>> = picks
             .iter()
-            .map(|&(e, _)| Box::new(move || self.tensor_bf16_bits_row(&layer.gate_up_w, e, d * 2 * ff)) as Bf16Closure<'s>)
+            .map(|&(e, _)| Box::new(move || self.expert_tensor_bf16_bits_row(&layer.gate_up_w, &layer.gate_up_mxfp4, e, d * 2 * ff)) as Bf16Closure<'s>)
             .collect();
-        let gu_f32: Vec<F32Closure<'s>> = picks.iter().map(|&(e, _)| Box::new(move || self.tensor_row(&layer.gate_up_w, e, d * 2 * ff).to_vec()) as F32Closure<'s>).collect();
+        let gu_f32: Vec<F32Closure<'s>> = picks.iter().map(|&(e, _)| Box::new(move || self.expert_tensor_row(&layer.gate_up_w, &layer.gate_up_mxfp4, e, d * 2 * ff).to_vec()) as F32Closure<'s>).collect();
         // `is_gpu_active()` guard (issue #134 bug fix, found via a real
         // CPU-mode profiling run reporting a nonsense 415-cold/1409-
         // eviction classification): this whole method runs on *every*
@@ -1101,9 +1205,9 @@ impl GptOssModel {
         let down_int8: Vec<Int8Closure<'s>> = picks.iter().map(|_| Box::new(|| None) as Int8Closure<'s>).collect();
         let down_bf16: Vec<Bf16Closure<'s>> = picks
             .iter()
-            .map(|&(e, _)| Box::new(move || self.tensor_bf16_bits_row(&layer.down_w, e, ff * d)) as Bf16Closure<'s>)
+            .map(|&(e, _)| Box::new(move || self.expert_tensor_bf16_bits_row(&layer.down_w, &layer.down_mxfp4, e, ff * d)) as Bf16Closure<'s>)
             .collect();
-        let down_f32: Vec<F32Closure<'s>> = picks.iter().map(|&(e, _)| Box::new(move || self.tensor_row(&layer.down_w, e, ff * d).to_vec()) as F32Closure<'s>).collect();
+        let down_f32: Vec<F32Closure<'s>> = picks.iter().map(|&(e, _)| Box::new(move || self.expert_tensor_row(&layer.down_w, &layer.down_mxfp4, e, ff * d).to_vec()) as F32Closure<'s>).collect();
         // Same `is_gpu_active()` guard as the gate_up block above.
         if self.matmul.is_gpu_active() {
             if let Some(diag) = &self.moe_key_diag {

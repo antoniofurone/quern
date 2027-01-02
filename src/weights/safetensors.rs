@@ -201,6 +201,31 @@ impl SafeTensors {
         Self::decode_bytes(slice, &e.dtype, name)
     }
 
+    /// Returns `name`'s on-disk dtype string and shape, without
+    /// decoding anything -- for a caller that needs to validate a
+    /// tensor's metadata before deciding how to interpret its raw
+    /// bytes (e.g. `weights::mxfp4`'s packed `U8` `blocks`/`scales`,
+    /// a format this reader never decodes itself), which
+    /// `get_f32_view`/`get_bf16_bits` don't expose on their own since
+    /// they only ever hand back already-decoded `f32`/`u16` values.
+    pub fn tensor_info(&self, name: &str) -> Result<(&str, &[usize]), String> {
+        let e = self.entries.get(name).ok_or_else(|| format!("tensore mancante: {name}"))?;
+        Ok((&e.dtype, &e.shape))
+    }
+
+    /// Returns `name`'s raw bytes exactly as stored on disk, whatever
+    /// its dtype -- zero-copy, same backing `get_f32_view` reads from.
+    /// For a format this reader doesn't decode itself; a caller checks
+    /// `tensor_info`'s dtype/shape first (this method doesn't, on its
+    /// own, say anything about what the bytes mean).
+    pub fn get_raw_bytes(&self, name: &str) -> Result<&[u8], String> {
+        let e = self.entries.get(name).ok_or_else(|| format!("tensore mancante: {name}"))?;
+        let (start, end) = e.offset;
+        let abs_start = self.data_start + start;
+        let abs_end = self.data_start + end;
+        self.backing.bytes().get(abs_start..abs_end).ok_or_else(|| format!("offset fuori range per '{name}'"))
+    }
+
     /// Returns just one row's own `row_len` f32 values out of tensor
     /// `name` (row `row`, 0-indexed over the tensor's first dimension),
     /// without decoding or caching the rest of the tensor at all (issue
@@ -772,6 +797,41 @@ impl ModelWeights {
             }
             ModelWeights::Cached { inner, .. } => inner.get_bf16_bits_row(name, row, row_len),
             ModelWeights::Quantized { .. } => Ok(None),
+        }
+    }
+
+    /// Returns `name`'s on-disk dtype and shape (see
+    /// `SafeTensors::tensor_info`'s own doc comment for why). `Cached`
+    /// delegates straight to `inner`: this is pure metadata, nothing
+    /// to decode or cache. `Quantized` errors rather than guessing --
+    /// `quantize` replaces every rank->=2 tensor's bytes entirely (see
+    /// its own doc comment), so there's no original dtype/shape left
+    /// to report once a `ModelWeights` has reached that variant.
+    pub fn tensor_info(&self, name: &str) -> Result<(&str, &[usize]), String> {
+        match self {
+            ModelWeights::Single(st) => st.tensor_info(name),
+            ModelWeights::Sharded { shards, tensor_shard } => {
+                let &i = tensor_shard.get(name).ok_or_else(|| format!("tensore mancante: {name}"))?;
+                shards[i].tensor_info(name)
+            }
+            ModelWeights::Cached { inner, .. } => inner.tensor_info(name),
+            ModelWeights::Quantized { .. } => Err(format!("tensor_info: '{name}' non disponibile su pesi quantizzati (--quantize sostituisce i byte originali)")),
+        }
+    }
+
+    /// Returns `name`'s raw bytes exactly as stored on disk (see
+    /// `SafeTensors::get_raw_bytes`'s own doc comment). Same `Cached`/
+    /// `Quantized` reasoning as [`ModelWeights::tensor_info`] just
+    /// above.
+    pub fn get_raw_bytes(&self, name: &str) -> Result<&[u8], String> {
+        match self {
+            ModelWeights::Single(st) => st.get_raw_bytes(name),
+            ModelWeights::Sharded { shards, tensor_shard } => {
+                let &i = tensor_shard.get(name).ok_or_else(|| format!("tensore mancante: {name}"))?;
+                shards[i].get_raw_bytes(name)
+            }
+            ModelWeights::Cached { inner, .. } => inner.get_raw_bytes(name),
+            ModelWeights::Quantized { .. } => Err(format!("get_raw_bytes: '{name}' non disponibile su pesi quantizzati (--quantize sostituisce i byte originali)")),
         }
     }
 
