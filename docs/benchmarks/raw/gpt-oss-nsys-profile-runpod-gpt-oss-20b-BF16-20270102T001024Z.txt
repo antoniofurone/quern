@@ -1,0 +1,93 @@
+== 2027-01-02T00:10:44Z ==
+== Nsight Systems profile: unsloth/gpt-oss-20b-BF16 @ branch issue-134-gpt-oss-20b, max_tokens=40 ==
+== nvidia-smi ==
+Sat Jan  2 00:10:44 2027       
++-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 595.112.07             Driver Version: 595.112.07     CUDA Version: 13.2     |
++-----------------------------------------+------------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|                                         |                        |               MIG M. |
+|=========================================+========================+======================|
+|   0  NVIDIA H100 80GB HBM3          On  |   00000000:BA:00.0 Off |                    0 |
+| N/A   29C    P0             72W /  700W |       0MiB /  81559MiB |      0%      Default |
+|                                         |                        |             Disabled |
++-----------------------------------------+------------------------+----------------------+
+
++-----------------------------------------------------------------------------------------+
+| Processes:                                                                              |
+|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |
+|        ID   ID                                                               Usage      |
+|=========================================================================================|
+|  No running processes found                                                             |
++-----------------------------------------------------------------------------------------+
+== free -h ==
+               total        used        free      shared  buff/cache   available
+Mem:           2.0Ti        90Gi       696Gi       420Mi       1.2Ti       1.9Ti
+Swap:             0B          0B          0B
+== Checking for cuBLAS runtime (matches quern's pinned cuda-12000 feature) ==
+libcublas.so already present -- skipping install
+== Installing Nsight Systems CLI ==
+Installing nsight-systems-2026.5.2
+Using nsys at: /usr/local/bin/nsys
+NVIDIA Nsight Systems version 2026.5.2.448-265239295993v0
+== Installing Rust (rustup, stable) ==
+rustc 1.101.0 (4fe83d837 2026-12-22)
+== Cloning quern @ issue-134-gpt-oss-20b ==
+c3d055efd992f62cbcf309373e1d14f88fe8b7ea
+== cargo build --release --features gpu ==
+   Compiling minijinja v3.1.0
+   Compiling httpdate v1.0.4
+   Compiling bit-set v0.8.0
+   Compiling tracing-log v0.2.0
+   Compiling tiny_http v0.12.0
+   Compiling aho-corasick v1.1.5
+   Compiling syn v3.0.10
+   Compiling memmap2 v0.9.12
+   Compiling sysinfo v0.40.5
+   Compiling rayon v1.12.0
+   Compiling regex-automata v0.4.19
+   Compiling tracing-serde v0.2.1
+   Compiling tracing-attributes v0.1.32
+   Compiling minijinja-contrib v3.1.0
+   Compiling tracing v0.1.45
+   Compiling matchers v0.2.0
+   Compiling fancy-regex v0.22.0
+   Compiling tracing-subscriber v0.3.24
+   Compiling quern v0.1.1 (/root/quern)
+    Finished `release` profile [optimized] target(s) in 9.88s
+== Downloading unsloth/gpt-oss-20b-BF16 (sharded, ~38GB) ==
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/config.json -> /root/models/gpt-oss-20b-BF16/config.json
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/tokenizer.json -> /root/models/gpt-oss-20b-BF16/tokenizer.json
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/tokenizer_config.json -> /root/models/gpt-oss-20b-BF16/tokenizer_config.json
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/chat_template.jinja -> /root/models/gpt-oss-20b-BF16/chat_template.jinja
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model.safetensors.index.json -> /root/models/gpt-oss-20b-BF16/model.safetensors.index.json
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00001-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00001-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00002-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00002-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00003-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00003-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00004-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00004-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00005-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00005-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00006-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00006-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00007-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00007-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00008-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00008-of-00009.safetensors
+scarico https://huggingface.co/unsloth/gpt-oss-20b-BF16/resolve/main/model-00009-of-00009.safetensors -> /root/models/gpt-oss-20b-BF16/model-00009-of-00009.safetensors
+fatto: modello pronto in /root/models/gpt-oss-20b-BF16
+== Profiling under nsys (40 tokens, --gpu, --trace=cuda) ==
+== Generated text ==
+Collecting data...
+Generating '/tmp/nsys-root/nsys-report-4e84.qdstrm'
+[1/1] [0%                          ] quern-gpt-oss-nsys.nsys-rep[1/1] [0%                          ] quern-gpt-oss-nsys.nsys-rep[1/1] [1%                          ] quern-gpt-oss-nsys.nsys-rep[1/1] [2%                          ] quern-gpt-oss-nsys.nsys-rep[1/1] [5%                          ] quern-gpt-oss-nsys.nsys-rep[1/1] [6%                          ] quern-gpt-oss-nsys.nsys-rep[1/1] [7%                          ] quern-gpt-oss-nsys.nsys-rep[1/1] [8%                          ] quern-gpt-oss-nsys.nsys-rep[1/1] [9%                          ] quern-gpt-oss-nsys.nsys-rep[1/1] [10%                         ] quern-gpt-oss-nsys.nsys-rep[1/1] [11%                         ] quern-gpt-oss-nsys.nsys-rep[1/1] [12%                         ] quern-gpt-oss-nsys.nsys-rep[1/1] [13%                         ] quern-gpt-oss-nsys.nsys-rep[1/1] [14%                         ] quern-gpt-oss-nsys.nsys-rep[1/1] [=15%                        ] quern-gpt-oss-nsys.nsys-rep[1/1] [=16%                        ] quern-gpt-oss-nsys.nsys-rep[1/1] [=17%                        ] quern-gpt-oss-nsys.nsys-rep[1/1] [==18%                       ] quern-gpt-oss-nsys.nsys-rep[1/1] [==19%                       ] quern-gpt-oss-nsys.nsys-rep[1/1] [==20%                       ] quern-gpt-oss-nsys.nsys-rep[1/1] [=======================93%  ] quern-gpt-oss-nsys.nsys-rep[1/1] [=======================96%  ] quern-gpt-oss-nsys.nsys-rep[1/1] [========================98% ] quern-gpt-oss-nsys.nsys-rep[1/1] [========================100%] quern-gpt-oss-nsys.nsys-rep[1/1] [========================100%] quern-gpt-oss-nsys.nsys-rep
+Generated:
+	/root/quern-gpt-oss-nsys.nsys-rep
+== nsys stats: CUDA API summary (cudaMalloc/cudaFree/cudaMemcpyAsync/cudaLaunchKernel/... call counts + total/avg time) ==
+Generating SQLite file /root/quern-gpt-oss-nsys.sqlite from /root/quern-gpt-oss-nsys.nsys-rep
+Processing [/root/quern-gpt-oss-nsys.sqlite] with [/opt/nvidia/nsight-systems/2026.5.2/target-linux-x64/reports/cuda_api_sum.py] to [/root/quern-gpt-oss-nsys-stats_cuda_api_sum.txt]... PROCESSED
+
+== nsys stats: GPU kernel summary (real device-side execution time per kernel, incl. cuBLAS sgemm + our own bf16/int8 widen kernels) ==
+
+WARNING: Existing SQLite export found: /root/quern-gpt-oss-nsys.sqlite
+         File is older than input file: /root/quern-gpt-oss-nsys.nsys-rep
+         Use --force-export=true to update export file.
+
+usage: nsys stats [<args>] <input-file>
+Try 'nsys stats --help' for more information.
