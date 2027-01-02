@@ -164,7 +164,15 @@ if "gpu_upload_ns" in decode[-1] and "gpu_upload_ns" in prefill:
     dtoh_ns = decode[-1]["gpu_dtoh_ns"] - steady_prev["gpu_dtoh_ns"]
     convert_ns = decode[-1].get("gpu_convert_ns", 0) - steady_prev.get("gpu_convert_ns", 0)
     prep_ns = decode[-1].get("gpu_prep_ns", 0) - steady_prev.get("gpu_prep_ns", 0)
-    total_ns = upload_ns + gemm_ns + dtoh_ns + convert_ns + prep_ns
+    # Issue #134's direct-BF16 GEMM path (QUERN_GPT_OSS_BF16_NATIVE_GEMM):
+    # host-side f32->bf16 narrowing of the activation, the one cost that
+    # path pays that the widen-based path above never does -- it skips
+    # `convert_ns` (no device-side widen kernel runs at all) but adds
+    # this instead. `.get(...)` with a 0 default: absent entirely on a
+    # run where that env var wasn't set, same posture as `convert_ns`/
+    # `prep_ns` on an older log that predates them.
+    narrow_ns = decode[-1].get("gpu_bf16_native_narrow_ns", 0) - steady_prev.get("gpu_bf16_native_narrow_ns", 0)
+    total_ns = upload_ns + gemm_ns + dtoh_ns + convert_ns + prep_ns + narrow_ns
     # IMPORTANT: this "share" is a share of these five *measured* timers
     # only, not of wall-clock `experts_ms` (or whichever category these
     # GPU calls happened inside) -- cuBLAS dispatches asynchronously, so
@@ -179,10 +187,10 @@ if "gpu_upload_ns" in decode[-1] and "gpu_upload_ns" in prefill:
     # above, not just against each other, to see the real uncovered
     # remainder if any.
     print("")
-    print(f"GPU time split over the {m} steady-state steps, as a share of these 5 measured timers only -- NOT of real wall-clock category time, see this script's own comment just above (upload_ns is cache-miss uploads only; gemm_ns is launch overhead, not kernel time; convert_ns is the BF16->F32 widen kernel; prep_ns is the caller's own bf16/int8 closure call on a miss, e.g. gpt-oss's CPU-side expert-weight transpose):")
-    print(f"  upload={upload_ns/1e6:.2f}ms  gemm={gemm_ns/1e6:.2f}ms  convert={convert_ns/1e6:.2f}ms  dtoh(includes device compute)={dtoh_ns/1e6:.2f}ms  prep={prep_ns/1e6:.2f}ms  (sum={total_ns/1e6:.2f}ms)")
+    print(f"GPU time split over the {m} steady-state steps, as a share of these 6 measured timers only -- NOT of real wall-clock category time, see this script's own comment just above (upload_ns is cache-miss uploads only; gemm_ns is launch overhead, not kernel time; convert_ns is the BF16->F32 widen kernel; prep_ns is the caller's own bf16/int8 closure call on a miss, e.g. gpt-oss's CPU-side expert-weight transpose; narrow_ns is the direct-BF16 path's own host-side f32->bf16 activation narrowing, 0 unless QUERN_GPT_OSS_BF16_NATIVE_GEMM was set):")
+    print(f"  upload={upload_ns/1e6:.2f}ms  gemm={gemm_ns/1e6:.2f}ms  convert={convert_ns/1e6:.2f}ms  dtoh(includes device compute)={dtoh_ns/1e6:.2f}ms  prep={prep_ns/1e6:.2f}ms  narrow={narrow_ns/1e6:.2f}ms  (sum={total_ns/1e6:.2f}ms)")
     if total_ns > 0:
-        print(f"  share of measured: upload={100*upload_ns/total_ns:.1f}%  gemm={100*gemm_ns/total_ns:.1f}%  convert={100*convert_ns/total_ns:.1f}%  dtoh={100*dtoh_ns/total_ns:.1f}%  prep={100*prep_ns/total_ns:.1f}%")
+        print(f"  share of measured: upload={100*upload_ns/total_ns:.1f}%  gemm={100*gemm_ns/total_ns:.1f}%  convert={100*convert_ns/total_ns:.1f}%  dtoh={100*dtoh_ns/total_ns:.1f}%  prep={100*prep_ns/total_ns:.1f}%  narrow={100*narrow_ns/total_ns:.1f}%")
 
 if "ram_decode_ns" in decode[-1] and "ram_decode_ns" in prefill:
     steady_prev = decode[warmup - 1] if warmup > 0 else prefill

@@ -35,6 +35,18 @@ MAX_TOKENS="${3:-20}"
 # plain 16GB GPU-less machines, making the CPU number matter just as
 # much as the GPU one -- not worth a second full pod lifecycle to get it.
 MODE="${4:-both}"
+# "0" (default): only the existing widen-based GPU path. "1": only
+# issue #134's direct-BF16 GEMM path (QUERN_GPT_OSS_BF16_NATIVE_GEMM,
+# see gpu.rs's own doc comment on `matmul_wt_batched_cached_bf16_native`
+# for why cuBLAS needs A/B narrowed to BF16 together, not just the
+# weight). "both": run the gpu mode twice, once each way, in the same
+# pod visit (one build + one ~38GB download serves both, rather than
+# two separate pod lifecycles) -- the rows=1 (decode) timing A/B this
+# path's own implementation instructions asked for. Ignored for the cpu
+# mode: that path never holds a `gpu::Matmul` at all, so the env var is
+# a no-op there, and running it twice would just waste time measuring
+# the same thing.
+BF16_NATIVE="${5:-0}"
 RESULT_FILE="$HOME/quern-gpt-oss-profile-result.txt"
 PROMPT="Tell me a short fact about the planet Mars."
 
@@ -110,45 +122,69 @@ case "$MODE" in
   cpu|gpu) MODES_TO_RUN=("$MODE") ;;
   *) echo "== RESULT_MARKER exit=2 (unknown mode '$MODE', expected cpu/gpu/both) ==" | tee -a "$RESULT_FILE"; exit 2 ;;
 esac
+GPU_VARIANTS=()
+case "$BF16_NATIVE" in
+  0|1) GPU_VARIANTS=("$BF16_NATIVE") ;;
+  both) GPU_VARIANTS=("0" "1") ;;
+  *) echo "== RESULT_MARKER exit=2 (unknown bf16-native '$BF16_NATIVE', expected 0/1/both) ==" | tee -a "$RESULT_FILE"; exit 2 ;;
+esac
 
 OVERALL_EXIT=0
 for RUN_MODE in "${MODES_TO_RUN[@]}"; do
   GPU_FLAG=""
+  VARIANTS=("0")
   if [[ "$RUN_MODE" == "gpu" ]]; then
     GPU_FLAG="--gpu"
+    VARIANTS=("${GPU_VARIANTS[@]}")
   fi
-  LOG_FILE="$HOME/quern-gpt-oss-profile-run-$RUN_MODE.log"
-  TIME_FILE="$HOME/quern-gpt-oss-profile-time-$RUN_MODE.log"
+  for VARIANT in "${VARIANTS[@]}"; do
+    SUFFIX="$RUN_MODE"
+    NATIVE_ENV=""
+    if [[ "$RUN_MODE" == "gpu" && "$VARIANT" == "1" ]]; then
+      SUFFIX="gpu-bf16native"
+      NATIVE_ENV="QUERN_GPT_OSS_BF16_NATIVE_GEMM=1"
+    fi
+    LOG_FILE="$HOME/quern-gpt-oss-profile-run-$SUFFIX.log"
+    TIME_FILE="$HOME/quern-gpt-oss-profile-time-$SUFFIX.log"
 
-  echo "== Generation ($MAX_TOKENS tokens, mode=$RUN_MODE, RUST_LOG=debug) ==" | tee -a "$RESULT_FILE"
-  set +e
-  # QUERN_GPT_OSS_MOE_KEY_DIAG (issue #134's own MoeKeyDiag): harmless
-  # on the CPU-only path (expert_mlp's early-return branch there never
-  # reaches the diagnostic code at all), and only an extra GPU-cache
-  # lock peek per expert lookup on the --gpu path -- acceptable for a
-  # single diagnostic run like this one, not left on by default.
-  # `/usr/bin/time -v -o "$TIME_FILE"` writes *its own* report to a
-  # separate file (not stderr), so it never mixes into the
-  # RUST_LOG=debug JSON lines the analyzer below parses out of
-  # LOG_FILE.
-  /usr/bin/time -v -o "$TIME_FILE" -- env QUERN_LOG_FORMAT=json RUST_LOG=debug QUERN_GPT_OSS_MOE_KEY_DIAG=1 "$HOME/quern/target/release/quern" --model-dir "$MODEL_DIR" --seed 42 --temp 0 --max "$MAX_TOKENS" $GPU_FLAG "$PROMPT" \
-    </dev/null >"$LOG_FILE" 2>&1
-  RUN_EXIT=$?
-  set -e
-  if [[ "$RUN_EXIT" -ne 0 ]]; then
-    echo "== mode=$RUN_MODE RESULT_MARKER exit=$RUN_EXIT (generation failed -- see $LOG_FILE) ==" | tee -a "$RESULT_FILE"
-    tail -40 "$LOG_FILE" | tee -a "$RESULT_FILE"
-    OVERALL_EXIT="$RUN_EXIT"
-    continue
-  fi
-  echo "== Generated text (mode=$RUN_MODE) ==" | tee -a "$RESULT_FILE"
-  grep -v '"message":"forward' "$LOG_FILE" | tail -5 | tee -a "$RESULT_FILE"
-  echo "== Peak RSS, mode=$RUN_MODE (issue #134's expert-row-cache RAM-pressure check) ==" | tee -a "$RESULT_FILE"
-  grep "Maximum resident set size" "$TIME_FILE" | tee -a "$RESULT_FILE"
+    echo "== Generation ($MAX_TOKENS tokens, mode=$SUFFIX, RUST_LOG=debug) ==" | tee -a "$RESULT_FILE"
+    set +e
+    # QUERN_GPT_OSS_MOE_KEY_DIAG (issue #134's own MoeKeyDiag): harmless
+    # on the CPU-only path (expert_mlp's early-return branch there never
+    # reaches the diagnostic code at all), and only an extra GPU-cache
+    # lock peek per expert lookup on the --gpu path -- acceptable for a
+    # single diagnostic run like this one, not left on by default.
+    # `/usr/bin/time -v -o "$TIME_FILE"` writes *its own* report to a
+    # separate file (not stderr), so it never mixes into the
+    # RUST_LOG=debug JSON lines the analyzer below parses out of
+    # LOG_FILE. $NATIVE_ENV is empty (no-op) unless this is the
+    # direct-BF16-GEMM variant.
+    /usr/bin/time -v -o "$TIME_FILE" -- env QUERN_LOG_FORMAT=json RUST_LOG=debug QUERN_GPT_OSS_MOE_KEY_DIAG=1 $NATIVE_ENV "$HOME/quern/target/release/quern" --model-dir "$MODEL_DIR" --seed 42 --temp 0 --max "$MAX_TOKENS" $GPU_FLAG "$PROMPT" \
+      </dev/null >"$LOG_FILE" 2>&1
+    RUN_EXIT=$?
+    set -e
+    if [[ "$RUN_EXIT" -ne 0 ]]; then
+      echo "== mode=$SUFFIX RESULT_MARKER exit=$RUN_EXIT (generation failed -- see $LOG_FILE) ==" | tee -a "$RESULT_FILE"
+      tail -40 "$LOG_FILE" | tee -a "$RESULT_FILE"
+      OVERALL_EXIT="$RUN_EXIT"
+      continue
+    fi
+    echo "== Generated text (mode=$SUFFIX) ==" | tee -a "$RESULT_FILE"
+    grep -v '"message":"forward' "$LOG_FILE" | tail -5 | tee -a "$RESULT_FILE"
+    echo "== Peak RSS, mode=$SUFFIX (issue #134's expert-row-cache RAM-pressure check) ==" | tee -a "$RESULT_FILE"
+    grep "Maximum resident set size" "$TIME_FILE" | tee -a "$RESULT_FILE"
 
-  echo "== Per-decode-step breakdown, mode=$RUN_MODE (prefill excluded) ==" | tee -a "$RESULT_FILE"
-  python3 "$HOME/quern/cloud/runpod/remote/analyze_gpt_oss_breakdown.py" "$LOG_FILE" | tee -a "$RESULT_FILE"
+    echo "== Per-decode-step breakdown, mode=$SUFFIX (prefill excluded) ==" | tee -a "$RESULT_FILE"
+    python3 "$HOME/quern/cloud/runpod/remote/analyze_gpt_oss_breakdown.py" "$LOG_FILE" | tee -a "$RESULT_FILE"
+  done
 done
+
+if [[ " ${GPU_VARIANTS[*]} " == *" 0 "* && " ${GPU_VARIANTS[*]} " == *" 1 "* ]] && [[ " ${MODES_TO_RUN[*]} " == *" gpu "* ]]; then
+  echo "== Generated-text A/B diff, widen-based vs direct-BF16-GEMM (temp=0 greedy decode -- any divergence here is the correctness check this path's own implementation instructions asked for) ==" | tee -a "$RESULT_FILE"
+  diff <(grep -v '"message":"forward' "$HOME/quern-gpt-oss-profile-run-gpu.log" | tail -5) \
+       <(grep -v '"message":"forward' "$HOME/quern-gpt-oss-profile-run-gpu-bf16native.log" | tail -5) \
+    | tee -a "$RESULT_FILE" || echo "(diff exit!=0 means a difference was found -- see above; exit=0 means the generated text matched exactly)" | tee -a "$RESULT_FILE"
+fi
 
 echo "== RESULT_MARKER exit=$OVERALL_EXIT ==" | tee -a "$RESULT_FILE"
 exit "$OVERALL_EXIT"
