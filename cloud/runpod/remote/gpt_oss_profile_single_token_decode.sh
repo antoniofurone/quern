@@ -50,6 +50,30 @@ BF16_NATIVE="${5:-0}"
 RESULT_FILE="$HOME/quern-gpt-oss-profile-result.txt"
 PROMPT="Tell me a short fact about the planet Mars."
 
+# The real generated text (`generate.rs`'s own `print!("{chunk}")`,
+# streamed token-by-token with no trailing newline per chunk) and the
+# RUST_LOG=debug JSON tracing lines share the same stdout/stderr stream
+# this script redirects into one log file -- found (2027-01-02, this
+# same A/B validation run) that the previous `grep -v '"message":"forward'
+# | tail -5` approach never actually filtered anything out for gpt-oss:
+# its own message field is `"gpt-oss forward_batch breakdown"`, which
+# that pattern doesn't match at all, so "Generated text" sections (and
+# this script's own A/B diff) were silently showing/diffing trailing
+# debug JSON instead of the model's real output -- the diff then always
+# "found a difference" (different per-step counters between runs),
+# telling nothing about actual correctness. Each JSON tracing line is
+# self-contained on its own line (its own trailing newline from
+# tracing-subscriber), so stripping every `{"timestamp":...}\n` match
+# leaves only the real printed text, wherever it's interleaved.
+extract_generated_text() {
+  python3 -I -c '
+import re, sys
+with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
+    data = f.read()
+sys.stdout.write(re.sub(r"\{\"timestamp\":.*?\}\n", "", data))
+' "$1"
+}
+
 {
   echo "== $(date -u +%FT%TZ) =="
   echo "== Profiling: $MODEL_REPO @ branch $BRANCH, mode=$MODE =="
@@ -170,7 +194,7 @@ for RUN_MODE in "${MODES_TO_RUN[@]}"; do
       continue
     fi
     echo "== Generated text (mode=$SUFFIX) ==" | tee -a "$RESULT_FILE"
-    grep -v '"message":"forward' "$LOG_FILE" | tail -5 | tee -a "$RESULT_FILE"
+    extract_generated_text "$LOG_FILE" | tee -a "$RESULT_FILE"
     echo "== Peak RSS, mode=$SUFFIX (issue #134's expert-row-cache RAM-pressure check) ==" | tee -a "$RESULT_FILE"
     grep "Maximum resident set size" "$TIME_FILE" | tee -a "$RESULT_FILE"
 
@@ -181,8 +205,8 @@ done
 
 if [[ " ${GPU_VARIANTS[*]} " == *" 0 "* && " ${GPU_VARIANTS[*]} " == *" 1 "* ]] && [[ " ${MODES_TO_RUN[*]} " == *" gpu "* ]]; then
   echo "== Generated-text A/B diff, widen-based vs direct-BF16-GEMM (temp=0 greedy decode -- any divergence here is the correctness check this path's own implementation instructions asked for) ==" | tee -a "$RESULT_FILE"
-  diff <(grep -v '"message":"forward' "$HOME/quern-gpt-oss-profile-run-gpu.log" | tail -5) \
-       <(grep -v '"message":"forward' "$HOME/quern-gpt-oss-profile-run-gpu-bf16native.log" | tail -5) \
+  diff <(extract_generated_text "$HOME/quern-gpt-oss-profile-run-gpu.log") \
+       <(extract_generated_text "$HOME/quern-gpt-oss-profile-run-gpu-bf16native.log") \
     | tee -a "$RESULT_FILE" || echo "(diff exit!=0 means a difference was found -- see above; exit=0 means the generated text matched exactly)" | tee -a "$RESULT_FILE"
 fi
 

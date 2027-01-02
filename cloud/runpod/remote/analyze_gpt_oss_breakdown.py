@@ -25,6 +25,15 @@ CUMULATIVE_FIELDS = [
     "gpu_cache_hits", "gpu_cache_misses", "gpu_cache_miss_bytes",
     "ram_cache_hits", "ram_cache_misses", "ram_cache_miss_bytes",
     "gpu_upload_ns", "gpu_gemm_ns", "gpu_dtoh_ns", "gpu_convert_ns", "gpu_prep_ns",
+    # Issue #134's direct-BF16 GEMM path: host-side f32->bf16 narrowing
+    # of the activation, 0 unless QUERN_GPT_OSS_BF16_NATIVE_GEMM was
+    # set -- added to FIELD_RE's own extraction list here, not just to
+    # the GPU-time-split print block below, after a first run showed it
+    # always reading back as 0 even on a run where the raw JSON log
+    # lines clearly had it growing: the print block's own `.get(...)`
+    # call silently defaults to 0 for any field that was never captured
+    # into a record in the first place.
+    "gpu_bf16_native_narrow_ns",
     "ram_decode_ns", "ram_lock_ns",
     # Only nonzero when QUERN_GPT_OSS_MOE_KEY_DIAG was set for this run
     # (issue #134's own MoeKeyDiag) -- classifies each GPU-cache miss
