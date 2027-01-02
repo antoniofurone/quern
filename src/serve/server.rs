@@ -375,7 +375,16 @@ fn handle_chat_completions(
     let tool_stop_id = if chat_req.tools.is_some() { eom_id } else { None };
     let detect_tools = chat_req.tools.is_some();
     let req = CompletionRequest { toks, stop_id, tool_stop_id, seed: chat_req.seed, max_new: chat_req.max_tokens, sampling: &chat_req.sampling, detect_tools };
-    let result = generate::complete(model, req, batcher, Some(prefix_cache), |_| {});
+    // The worker still owns the HTTP request if generation unwinds. Never
+    // send the panic payload (which may contain request data) to the client.
+    let completion = std::panic::catch_unwind(|| generate::complete(model, req, batcher, Some(prefix_cache), |_| {}));
+    let result = match completion.unwrap_or(Err("generation panicked")) {
+        Ok(result) => result,
+        Err(reason) => {
+            tracing::error!(reason, "generazione fallita");
+            return respond_error(request, 500, "errore interno durante la generazione");
+        }
+    };
 
     let response_model = chat_req.model.as_deref().unwrap_or(model_name);
     respond(request, 200, &completion_response(response_model, &result))
@@ -598,7 +607,8 @@ fn respond(request: tiny_http::Request, status: u16, body: &json::Value) -> u16 
 fn respond_error(request: tiny_http::Request, status: u16, message: &str) -> u16 {
     let mut error = HashMap::new();
     error.insert("message".to_string(), json::Value::Str(message.to_string()));
-    error.insert("type".to_string(), json::Value::Str("invalid_request_error".to_string()));
+    let kind = if status >= 500 { "server_error" } else { "invalid_request_error" };
+    error.insert("type".to_string(), json::Value::Str(kind.to_string()));
     let mut root = HashMap::new();
     root.insert("error".to_string(), json::Value::Obj(error));
     respond(request, status, &json::Value::Obj(root))
