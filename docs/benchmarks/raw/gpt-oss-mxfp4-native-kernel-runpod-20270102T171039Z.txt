@@ -1,0 +1,131 @@
+== 2027-01-02T17:10:54Z ==
+== gpt-oss MXFP4-native-kernel numeric validation: branch=issue-134-gpt-oss-20b ==
+== nvidia-smi ==
+Sat Jan  2 17:10:55 2027       
++-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 595.112.07             Driver Version: 595.112.07     CUDA Version: 13.2     |
++-----------------------------------------+------------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|                                         |                        |               MIG M. |
+|=========================================+========================+======================|
+|   0  NVIDIA H100 80GB HBM3          On  |   00000000:3B:00.0 Off |                    0 |
+| N/A   32C    P0             70W /  700W |       0MiB /  81559MiB |      0%      Default |
+|                                         |                        |             Disabled |
++-----------------------------------------+------------------------+----------------------+
+
++-----------------------------------------------------------------------------------------+
+| Processes:                                                                              |
+|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |
+|        ID   ID                                                               Usage      |
+|=========================================================================================|
+|  No running processes found                                                             |
++-----------------------------------------------------------------------------------------+
+== free -h ==
+               total        used        free      shared  buff/cache   available
+Mem:           2.0Ti       261Gi       844Gi       202Gi       1.1Ti       1.7Ti
+Swap:             0B          0B          0B
+== df -h $HOME ==
+Filesystem      Size  Used Avail Use% Mounted on
+overlay          60G   16M   60G   1% /
+== Checking for cuBLAS runtime (matches quern's pinned cuda-12000 feature) ==
+libcublas.so already present -- skipping install
+== Installing Rust (rustup, stable) ==
+rustc 1.101.0 (4fe83d837 2026-12-22)
+== Cloning quern @ issue-134-gpt-oss-20b ==
+f906b4b9924300022dc7c9806f781623ac8f33db
+== cargo build --release --features gpu ==
+   Compiling smallvec v1.16.7
+   Compiling chunked_transfer v1.5.0
+   Compiling bit-set v0.8.0
+   Compiling tracing-log v0.2.0
+   Compiling tiny_http v0.12.0
+   Compiling aho-corasick v1.1.5
+   Compiling syn v3.0.10
+   Compiling sysinfo v0.40.5
+   Compiling memmap2 v0.9.12
+   Compiling rayon v1.12.0
+   Compiling regex-automata v0.4.19
+   Compiling tracing-serde v0.2.1
+   Compiling tracing-attributes v0.1.32
+   Compiling minijinja-contrib v3.1.0
+   Compiling tracing v0.1.45
+   Compiling matchers v0.2.0
+   Compiling fancy-regex v0.22.0
+   Compiling tracing-subscriber v0.3.24
+   Compiling quern v0.1.1 (/root/quern)
+    Finished `release` profile [optimized] target(s) in 16.87s
+== Downloading openai/gpt-oss-20b (real MXFP4 checkpoint) ==
+scarico https://huggingface.co/openai/gpt-oss-20b/resolve/main/config.json -> /root/models/gpt-oss-20b/config.json
+scarico https://huggingface.co/openai/gpt-oss-20b/resolve/main/tokenizer.json -> /root/models/gpt-oss-20b/tokenizer.json
+scarico https://huggingface.co/openai/gpt-oss-20b/resolve/main/tokenizer_config.json -> /root/models/gpt-oss-20b/tokenizer_config.json
+scarico https://huggingface.co/openai/gpt-oss-20b/resolve/main/chat_template.jinja -> /root/models/gpt-oss-20b/chat_template.jinja
+scarico https://huggingface.co/openai/gpt-oss-20b/resolve/main/model.safetensors.index.json -> /root/models/gpt-oss-20b/model.safetensors.index.json
+scarico https://huggingface.co/openai/gpt-oss-20b/resolve/main/model-00000-of-00002.safetensors -> /root/models/gpt-oss-20b/model-00000-of-00002.safetensors
+scarico https://huggingface.co/openai/gpt-oss-20b/resolve/main/model-00001-of-00002.safetensors -> /root/models/gpt-oss-20b/model-00001-of-00002.safetensors
+scarico https://huggingface.co/openai/gpt-oss-20b/resolve/main/model-00002-of-00002.safetensors -> /root/models/gpt-oss-20b/model-00002-of-00002.safetensors
+fatto: modello pronto in /root/models/gpt-oss-20b
+
+== Logit-level correctness: MXFP4-native kernel vs existing F32-cache fallback, same checkpoint, 12 tokens/prompt, --gpu, no --quantize ==
+-- prompt 0: Tell me a short fact about the planet Mars. --
+  [prompt 0] step 0: top1 MATCH (a=279@16.4890, b=279@16.4853)  max_abs_diff=0.141903  mean_abs_diff=0.01979114
+  [prompt 0] step 1: top1 MATCH (a=145473@21.5822, b=145473@21.5844)  max_abs_diff=0.133327  mean_abs_diff=0.01429162
+  [prompt 0] step 2: top1 MATCH (a=382@18.9687, b=382@18.9713)  max_abs_diff=0.095049  mean_abs_diff=0.01121030
+  [prompt 0] step 3: top1 MATCH (a=4783@19.4006, b=4783@19.3999)  max_abs_diff=0.039412  mean_abs_diff=0.00450029
+  [prompt 0] step 4: top1 MATCH (a=4358@21.5288, b=4358@21.5367)  max_abs_diff=0.047925  mean_abs_diff=0.01091493
+  [prompt 0] step 5: top1 MATCH (a=290@22.3632, b=290@22.3557)  max_abs_diff=0.034705  mean_abs_diff=0.00869991
+  [prompt 0] step 6: top1 MATCH (a=392@22.7985, b=392@22.8001)  max_abs_diff=0.032512  mean_abs_diff=0.00414938
+  [prompt 0] step 7: top1 MATCH (a=7805@35.4719, b=7805@35.4778)  max_abs_diff=0.040341  mean_abs_diff=0.00642987
+  [prompt 0] step 8: top1 MATCH (a=40880@31.9852, b=40880@31.9739)  max_abs_diff=0.047005  mean_abs_diff=0.01145892
+  [prompt 0] step 9: top1 MATCH (a=1@25.2173, b=1@25.2301)  max_abs_diff=0.021075  mean_abs_diff=0.00285660
+  [prompt 0] step 10: top1 MATCH (a=2236@22.4939, b=2236@22.4991)  max_abs_diff=0.019948  mean_abs_diff=0.00279945
+  [prompt 0] step 11: top1 MATCH (a=328@20.7879, b=328@20.7948)  max_abs_diff=0.030353  mean_abs_diff=0.00589570
+  [prompt 0] summary over 12 steps: argmax_match=12/12  max_abs_diff_overall=0.141903  avg_mean_abs_diff=0.00858318
+prompt 0: no fallback warning in the KERNEL run's log -- the MXFP4-native kernel path was actually exercised
+-- prompt 1: What is the capital of Japan? --
+  [prompt 1] step 0: top1 MATCH (a=2207@13.2553, b=2207@13.2577)  max_abs_diff=0.020674  mean_abs_diff=0.00272031
+  [prompt 1] step 1: top1 MATCH (a=271@16.8260, b=271@16.8338)  max_abs_diff=0.015827  mean_abs_diff=0.00232883
+  [prompt 1] step 2: top1 MATCH (a=1862@14.7038, b=1862@14.7029)  max_abs_diff=0.014600  mean_abs_diff=0.00224452
+  [prompt 1] step 3: top1 MATCH (a=271@23.2567, b=271@23.2567)  max_abs_diff=0.018380  mean_abs_diff=0.00259987
+  [prompt 1] step 4: top1 MATCH (a=405@18.0001, b=405@17.9953)  max_abs_diff=0.017425  mean_abs_diff=0.00235949
+  [prompt 1] step 5: top1 MATCH (a=309@23.2993, b=309@23.3044)  max_abs_diff=0.015301  mean_abs_diff=0.00223416
+  [prompt 1] step 6: top1 MATCH (a=461@19.0695, b=461@19.0744)  max_abs_diff=0.016673  mean_abs_diff=0.00244930
+  [prompt 1] step 7: top1 MATCH (a=14921@19.8347, b=14921@19.8400)  max_abs_diff=0.018309  mean_abs_diff=0.00255066
+  [prompt 1] step 8: top1 MATCH (a=2337@22.3797, b=2337@22.3866)  max_abs_diff=0.016514  mean_abs_diff=0.00243608
+  [prompt 1] step 9: top1 MATCH (a=461@20.6599, b=461@20.5456)  max_abs_diff=0.614635  mean_abs_diff=0.11178683
+  [prompt 1] step 10: top1 MATCH (a=20600@17.9763, b=20600@17.9991)  max_abs_diff=0.086955  mean_abs_diff=0.01400331
+  [prompt 1] step 11: top1 MATCH (a=11955@19.8930, b=11955@19.8832)  max_abs_diff=0.079854  mean_abs_diff=0.00774371
+  [prompt 1] summary over 12 steps: argmax_match=12/12  max_abs_diff_overall=0.614635  avg_mean_abs_diff=0.01295476
+prompt 1: no fallback warning in the KERNEL run's log -- the MXFP4-native kernel path was actually exercised
+-- prompt 2: Explain photosynthesis in one sentence. --
+  [prompt 2] step 0: top1 MATCH (a=410@14.1215, b=410@14.1278)  max_abs_diff=0.020308  mean_abs_diff=0.00486506
+  [prompt 2] step 1: top1 MATCH (a=4066@15.5649, b=4066@15.5628)  max_abs_diff=0.022509  mean_abs_diff=0.00347388
+  [prompt 2] step 2: top1 MATCH (a=256@17.7083, b=256@17.7008)  max_abs_diff=0.019874  mean_abs_diff=0.00272970
+  [prompt 2] step 3: top1 MATCH (a=425@15.4817, b=425@15.4754)  max_abs_diff=0.018151  mean_abs_diff=0.00439970
+  [prompt 2] step 4: top1 MATCH (a=38941@16.5412, b=38941@16.5392)  max_abs_diff=0.018186  mean_abs_diff=0.00325019
+  [prompt 2] step 5: top1 MATCH (a=73972@20.7248, b=73972@20.7234)  max_abs_diff=0.017708  mean_abs_diff=0.00257975
+  [prompt 2] step 6: top1 MATCH (a=382@19.3538, b=382@19.3573)  max_abs_diff=0.017915  mean_abs_diff=0.00284061
+  [prompt 2] step 7: top1 MATCH (a=290@20.6714, b=290@20.6714)  max_abs_diff=0.013275  mean_abs_diff=0.00192939
+  [prompt 2] step 8: top1 MATCH (a=2273@24.0544, b=2273@24.0333)  max_abs_diff=0.082583  mean_abs_diff=0.01525761
+  [prompt 2] step 9: top1 MATCH (a=656@21.2864, b=656@21.2956)  max_abs_diff=0.056959  mean_abs_diff=0.00748572
+  [prompt 2] step 10: top1 MATCH (a=1118@23.9263, b=1118@23.9260)  max_abs_diff=0.022826  mean_abs_diff=0.00338101
+  [prompt 2] step 11: top1 MATCH (a=8851@24.7674, b=8851@24.6991)  max_abs_diff=0.707279  mean_abs_diff=0.12261959
+  [prompt 2] summary over 12 steps: argmax_match=12/12  max_abs_diff_overall=0.707279  avg_mean_abs_diff=0.01456768
+prompt 2: no fallback warning in the KERNEL run's log -- the MXFP4-native kernel path was actually exercised
+-- prompt 3: Write a haiku about the ocean. --
+  [prompt 3] step 0: top1 MATCH (a=279@15.0543, b=279@15.1005)  max_abs_diff=0.093571  mean_abs_diff=0.01444448
+  [prompt 3] step 1: top1 MATCH (a=54@21.3467, b=54@21.3681)  max_abs_diff=0.057469  mean_abs_diff=0.00879237
+  [prompt 3] step 2: top1 MATCH (a=6808@25.7892, b=6808@25.8471)  max_abs_diff=0.057924  mean_abs_diff=0.00591318
+  [prompt 3] step 3: top1 MATCH (a=20840@18.5562, b=20840@18.5774)  max_abs_diff=0.034648  mean_abs_diff=0.00532208
+  [prompt 3] step 4: top1 MATCH (a=402@18.4701, b=402@18.4795)  max_abs_diff=0.029308  mean_abs_diff=0.00484143
+  [prompt 3] step 5: top1 MATCH (a=290@20.1471, b=290@20.1674)  max_abs_diff=0.039095  mean_abs_diff=0.00522610
+  [prompt 3] step 6: top1 MATCH (a=47584@24.0353, b=47584@24.0584)  max_abs_diff=0.031102  mean_abs_diff=0.00635600
+  [prompt 3] step 7: top1 MATCH (a=412@19.1688, b=412@19.1877)  max_abs_diff=0.025431  mean_abs_diff=0.00314846
+  [prompt 3] step 8: top1 MATCH (a=72368@20.4398, b=72368@20.4551)  max_abs_diff=0.036767  mean_abs_diff=0.00478734
+  [prompt 3] step 9: top1 MATCH (a=29158@18.0669, b=29158@18.0797)  max_abs_diff=0.022961  mean_abs_diff=0.00332982
+  [prompt 3] step 10: top1 MATCH (a=65651@18.2965, b=65651@18.2969)  max_abs_diff=0.023920  mean_abs_diff=0.00354482
+  [prompt 3] step 11: top1 MATCH (a=290@21.6866, b=290@21.7092)  max_abs_diff=0.024504  mean_abs_diff=0.00466123
+  [prompt 3] summary over 12 steps: argmax_match=12/12  max_abs_diff_overall=0.093571  avg_mean_abs_diff=0.00586394
+prompt 3: no fallback warning in the KERNEL run's log -- the MXFP4-native kernel path was actually exercised
+
+== RESULT_MARKER exit=0 fallback_seen=0 ==
