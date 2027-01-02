@@ -388,6 +388,51 @@ pub fn matmul_bf16_native(a: &[f32], w_bits: &[u16], t: usize, n: usize, m: usiz
     out
 }
 
+/// Narrows one `f32` to its nearest BF16 bit pattern, round-to-nearest-
+/// even on the 16 low bits a BF16 cast drops -- the numeric inverse of
+/// this project's own *exact* BF16->F32 widen (`f32_bits =
+/// u32(bf16_bits) << 16`, see `gpu.rs`'s `bf16_bits_to_f32` kernel doc
+/// comment and `axpy_bf16`'s own). Narrowing, unlike widening, is
+/// inherently lossy, so which of the two representable BF16 values a
+/// given `f32` rounds to matters: plain truncation (`(bits >> 16) as
+/// u16`) would silently round every halfway case toward zero, the same
+/// small systematic bias this function avoids by rounding ties to even
+/// -- the same rule IEEE-754 arithmetic itself uses, and the one every
+/// other BF16 cast in ML tooling (TensorFlow, Eigen, PyTorch) implements
+/// this same way. Exists for issue #134's direct-BF16 GPU GEMM path
+/// (`gpu.rs`'s `run_batched_gemm_bf16_native`): narrowing the tiny
+/// activation row to BF16 there, instead of widening the whole weight
+/// matrix to `f32` as the existing path does, is the entire point of
+/// that path. `allow(dead_code)`: its only caller lives behind the
+/// optional `gpu` Cargo feature, so a build without it never calls this
+/// -- kept `pub` and unconditionally compiled (not `#[cfg(feature =
+/// "gpu")]` itself) so its own unit tests below still run, and this
+/// rounding arithmetic stays verified, on a machine with no GPU feature
+/// enabled at all.
+#[allow(dead_code)]
+pub fn f32_to_bf16_round(x: f32) -> u16 {
+    let bits = x.to_bits();
+    if x.is_nan() {
+        // The rounding arithmetic below is only proven correct for
+        // finite inputs: a NaN's mantissa bits are already all-ones, so
+        // adding a rounding bias could in principle carry out of the
+        // mantissa into the exponent and silently turn it into +-
+        // infinity. Not expected to ever see a NaN activation in a
+        // correctly behaving model, but mapping it to a real, quiet
+        // BF16 NaN explicitly is cheaper than proving that can't happen.
+        return ((bits >> 16) as u16) | 0x0040;
+    }
+    let rounding_bias = 0x0000_7fffu32 + ((bits >> 16) & 1);
+    (bits.wrapping_add(rounding_bias) >> 16) as u16
+}
+
+/// [`f32_to_bf16_round`] applied element-wise. Same `allow(dead_code)`
+/// reasoning as that function's own doc comment.
+#[allow(dead_code)]
+pub fn f32_slice_to_bf16_bits(xs: &[f32]) -> Vec<u16> {
+    xs.iter().map(|&x| f32_to_bf16_round(x)).collect()
+}
+
 /// y = a(t x n) @ w(m x n)^T -> t x m, where `w` is stored *out-features*
 /// major: row `j` is output feature `j`'s own `n`-length weight vector --
 /// the layout every plain `nn.Linear` weight has in a Hugging Face
@@ -1037,6 +1082,61 @@ mod tests {
             let want = matmul(&a, &w_f32, t, n, m);
             assert_eq!(got, want, "t={t} n={n} m={m}");
         }
+    }
+
+    #[test]
+    fn f32_to_bf16_round_matches_known_bit_patterns() {
+        // 1.0, -1.0 and 0.0 are exactly representable in BF16 (their low
+        // 16 mantissa bits are already zero), so rounding must be a
+        // no-op for them -- the same known-value sanity check every
+        // other bit-manipulation routine in this file gets.
+        assert_eq!(f32_to_bf16_round(1.0), 0x3f80);
+        assert_eq!(f32_to_bf16_round(-1.0), 0xbf80);
+        assert_eq!(f32_to_bf16_round(0.0), 0x0000);
+    }
+
+    #[test]
+    fn f32_to_bf16_round_rounds_ties_to_even_not_toward_zero() {
+        // `base`'s low 16 bits are exactly 0x8000 (the halfway point
+        // between two adjacent BF16 values) with an *odd* top mantissa
+        // bit (`0x0001`) -- ties-to-even must round this one up (odd ->
+        // even), which plain truncation (`>> 16`) would instead round
+        // down, silently discarding the tie. The paired case one ULP
+        // below, with an *even* top mantissa bit, must round down
+        // (already even, so the tie stays put) -- together these two
+        // cases prove this is genuinely rounding to even, not just
+        // rounding up on every tie. Top 16 bits are the BF16 payload,
+        // low 16 bits are exactly the halfway tie pattern 0x8000.
+        assert_eq!(f32_to_bf16_round(f32::from_bits(0x3f81_8000)), 0x3f82, "odd top mantissa bit on an exact tie must round up to the nearest even value");
+        assert_eq!(f32_to_bf16_round(f32::from_bits(0x3f80_8000)), 0x3f80, "even top mantissa bit on an exact tie must round down, staying even");
+    }
+
+    #[test]
+    fn f32_to_bf16_round_then_widen_is_close_to_the_original() {
+        // Round-trip through BF16 loses precision by construction, but
+        // the error must stay within BF16's own ~3-decimal-digit
+        // precision (roughly 2^-8 relative for a normal value), not
+        // something larger that would indicate a bug in the rounding
+        // arithmetic rather than BF16's inherent resolution.
+        for x in [1.0f32, -1.0, 3.14285, -2.71987, 1000.0, 0.001, 123456.0] {
+            let bits = f32_to_bf16_round(x);
+            let back = f32::from_bits((bits as u32) << 16);
+            let rel_err = ((back - x) / x).abs();
+            assert!(rel_err < 0.01, "x={x} back={back} rel_err={rel_err}");
+        }
+    }
+
+    #[test]
+    fn f32_to_bf16_round_preserves_nan() {
+        assert!(f32::from_bits((f32_to_bf16_round(f32::NAN) as u32) << 16).is_nan());
+    }
+
+    #[test]
+    fn f32_slice_to_bf16_bits_matches_elementwise() {
+        let xs = [1.0f32, -2.5, 0.0, 3.14285];
+        let got = f32_slice_to_bf16_bits(&xs);
+        let want: Vec<u16> = xs.iter().map(|&x| f32_to_bf16_round(x)).collect();
+        assert_eq!(got, want);
     }
 
     #[test]

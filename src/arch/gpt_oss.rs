@@ -187,6 +187,15 @@ pub struct GptOssModel {
     /// before doing any of its own, otherwise-skipped extra cache-lock
     /// work.
     moe_key_diag: Option<Box<MoeKeyDiag>>,
+    /// Issue #134's direct-BF16 GPU GEMM path (see
+    /// `gpu::Matmul::try_matmul_wt_batched_cached_bf16_native`'s own doc
+    /// comment), opt-in via `QUERN_GPT_OSS_BF16_NATIVE_GEMM`, checked
+    /// once at `load()` time like `moe_key_diag`'s own env var. `false`
+    /// (the default) means every call site below behaves exactly as it
+    /// did before this field existed -- this is a plain `bool`, not an
+    /// `Option`, since unlike `MoeKeyDiag` there is no extra per-call
+    /// state to avoid allocating when it's off, just a branch.
+    bf16_native_gemm: bool,
     /// Always-on, CPU-only-path counterpart to the GPU path's own
     /// `prep_ns`/`gemm_ns` split (see `gpu::GpuMatmul`'s doc comment):
     /// `expert_mlp`'s `!self.matmul.is_gpu_active()` branch times its
@@ -719,12 +728,14 @@ impl GptOssModel {
 
         let cfg = GptOssConfig { vocab, ctx, d, heads, kv_heads, head_dim, layers: layers_n, ff, eps, rope_theta, eos_token_id, num_local_experts, num_experts_per_tok, swiglu_limit, swiglu_alpha, rope_scaling };
         let moe_key_diag = std::env::var_os("QUERN_GPT_OSS_MOE_KEY_DIAG").map(|_| Box::new(MoeKeyDiag::default()));
+        let bf16_native_gemm = std::env::var_os("QUERN_GPT_OSS_BF16_NATIVE_GEMM").is_some();
         let model = GptOssModel {
             cfg,
             tensors,
             layers,
             matmul: gpu::Matmul::new(use_gpu, max_vram_pct),
             moe_key_diag,
+            bf16_native_gemm,
             cpu_moe_decode_ns: std::sync::atomic::AtomicU64::new(0),
             cpu_moe_matmul_ns: std::sync::atomic::AtomicU64::new(0),
             cpu_moe_decode_minflt: std::sync::atomic::AtomicU64::new(0),
@@ -905,17 +916,21 @@ impl GptOssModel {
         if let Some(diag) = &self.moe_key_diag {
             diag.record(&key_gu, (layer_idx, false, expert_idx), (d * 2 * ff * 2) as u64, self.matmul.gpu_cache_contains_bf16(&key_gu));
         }
-        let gate_up_batched = self.matmul.try_matmul_wt_batched_cached_bf16_or_f32(
-            &[gathered],
-            &[key_gu.as_str()],
-            &[Box::new(|| None::<(&'s [i8], &'s [f32])>) as Box<dyn Fn() -> Option<(&'s [i8], &'s [f32])> + 's>],
-            &[Box::new(move || self.tensor_bf16_bits_row(&layer.gate_up_w, expert_idx, d * 2 * ff)) as Box<dyn Fn() -> Option<std::borrow::Cow<'s, [u16]>> + 's>],
-            &[Box::new(move || self.tensor_row(&layer.gate_up_w, expert_idx, d * 2 * ff).to_vec()) as Box<dyn Fn() -> Vec<f32> + 's>],
-            rows,
-            d,
-            2 * ff,
-            true,
-        );
+        let gu_keys = [key_gu.as_str()];
+        let gu_int8 = [Box::new(|| None::<(&'s [i8], &'s [f32])>) as Box<dyn Fn() -> Option<(&'s [i8], &'s [f32])> + 's>];
+        let gu_bf16 = [Box::new(move || self.tensor_bf16_bits_row(&layer.gate_up_w, expert_idx, d * 2 * ff)) as Box<dyn Fn() -> Option<std::borrow::Cow<'s, [u16]>> + 's>];
+        let gu_f32 = [Box::new(move || self.tensor_row(&layer.gate_up_w, expert_idx, d * 2 * ff).to_vec()) as Box<dyn Fn() -> Vec<f32> + 's>];
+        // Issue #134's direct-BF16 GEMM path (opt-in, see
+        // `bf16_native_gemm`'s own doc comment): same A/B arrangement as
+        // `moe_single_token_batched_gpu`'s own two call sites, just a
+        // single-item batch here (prefill, `rows` possibly > 1).
+        let gate_up_batched = if self.bf16_native_gemm {
+            self.matmul
+                .try_matmul_wt_batched_cached_bf16_native(&[gathered], &gu_keys, &gu_bf16, rows, d, 2 * ff, true)
+                .or_else(|| self.matmul.try_matmul_wt_batched_cached_bf16_or_f32(&[gathered], &gu_keys, &gu_int8, &gu_bf16, &gu_f32, rows, d, 2 * ff, true))
+        } else {
+            self.matmul.try_matmul_wt_batched_cached_bf16_or_f32(&[gathered], &gu_keys, &gu_int8, &gu_bf16, &gu_f32, rows, d, 2 * ff, true)
+        };
         let mut gate_up = match gate_up_batched {
             Some(mut v) => v.remove(0),
             None => crate::ops::matmul(gathered, &self.tensor_row(&layer.gate_up_w, expert_idx, d * 2 * ff), rows, d, 2 * ff),
@@ -928,17 +943,18 @@ impl GptOssModel {
         if let Some(diag) = &self.moe_key_diag {
             diag.record(&key_down, (layer_idx, true, expert_idx), (ff * d * 2) as u64, self.matmul.gpu_cache_contains_bf16(&key_down));
         }
-        let down_batched = self.matmul.try_matmul_wt_batched_cached_bf16_or_f32(
-            &[fused.as_slice()],
-            &[key_down.as_str()],
-            &[Box::new(|| None::<(&'s [i8], &'s [f32])>) as Box<dyn Fn() -> Option<(&'s [i8], &'s [f32])> + 's>],
-            &[Box::new(move || self.tensor_bf16_bits_row(&layer.down_w, expert_idx, ff * d)) as Box<dyn Fn() -> Option<std::borrow::Cow<'s, [u16]>> + 's>],
-            &[Box::new(move || self.tensor_row(&layer.down_w, expert_idx, ff * d).to_vec()) as Box<dyn Fn() -> Vec<f32> + 's>],
-            rows,
-            ff,
-            d,
-            true,
-        );
+        let down_keys = [key_down.as_str()];
+        let down_int8 = [Box::new(|| None::<(&'s [i8], &'s [f32])>) as Box<dyn Fn() -> Option<(&'s [i8], &'s [f32])> + 's>];
+        let down_bf16 = [Box::new(move || self.tensor_bf16_bits_row(&layer.down_w, expert_idx, ff * d)) as Box<dyn Fn() -> Option<std::borrow::Cow<'s, [u16]>> + 's>];
+        let down_f32 = [Box::new(move || self.tensor_row(&layer.down_w, expert_idx, ff * d).to_vec()) as Box<dyn Fn() -> Vec<f32> + 's>];
+        // Same opt-in direct-BF16 path as the gate_up block above.
+        let down_batched = if self.bf16_native_gemm {
+            self.matmul
+                .try_matmul_wt_batched_cached_bf16_native(&[fused.as_slice()], &down_keys, &down_bf16, rows, ff, d, true)
+                .or_else(|| self.matmul.try_matmul_wt_batched_cached_bf16_or_f32(&[fused.as_slice()], &down_keys, &down_int8, &down_bf16, &down_f32, rows, ff, d, true))
+        } else {
+            self.matmul.try_matmul_wt_batched_cached_bf16_or_f32(&[fused.as_slice()], &down_keys, &down_int8, &down_bf16, &down_f32, rows, ff, d, true)
+        };
         let mut down = match down_batched {
             Some(mut v) => v.remove(0),
             None => crate::ops::matmul(&fused, &self.tensor_row(&layer.down_w, expert_idx, ff * d), rows, ff, d),
@@ -1048,7 +1064,19 @@ impl GptOssModel {
                 }
             }
         }
-        let mut gate_up = self.matmul.try_matmul_wt_batched_cached_bf16_or_f32(&a_batch, &gu_key_refs, &gu_int8, &gu_bf16, &gu_f32, 1, d, 2 * ff, true)?;
+        // Issue #134's direct-BF16 GEMM path (opt-in, see
+        // `bf16_native_gemm`'s own doc comment): tried first when
+        // enabled, falling through to the unmodified dispatch below on
+        // `None` (not all-BF16 for this batch, or no GPU active) -- the
+        // two are kept side by side specifically so they can be A/B
+        // compared, not so one silently replaces the other.
+        let mut gate_up = if self.bf16_native_gemm {
+            self.matmul
+                .try_matmul_wt_batched_cached_bf16_native(&a_batch, &gu_key_refs, &gu_bf16, 1, d, 2 * ff, true)
+                .or_else(|| self.matmul.try_matmul_wt_batched_cached_bf16_or_f32(&a_batch, &gu_key_refs, &gu_int8, &gu_bf16, &gu_f32, 1, d, 2 * ff, true))
+        } else {
+            self.matmul.try_matmul_wt_batched_cached_bf16_or_f32(&a_batch, &gu_key_refs, &gu_int8, &gu_bf16, &gu_f32, 1, d, 2 * ff, true)
+        }?;
 
         let limit = self.cfg.swiglu_limit;
         let alpha = self.cfg.swiglu_alpha;
@@ -1085,7 +1113,14 @@ impl GptOssModel {
             }
         }
         let fused_slices: Vec<&[f32]> = fused.iter().map(|v| v.as_slice()).collect();
-        let mut down = self.matmul.try_matmul_wt_batched_cached_bf16_or_f32(&fused_slices, &down_key_refs, &down_int8, &down_bf16, &down_f32, 1, ff, d, true)?;
+        // Same opt-in direct-BF16 path as the gate_up block above.
+        let mut down = if self.bf16_native_gemm {
+            self.matmul
+                .try_matmul_wt_batched_cached_bf16_native(&fused_slices, &down_key_refs, &down_bf16, 1, ff, d, true)
+                .or_else(|| self.matmul.try_matmul_wt_batched_cached_bf16_or_f32(&fused_slices, &down_key_refs, &down_int8, &down_bf16, &down_f32, 1, ff, d, true))
+        } else {
+            self.matmul.try_matmul_wt_batched_cached_bf16_or_f32(&fused_slices, &down_key_refs, &down_int8, &down_bf16, &down_f32, 1, ff, d, true)
+        }?;
 
         let mut out = vec![0f32; d];
         for (i, &(e, weight)) in picks.iter().enumerate() {
@@ -1155,6 +1190,16 @@ impl GptOssModel {
             offsets.push(total_tn);
             total_tn += tn;
         }
+        // Issue #134: one NVTX range per call, named by shape rather
+        // than guessed from a fixed delay -- every item contributing
+        // exactly one new token is this model's own decode shape
+        // (`moe_single_token_batched_gpu`'s `rows == 1` contract); any
+        // item with more than one is prefill (or a mixed batch, which
+        // still belongs under "prefill" since it's never the steady-
+        // state per-token case the decode numbers are about). A no-op
+        // unless `QUERN_NVTX` is set -- see `gpu::nvtx_range`'s own doc
+        // comment.
+        let _nvtx_phase = gpu::nvtx_range(if tns.iter().all(|&tn| tn == 1) { "gpt_oss.decode" } else { "gpt_oss.prefill" });
 
         // Per-category cache-miss deltas (same "snapshot the cumulative
         // process-wide counters immediately before and after a narrow
@@ -1343,6 +1388,13 @@ impl GptOssModel {
         let (gh, gm, gb) = self.matmul.gpu_cache_stats().unwrap_or((0, 0, 0));
         let (rh, rm, rb) = self.tensors.ram_cache_stats().unwrap_or((0, 0, 0));
         let (upload_ns, gemm_ns, dtoh_ns, convert_ns, prep_ns) = self.matmul.gpu_timing_stats().unwrap_or((0, 0, 0, 0, 0));
+        // Issue #134's direct-BF16 GEMM path (see `bf16_native_gemm`'s
+        // own doc comment): `0` whenever that path is off, or on but
+        // never actually taken (e.g. every batch fell through to the
+        // existing widen-then-f32 dispatch). Its own accessor, not part
+        // of `gpu_timing_stats`'s shared tuple -- see
+        // `gpu_bf16_native_narrow_ns`'s own doc comment for why.
+        let bf16_native_narrow_ns = self.matmul.gpu_bf16_native_narrow_ns().unwrap_or(0);
         let (decode_ns, lock_ns) = self.tensors.ram_timing_stats().unwrap_or((0, 0));
         // `(0, 0, 0, 0, 0, 0)` when `moe_key_diag` is off (the default)
         // -- see `MoeKeyDiag`'s own doc comment on why this is opt-in,
@@ -1367,6 +1419,7 @@ impl GptOssModel {
             gpu_cache_hits = gh, gpu_cache_misses = gm, gpu_cache_miss_bytes = gb,
             ram_cache_hits = rh, ram_cache_misses = rm, ram_cache_miss_bytes = rb,
             gpu_upload_ns = upload_ns, gpu_gemm_ns = gemm_ns, gpu_dtoh_ns = dtoh_ns, gpu_convert_ns = convert_ns, gpu_prep_ns = prep_ns,
+            gpu_bf16_native_narrow_ns = bf16_native_narrow_ns,
             ram_decode_ns = decode_ns, ram_lock_ns = lock_ns,
             cpu_moe_decode_ns, cpu_moe_matmul_ns, cpu_moe_decode_minflt, cpu_moe_decode_majflt,
             embed_gpu_miss, embed_gpu_miss_bytes, embed_ram_miss, embed_ram_miss_bytes,

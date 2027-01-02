@@ -5,7 +5,7 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 
 [dependencies]
-cudarc = { version = "0.19.10", default-features = false, features = ["driver", "cublas", "nvrtc", "dynamic-loading", "cuda-12000"], optional = true }
+cudarc = { version = "0.19.10", default-features = false, features = ["driver", "cublas", "nvrtc", "nvtx", "dynamic-loading", "cuda-12000"], optional = true }
 fancy-regex = "0.22.0"
 libc = "0.2.192"
 memmap2 = "0.9.12"

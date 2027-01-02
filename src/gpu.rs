@@ -258,7 +258,7 @@
 //! kernel started with before any later fusion/tiling optimization.
 
 #[cfg(feature = "gpu")]
-use cudarc::cublas::sys::{cublasOperation_t, cublasSgemmBatched};
+use cudarc::cublas::sys::{cublasComputeType_t, cublasGemmAlgo_t, cublasGemmBatchedEx, cublasOperation_t, cublasSgemmBatched, cudaDataType_t};
 #[cfg(feature = "gpu")]
 use cudarc::cublas::{CudaBlas, Gemm, GemmConfig};
 #[cfg(feature = "gpu")]
@@ -705,6 +705,57 @@ pub fn available() -> bool {
     }
 }
 
+/// Guard returned by [`nvtx_range`]; ends the NVTX range when dropped.
+/// Holds nothing (`None`/no fields) when NVTX is off -- either
+/// `QUERN_NVTX` is unset or the `gpu` feature isn't compiled in -- so a
+/// caller can wrap a range around arbitrary code unconditionally, with
+/// no `cfg(feature = "gpu")` of its own, the same "always constructible,
+/// `gpu`-gated underneath" posture as [`GpuKvCache`]'s
+/// `not(feature = "gpu")` stub.
+#[cfg(feature = "gpu")]
+pub struct NvtxRangeGuard(#[allow(dead_code)] Option<cudarc::nvtx::Range>);
+#[cfg(not(feature = "gpu"))]
+pub struct NvtxRangeGuard;
+
+/// Starts an NVTX range named `name`, for `nsys`/Nsight Systems to show
+/// in its timeline and to group kernels/memcpys by in reports like
+/// `nvtx_sum`/`nvtx_gpu_proj_trace` -- issue #134's own request to
+/// delimit a trace's prefill/decode phases with NVTX ranges instead of a
+/// fixed `nsys profile --delay`, which only approximates where decode
+/// actually starts and can't adapt to a different prompt length or
+/// token count without re-measuring it by hand each time.
+///
+/// Gated behind `QUERN_NVTX` (unset by default), not a per-family env
+/// var like `QUERN_GPT_OSS_MOE_KEY_DIAG`: nothing about this is
+/// gpt-oss-specific, so any future profiling run on any family can opt
+/// in the same way. Checked fresh on every call rather than cached in a
+/// struct field the way `moe_key_diag`/`bf16_native_gemm` are, because
+/// the cost of one extra env var read is negligible next to the forward
+/// pass it wraps, and caching it would need a place to store it that
+/// every arch module's forward pass doesn't already have.
+///
+/// `cudarc`'s own NVTX bindings `dlopen` `libnvToolsExt.so` lazily, on
+/// the first real call, and panic if it can't be found -- so this
+/// function only ever attempts that when `QUERN_NVTX` is actually set,
+/// never by default, and a profiling run on a pod missing the library
+/// is meant to fail loudly rather than silently produce a trace with no
+/// ranges in it.
+pub fn nvtx_range(name: &str) -> NvtxRangeGuard {
+    #[cfg(feature = "gpu")]
+    {
+        if std::env::var_os("QUERN_NVTX").is_some() {
+            NvtxRangeGuard(Some(cudarc::nvtx::scoped_range(name)))
+        } else {
+            NvtxRangeGuard(None)
+        }
+    }
+    #[cfg(not(feature = "gpu"))]
+    {
+        let _ = name;
+        NvtxRangeGuard
+    }
+}
+
 /// The pure arithmetic behind [`GpuMatmul::live_combined_budget_bytes`],
 /// pulled out so it's testable without a real device -- see that
 /// method's own doc comment for why this exact formula (and not the
@@ -1010,6 +1061,41 @@ impl Matmul {
         None
     }
 
+    /// Direct-BF16 sibling of
+    /// [`Matmul::try_matmul_wt_batched_cached_bf16_or_f32`] -- issue
+    /// #134's experimental "step 2" follow-up, see
+    /// [`GpuMatmul::matmul_wt_batched_cached_bf16_native`]'s own doc
+    /// comment for the full rationale (an `nsys` trace found the BF16
+    /// weight-widen kernel consuming more real GPU time than every
+    /// cuBLAS call combined) and why this is a narrower, BF16-only
+    /// dispatcher rather than a new branch inside the existing
+    /// int8/bf16/f32 one. `None` whenever there's no GPU active, any
+    /// batch index isn't BF16 on disk, or the call itself fails --
+    /// every case the caller already has its own unmodified fallback
+    /// for (that same pre-existing `try_matmul_wt_batched_cached_bf16_or_f32`),
+    /// kept side by side specifically so the two can be A/B compared.
+    /// Not wired into any call site by default; `gpt_oss.rs` is the
+    /// only intended caller, gated behind its own opt-in env var.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn try_matmul_wt_batched_cached_bf16_native<Wb>(&self, a_batch: &[&[f32]], keys: &[&str], bf16_w_batch: &[Box<dyn Fn() -> Option<Wb> + '_>], t: usize, n: usize, m: usize, native_layout: bool) -> Option<Vec<Vec<f32>>>
+    where
+        Wb: std::ops::Deref<Target = [u16]>,
+    {
+        #[cfg(feature = "gpu")]
+        if let Some(gpu) = &self.gpu {
+            match gpu.matmul_wt_batched_cached_bf16_native(a_batch, keys, bf16_w_batch, t, n, m, native_layout) {
+                Some(Ok(y)) => return Some(y),
+                Some(Err(e)) => tracing::warn!(error = %e, "GPU direct-BF16 batched matmul failed for this call; falling back to the widen-then-f32 path"),
+                None => {}
+            }
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            let _ = (a_batch, keys, bf16_w_batch, t, n, m, native_layout);
+        }
+        None
+    }
+
     /// Diagnostic-only, read-only peek at whether `key` is currently
     /// resident in the GPU BF16 weight cache -- issue #134's own
     /// `MoeKeyDiag` (`gpt_oss.rs`), gated behind an explicit opt-in env
@@ -1056,6 +1142,21 @@ impl Matmul {
         #[cfg(feature = "gpu")]
         {
             self.gpu.as_deref().map(GpuMatmul::timing_stats)
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            None
+        }
+    }
+
+    /// `GpuMatmul::bf16_native_narrow_ns`'s own passthrough, `None` on
+    /// the CPU path -- see that method's doc comment for why this is a
+    /// separate accessor instead of a sixth element of
+    /// [`Matmul::gpu_timing_stats`]'s own tuple.
+    pub fn gpu_bf16_native_narrow_ns(&self) -> Option<u64> {
+        #[cfg(feature = "gpu")]
+        {
+            self.gpu.as_deref().map(GpuMatmul::bf16_native_narrow_ns)
         }
         #[cfg(not(feature = "gpu"))]
         {
@@ -1255,6 +1356,23 @@ pub struct GpuMatmul {
     /// calls the closure at all (see `peek_bf16`'s own doc comment), so
     /// this is genuinely miss-only work, same contract as `upload_ns`.
     prep_ns: std::sync::atomic::AtomicU64,
+    /// Host-side time spent narrowing an activation row from `f32` to
+    /// raw BF16 bits ([`crate::ops::f32_slice_to_bf16_bits`]), inside
+    /// [`GpuMatmul::run_batched_gemm_bf16_native`] -- issue #134's
+    /// direct-BF16 GEMM path (see
+    /// [`GpuMatmul::matmul_wt_batched_cached_bf16_native`]'s own doc
+    /// comment). Deliberately *not* folded into the shared
+    /// `upload_ns`/`gemm_ns`/`dtoh_ns`/`convert_ns`/`prep_ns` tuple
+    /// [`GpuMatmul::timing_stats`] already exposes to every GPU-capable
+    /// family: that tuple's shape is relied on by more than one family
+    /// (`qwen3.rs` and `gpt_oss.rs` both destructure it positionally),
+    /// and this counter only ever moves on gpt-oss's own opt-in
+    /// experimental path -- exposed instead through its own narrowly-
+    /// scoped accessor, read only by `gpt_oss.rs`, so adding it touches
+    /// no other family's code at all. Stays `0` for the lifetime of any
+    /// call that doesn't go through that path, same "only real work
+    /// counts" contract as every other counter here.
+    bf16_native_narrow_ns: std::sync::atomic::AtomicU64,
     /// Compiled once, lazily tolerant of failure, at construction time
     /// (issue #111, see this module's own doc comment) -- `None` when
     /// `nvrtc` itself, or compiling/loading/looking up this specific
@@ -1434,6 +1552,7 @@ impl GpuMatmul {
             dtoh_ns: std::sync::atomic::AtomicU64::new(0),
             convert_ns: std::sync::atomic::AtomicU64::new(0),
             prep_ns: std::sync::atomic::AtomicU64::new(0),
+            bf16_native_narrow_ns: std::sync::atomic::AtomicU64::new(0),
             bf16_to_f32,
             int8_to_f32,
             causal_gqa_attention,
@@ -1459,6 +1578,15 @@ impl GpuMatmul {
     pub fn timing_stats(&self) -> (u64, u64, u64, u64, u64) {
         use std::sync::atomic::Ordering::Relaxed;
         (self.upload_ns.load(Relaxed), self.gemm_ns.load(Relaxed), self.dtoh_ns.load(Relaxed), self.convert_ns.load(Relaxed), self.prep_ns.load(Relaxed))
+    }
+
+    /// Cumulative nanoseconds since construction spent narrowing
+    /// activations to BF16 for the direct-BF16 GEMM path -- see
+    /// `bf16_native_narrow_ns`'s own doc comment on why this is a
+    /// separate accessor rather than a sixth element of
+    /// [`GpuMatmul::timing_stats`]'s own tuple.
+    pub fn bf16_native_narrow_ns(&self) -> u64 {
+        self.bf16_native_narrow_ns.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// `weight_cache_bf16`'s own currently-configured byte budget
@@ -2242,6 +2370,215 @@ impl GpuMatmul {
         .map_err(|e| format!("INT8->F32 conversion kernel launch failed: {e:?}"))?;
         self.convert_ns.fetch_add(convert_start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(Arc::new(w_f32))
+    }
+
+    /// Direct-BF16 GPU GEMM path (issue #134's follow-up, step 2 of a
+    /// 3-step plan after a real `nsys` trace on an 80GB H100, zero
+    /// eviction, found `bf16_bits_to_f32` -- the kernel
+    /// `matmul_wt_batched_cached_bf16_or_f32` above uses to widen the
+    /// cached BF16 weight to `f32` on *every* call, hit or miss (see
+    /// that method's own hit-path comment) -- consuming 67.7% of all
+    /// real GPU kernel time on a 40-token gpt-oss decode, more than
+    /// every cuBLAS call combined. Instead of widening the whole `n x
+    /// m` weight matrix to `f32` and running an ordinary `f32` GEMM,
+    /// this narrows the *activation* row to BF16 instead (tiny: `t x n`
+    /// elements, vs. the weight's `n x m`) and calls
+    /// `cublasGemmBatchedEx` directly with both operands tagged
+    /// `CUDA_R_16BF` and the output tagged `CUDA_R_32F`
+    /// (`CUBLAS_COMPUTE_32F` accumulation) -- a documented, standard
+    /// cuBLAS combination (matching in/out dtype on A and B, a wider
+    /// accumulation/output dtype), not the *mixed* A/B dtype combination
+    /// (BF16 weight, `f32` activation) cuBLAS does not support in one
+    /// call, which this method's narrowing step exists specifically to
+    /// avoid needing.
+    ///
+    /// Returns `None` whenever any batch index's tensor isn't BF16 on
+    /// disk, or [`GpuMatmul::peek_bf16`]/[`GpuMatmul::cached_upload_bf16`]
+    /// itself fails -- *not* an `f32` fallback the way
+    /// [`GpuMatmul::matmul_wt_batched_cached_bf16_or_f32`] has one: this
+    /// is a narrowly-scoped, opt-in experimental path (gated behind
+    /// `QUERN_GPT_OSS_BF16_NATIVE_GEMM` in `gpt_oss.rs`, its only caller
+    /// so far), and that caller already has its own fully independent,
+    /// separately hardware-verified fallback to retry with on `None` --
+    /// kept side by side, unmodified, specifically so the two can be
+    /// A/B compared rather than this one silently degrading into a code
+    /// path indistinguishable from the other.
+    ///
+    /// Numerically **not** expected to match
+    /// `matmul_wt_batched_cached_bf16_or_f32`'s own output bit-for-bit:
+    /// that path keeps the activation in `f32` throughout and only
+    /// narrows the *weight*; this one narrows both operands to BF16 --
+    /// a strictly lower-precision computation overall, matching what
+    /// the real checkpoint's own BF16/MXFP4 arithmetic looks like
+    /// upstream, not an implementation detail of the widen-then-`f32`-
+    /// GEMM approach. A caller verifying this path's output against a
+    /// reference needs a BF16-precision tolerance, not exact equality.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_wt_batched_cached_bf16_native<Wb>(&self, a_batch: &[&[f32]], keys: &[&str], bf16_w_batch: &[Box<dyn Fn() -> Option<Wb> + '_>], t: usize, n: usize, m: usize, native_layout: bool) -> Option<Result<Vec<Vec<f32>>, String>>
+    where
+        Wb: std::ops::Deref<Target = [u16]>,
+    {
+        let batch_size = a_batch.len();
+        if keys.len() != batch_size || bf16_w_batch.len() != batch_size {
+            return Some(Err(format!(
+                "matmul_wt_batched_cached_bf16_native: mismatched batch lengths (a={batch_size}, keys={}, bf16_w={})",
+                keys.len(),
+                bf16_w_batch.len()
+            )));
+        }
+        if batch_size == 0 {
+            return Some(Ok(Vec::new()));
+        }
+        let stream = self.ctx.default_stream();
+        let mut w_dev: Vec<Arc<CudaSlice<u16>>> = Vec::with_capacity(batch_size);
+        for i in 0..batch_size {
+            if let Some(cached) = self.peek_bf16(keys[i]) {
+                w_dev.push(cached);
+                continue;
+            }
+            let prep_start = std::time::Instant::now();
+            let bits = bf16_w_batch[i]();
+            self.prep_ns.fetch_add(prep_start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            let Some(bits) = bits else {
+                // This index's tensor isn't BF16 on disk -- this path
+                // has no `f32` fallback of its own (see this method's
+                // own doc comment), so the whole batch bows out and
+                // leaves the retry to the caller's separate, unmodified
+                // dispatcher.
+                return None;
+            };
+            match self.cached_upload_bf16(&stream, keys[i], &|| &*bits) {
+                Ok(dev) => w_dev.push(dev),
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        Some(self.run_batched_gemm_bf16_native(&stream, a_batch, w_dev, t, n, m, native_layout))
+    }
+
+    /// [`GpuMatmul::run_batched_sgemm`]'s direct-BF16 sibling -- see
+    /// [`GpuMatmul::matmul_wt_batched_cached_bf16_native`]'s own doc
+    /// comment for the full rationale. Same pointer-array-batched
+    /// `cublasGemmBatchedEx` shape and the same `native_layout`
+    /// `transa`/`lda` selection as `run_batched_sgemm`, but `w_dev` here
+    /// holds each weight's *raw* BF16 bits (`CudaSlice<u16>`, never
+    /// widened to `f32` on the device at all), and the activation is
+    /// narrowed to BF16 on the host
+    /// ([`crate::ops::f32_slice_to_bf16_bits`]) before its own upload
+    /// instead of staying `f32` -- cuBLAS requires `A`/`B` to share one
+    /// data type for this call (`CUDA_R_16BF` here). `C` (the output)
+    /// stays `CUDA_R_32F`: a documented, standard cuBLAS combination
+    /// (wider accumulation and output dtype than the inputs), so the
+    /// caller's own downstream `f32` arithmetic (residual add, RMSNorm,
+    /// ...) needs no further widening.
+    #[allow(clippy::too_many_arguments)]
+    fn run_batched_gemm_bf16_native(&self, stream: &Arc<CudaStream>, a_batch: &[&[f32]], w_dev: Vec<Arc<CudaSlice<u16>>>, t: usize, n: usize, m: usize, native_layout: bool) -> Result<Vec<Vec<f32>>, String> {
+        let batch_size = w_dev.len();
+
+        // Same "upload each distinct `a` slice once, by host pointer
+        // identity" dedup as `run_batched_sgemm`'s own -- just narrowed
+        // to BF16 bits first, and uploaded as `u16` instead of `f32` (a
+        // smaller transfer too, not just a different dtype tag).
+        let mut a_by_ptr: Vec<(usize, Arc<CudaSlice<u16>>)> = Vec::new();
+        let mut a_dev: Vec<Arc<CudaSlice<u16>>> = Vec::with_capacity(batch_size);
+        for &a in a_batch {
+            let ptr = a.as_ptr() as usize;
+            let reused = a_by_ptr.iter().find(|(p, _)| *p == ptr).map(|(_, s)| Arc::clone(s));
+            let slice = match reused {
+                Some(s) => s,
+                None => {
+                    let narrow_start = std::time::Instant::now();
+                    let bits = crate::ops::f32_slice_to_bf16_bits(a);
+                    self.bf16_native_narrow_ns.fetch_add(narrow_start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                    let uploaded = Arc::new(stream.clone_htod(&bits).map_err(|e| format!("host->device copy (a, bf16-narrowed) failed: {e:?}"))?);
+                    a_by_ptr.push((ptr, Arc::clone(&uploaded)));
+                    uploaded
+                }
+            };
+            a_dev.push(slice);
+        }
+
+        let mut c_dev: Vec<CudaSlice<f32>> = Vec::with_capacity(batch_size);
+        for _ in 0..batch_size {
+            c_dev.push(stream.alloc_zeros::<f32>(t * m).map_err(|e| format!("device alloc failed: {e:?}"))?);
+        }
+
+        let mut records = Vec::with_capacity(batch_size * 3);
+        let mut weight_ptrs: Vec<u64> = Vec::with_capacity(batch_size);
+        let mut act_ptrs: Vec<u64> = Vec::with_capacity(batch_size);
+        let mut out_ptrs: Vec<u64> = Vec::with_capacity(batch_size);
+        for ((w, a), c) in w_dev.iter().zip(a_dev.iter()).zip(c_dev.iter_mut()) {
+            let (wp, rw) = w.device_ptr(stream);
+            let (ap, ra) = a.device_ptr(stream);
+            let (cp, rc) = c.device_ptr_mut(stream);
+            weight_ptrs.push(wp);
+            act_ptrs.push(ap);
+            out_ptrs.push(cp);
+            records.push(rw);
+            records.push(ra);
+            records.push(rc);
+        }
+
+        let weight_ptr_arr = stream.clone_htod(&weight_ptrs).map_err(|e| format!("host->device copy (weight pointer array) failed: {e:?}"))?;
+        let act_ptr_arr = stream.clone_htod(&act_ptrs).map_err(|e| format!("host->device copy (activation pointer array) failed: {e:?}"))?;
+        let out_ptr_arr = stream.clone_htod(&out_ptrs).map_err(|e| format!("host->device copy (output pointer array) failed: {e:?}"))?;
+        let (weight_arr_addr, _rwa) = weight_ptr_arr.device_ptr(stream);
+        let (act_arr_addr, _raa) = act_ptr_arr.device_ptr(stream);
+        let (out_arr_addr, _roa) = out_ptr_arr.device_ptr(stream);
+
+        let alpha: f32 = 1.0;
+        let beta: f32 = 0.0;
+        let (weight_transa, weight_lda) = if native_layout {
+            (cublasOperation_t::CUBLAS_OP_N, m as i32)
+        } else {
+            (cublasOperation_t::CUBLAS_OP_T, n as i32)
+        };
+        let gemm_start = std::time::Instant::now();
+        // Safety: same reasoning as `run_batched_sgemm`'s own identical
+        // pointer-array safety comment -- every dimension/stride below
+        // is derived entirely from `t`/`n`/`m`, and each of
+        // `weight_arr_addr`/`act_arr_addr`/`out_arr_addr` points to a
+        // device buffer of exactly `batch_size` addresses, each itself
+        // already uploaded/allocated to exactly the size this call's
+        // `m`/`n`/`k` imply -- `CUDA_R_16BF` for the weight and
+        // activation arrays matches `w_dev`/`a_dev`'s own real on-device
+        // byte layout (raw BF16 bits, `u16`-sized elements), and
+        // `CUDA_R_32F` for the output array matches `c_dev`'s own `f32`
+        // allocation.
+        let status = unsafe {
+            cublasGemmBatchedEx(
+                *self.blas.handle(),
+                weight_transa,
+                cublasOperation_t::CUBLAS_OP_N,
+                m as i32,
+                t as i32,
+                n as i32,
+                (&alpha) as *const f32 as *const std::ffi::c_void,
+                weight_arr_addr as *const *const std::ffi::c_void,
+                cudaDataType_t::CUDA_R_16BF,
+                weight_lda,
+                act_arr_addr as *const *const std::ffi::c_void,
+                cudaDataType_t::CUDA_R_16BF,
+                n as i32,
+                (&beta) as *const f32 as *const std::ffi::c_void,
+                out_arr_addr as *const *mut std::ffi::c_void,
+                cudaDataType_t::CUDA_R_32F,
+                m as i32,
+                batch_size as i32,
+                cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+            )
+        };
+        status.result().map_err(|e| format!("cuBLAS gemmBatchedEx (direct BF16) failed: {e:?}"))?;
+        self.gemm_ns.fetch_add(gemm_start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        drop(records);
+
+        let dtoh_start = std::time::Instant::now();
+        let mut out = Vec::with_capacity(batch_size);
+        for c in &c_dev {
+            out.push(stream.clone_dtoh(c).map_err(|e| format!("device->host copy failed: {e:?}"))?);
+        }
+        self.dtoh_ns.fetch_add(dtoh_start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(out)
     }
 
     /// The batched-GEMM core
@@ -3486,5 +3823,114 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Issue #134, direct-BF16 GEMM path
+    /// ([`GpuMatmul::matmul_wt_batched_cached_bf16_native`]): unlike
+    /// `matmul_wt_batched_cached_bf16_or_f32`'s own CPU reference (which
+    /// only narrows `w`, since that path widens BF16 weights to `f32` on
+    /// the device and leaves the activation `a` as `f32` all the way
+    /// through), this path narrows *both* operands to BF16 on the host
+    /// before upload -- `cublasGemmBatchedEx` requires `A`/`B` to share
+    /// one dtype (`CUDA_R_16BF`), so `a` goes through
+    /// `ops::f32_slice_to_bf16_bits` (round-to-nearest-even) exactly
+    /// like the real `gpt_oss.rs` call sites do. The correct reference
+    /// therefore narrows+widens `a` the same way, on top of the existing
+    /// truncate+widen-exactly convention the other tests in this file
+    /// use for `w` (disk-stored BF16, so truncation -- not rounding --
+    /// is what a real loader would have already done). `C` stays `f32`
+    /// (`CUBLAS_COMPUTE_32F`), so the reference's own matmul can stay
+    /// `f32` throughout once both inputs are widened back. Covers both
+    /// `t == 1` (decode) and `t > 1` (batch/prefill), and both
+    /// `native_layout` values (gpt-oss's `moe_single_token_batched_gpu`/
+    /// `expert_mlp` always pass `true`, but `false` is cheap to cover
+    /// too since `run_batched_gemm_bf16_native` branches on it the same
+    /// way `run_batched_sgemm` does).
+    #[test]
+    #[cfg(feature = "gpu")]
+    fn matmul_wt_batched_cached_bf16_native_matches_narrowed_reference_for_decode_and_batch() {
+        if !available() {
+            eprintln!("skipping: no CUDA device available");
+            return;
+        }
+        let (n, m) = (5, 7);
+        let mut rng = crate::rng::Rng::new(1340);
+        let batch_size = 3;
+
+        for native_layout in [true, false] {
+            for (label, t) in [("decode", 1usize), ("batch", 4usize)] {
+                let a_raw: Vec<f32> = (0..t * n).map(|_| rng.uniform() * 2.0 - 1.0).collect();
+                let a_bits = crate::ops::f32_slice_to_bf16_bits(&a_raw);
+                let a_narrowed: Vec<f32> = a_bits.iter().map(|&b| f32::from_bits((b as u32) << 16)).collect();
+                let a_batch: Vec<&[f32]> = (0..batch_size).map(|_| a_raw.as_slice()).collect();
+
+                let mut w_bits: Vec<Vec<u16>> = Vec::with_capacity(batch_size);
+                let mut expected: Vec<Vec<f32>> = Vec::with_capacity(batch_size);
+                for _ in 0..batch_size {
+                    let raw: Vec<f32> = (0..m * n).map(|_| rng.uniform() * 2.0 - 1.0).collect();
+                    let bits: Vec<u16> = raw.iter().map(|f| (f.to_bits() >> 16) as u16).collect();
+                    let truncated: Vec<f32> = bits.iter().map(|&b| f32::from_bits((b as u32) << 16)).collect();
+                    expected.push(if native_layout { crate::ops::matmul(&a_narrowed, &truncated, t, n, m) } else { crate::ops::matmul_wt(&a_narrowed, &truncated, t, n, m) });
+                    w_bits.push(bits);
+                }
+
+                let gpu = GpuMatmul::new(DEFAULT_MAX_VRAM_PCT).expect("device available per the check above");
+                let keys: Vec<String> = (0..batch_size).map(|i| format!("native-bf16.{native_layout}.{label}.weight.{i}")).collect();
+                let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+                let bf16_closures: Vec<Box<dyn Fn() -> Option<Vec<u16>>>> = w_bits.iter().cloned().map(|bits| Box::new(move || Some(bits.clone())) as Box<dyn Fn() -> Option<Vec<u16>>>).collect();
+
+                let actual = gpu
+                    .matmul_wt_batched_cached_bf16_native(&a_batch, &key_refs, &bf16_closures, t, n, m, native_layout)
+                    .unwrap_or_else(|| panic!("[native_layout={native_layout}, {label}] every index is BF16 on disk, so this path must not bow out"))
+                    .unwrap_or_else(|e| panic!("[native_layout={native_layout}, {label}] direct-BF16 batched gemm should succeed on a real device: {e}"));
+                assert_eq!(actual.len(), expected.len(), "[native_layout={native_layout}, {label}]");
+                for (i, (e, g)) in expected.iter().zip(actual.iter()).enumerate() {
+                    for (ev, gv) in e.iter().zip(g.iter()) {
+                        assert!((ev - gv).abs() < 1e-3, "[native_layout={native_layout}, {label}] batch index {i}: expected {ev}, got {gv}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// `matmul_wt_batched_cached_bf16_native` has no `f32` fallback of
+    /// its own (see its own doc comment) -- the moment *any* index in
+    /// the batch isn't BF16 on disk, the whole call must bow out with
+    /// `None` so the caller's separate, unmodified
+    /// `try_matmul_wt_batched_cached_bf16_or_f32` dispatcher can retry
+    /// the entire batch, rather than this path silently returning a
+    /// partial or wrong result for the other indices.
+    #[test]
+    #[cfg(feature = "gpu")]
+    fn matmul_wt_batched_cached_bf16_native_returns_none_when_any_index_is_not_bf16_on_disk() {
+        if !available() {
+            eprintln!("skipping: no CUDA device available");
+            return;
+        }
+        let (t, n, m) = (1, 5, 2);
+        let mut rng = crate::rng::Rng::new(1341);
+        let batch_size = 3;
+        let a: Vec<f32> = (0..t * n).map(|_| rng.uniform() * 2.0 - 1.0).collect();
+        let a_batch: Vec<&[f32]> = (0..batch_size).map(|_| a.as_slice()).collect();
+        let keys: Vec<String> = (0..batch_size).map(|i| format!("native-bf16-none.weight.{i}")).collect();
+        let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+        // Index 1 isn't BF16 on disk (closure returns `None`), same as
+        // a real tensor that only exists as `f32` -- the other two
+        // indices return `Some`, confirming the `None` wins even when
+        // it isn't the first index checked.
+        let bf16_closures: Vec<Box<dyn Fn() -> Option<Vec<u16>>>> = (0..batch_size)
+            .map(|i| {
+                if i == 1 {
+                    Box::new(|| None) as Box<dyn Fn() -> Option<Vec<u16>>>
+                } else {
+                    let bits: Vec<u16> = (0..m * n).map(|_| rng.uniform().to_bits() as u16).collect();
+                    Box::new(move || Some(bits.clone())) as Box<dyn Fn() -> Option<Vec<u16>>>
+                }
+            })
+            .collect();
+
+        let gpu = GpuMatmul::new(DEFAULT_MAX_VRAM_PCT).expect("device available per the check above");
+        let result = gpu.matmul_wt_batched_cached_bf16_native(&a_batch, &key_refs, &bf16_closures, t, n, m, true);
+        assert!(result.is_none(), "one non-BF16 index must make the whole batch bow out with None, not a partial result");
     }
 }
