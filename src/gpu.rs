@@ -2815,6 +2815,30 @@ impl GpuMatmul {
                 // dispatcher.
                 return None;
             };
+            // Issue #134 review fix: `blocks`/`scales` come from an
+            // arbitrary caller-supplied closure, not from this
+            // method's own validated metadata (unlike
+            // `Mxfp4ExpertTensor::raw_expert_bytes`'s own offset math,
+            // already checked once in `validate`) -- a mismatched
+            // length here would otherwise let the widen kernel below
+            // read past the end of the uploaded device buffers, since
+            // its thread/block indices are derived purely from
+            // `out_features`/`in_features`/`groups`, never from the
+            // actual slice lengths. Checked multiplication: `m`/
+            // `groups` both come from this call's own parameters, but
+            // treated as untrusted the same way `Mxfp4ExpertTensor::
+            // validate` treats checkpoint-header values.
+            let expect_blocks_len = m.checked_mul(groups).and_then(|v| v.checked_mul(crate::weights::mxfp4::BLOCK_BYTES));
+            let expect_scales_len = m.checked_mul(groups);
+            if expect_blocks_len != Some(blocks.len()) || expect_scales_len != Some(scales.len()) {
+                return Some(Err(format!(
+                    "matmul_wt_batched_cached_mxfp4_native: batch index {i}'s blocks/scales length ({}/{}) doesn't match out_features={m} * groups={groups} ({:?}/{:?} bytes expected)",
+                    blocks.len(),
+                    scales.len(),
+                    expect_blocks_len,
+                    expect_scales_len,
+                )));
+            }
             match self.upload_and_widen_mxfp4_to_bf16_bits(&stream, mxfp4_to_bf16_bits, keys[i], &blocks, &scales, m, n, groups) {
                 Ok(dev) => w_dev.push(dev),
                 Err(e) => return Some(Err(e)),
@@ -4336,10 +4360,19 @@ mod tests {
             let mut expected: Vec<Vec<f32>> = Vec::with_capacity(batch_size);
             for _ in 0..batch_size {
                 let blocks: Vec<u8> = (0..m * groups * crate::weights::mxfp4::BLOCK_BYTES).map(|_| (rng.uniform() * 256.0) as u8).collect();
-                // Legal scale bytes only (0xFF is the reserved "block is
-                // NaN" case -- a real checkpoint never emits it either,
-                // see `weights::mxfp4`'s own module doc comment).
-                let scales: Vec<u8> = (0..m * groups).map(|_| (rng.uniform() * 255.0) as u8).collect();
+                // Realistic scale range only (100..=150, comfortably
+                // covering the 117..=128 actually observed in a real
+                // checkpoint -- see the `weights::mxfp4` module doc
+                // comment's own caveat about that range being a
+                // sample, not a guarantee). A user review (2027-01-02)
+                // found the previous `0..=254` range could and did
+                // produce `scale_byte=253` paired with a `+-6.0`
+                // nibble, overflowing the f32 reference to `+-inf` and
+                // making this tolerance-based `abs(diff) < 1e-3`
+                // assertion meaningless for that element. Infinity/NaN
+                // behavior has its own dedicated exact-equality test
+                // below instead of being mixed into this one.
+                let scales: Vec<u8> = (0..m * groups).map(|_| 100u8 + (rng.uniform() * 51.0) as u8).collect();
                 let decoded = crate::weights::mxfp4::dequantize_expert(&blocks, &scales, m, n);
                 let w_narrowed: Vec<f32> = decoded.iter().map(|&x| f32::from_bits((crate::ops::f32_to_bf16_round(x) as u32) << 16)).collect();
                 expected.push(crate::ops::matmul(&a_narrowed, &w_narrowed, t, n, m));
@@ -4361,6 +4394,115 @@ mod tests {
                     assert!((ev - gv).abs() < 1e-3, "[{label}] batch index {i}: expected {ev}, got {gv}");
                 }
             }
+        }
+    }
+
+    /// Dedicated, exact-equality coverage of the two non-finite cases
+    /// the realistic test above deliberately excludes (user review,
+    /// 2027-01-02): a scale byte large enough to overflow a legal
+    /// (non-reserved) value to `+-inf`, and `scale_byte=255`'s
+    /// spec-reserved "whole block is NaN" case (see `weights::mxfp4`'s
+    /// own module doc comment). Both are checked against a CPU
+    /// reference built the same way as the realistic test's own
+    /// (`dequantize_expert` + BF16 narrowing + `ops::matmul`), but
+    /// compared with `==`/`is_nan()` instead of a tolerance:
+    /// IEEE-754 infinity and NaN propagation through multiply-add is
+    /// bit-exact and deterministic on any conforming hardware, so
+    /// there is no rounding noise here to tolerate, and a
+    /// tolerance-based comparison would either panic on `NaN - NaN`
+    /// (always `false`, not `< 1e-3`) or silently pass for the wrong
+    /// reason on `inf - inf` (`NaN`, same problem). Each case is built
+    /// as a single-group (`in_features=32`), single-output-feature
+    /// (`out_features=1`) expert with only one nonzero element, so the
+    /// expected result is unambiguous (see each case's own comment).
+    #[test]
+    #[cfg(feature = "gpu")]
+    #[allow(clippy::type_complexity)]
+    fn matmul_wt_batched_cached_mxfp4_native_handles_infinity_and_nan_consistently_with_reference() {
+        if !available() {
+            eprintln!("skipping: no CUDA device available");
+            return;
+        }
+        let (t, n, m) = (1, 32, 1);
+        let a: Vec<f32> = vec![1.0; n];
+        let a_narrowed: Vec<f32> = a.iter().map(|&x| f32::from_bits((crate::ops::f32_to_bf16_round(x) as u32) << 16)).collect();
+
+        // Case 1: every nibble is 0 (value 0.0) except nibble 7 (value
+        // 6.0, at in-feature index 0), with `scale_byte=254` --
+        // `6.0 * 2^(254-127) = 6.0 * 2^127`, which overflows f32 to
+        // `+inf`; every other element decodes to exactly `0.0` (`0 *
+        // 2^127` doesn't overflow). `matmul`'s single output is then
+        // `1.0*inf + 31*(1.0*0.0) = inf`, not `NaN`, because none of
+        // the zero elements are paired with a non-finite weight.
+        let mut blocks_inf = vec![0u8; crate::weights::mxfp4::BLOCK_BYTES];
+        blocks_inf[0] = 7; // low nibble of byte 0 -> in-feature index 0
+        let scales_inf = vec![254u8];
+
+        // Case 2: `scale_byte=255` makes the *entire* 32-element block
+        // `NaN`, regardless of the (arbitrary) nibble bytes -- so the
+        // single output is `NaN` no matter what `a` is (IEEE-754: any
+        // term `x*NaN` or `x+NaN` is `NaN`).
+        let blocks_nan = vec![0xABu8; crate::weights::mxfp4::BLOCK_BYTES];
+        let scales_nan = vec![255u8];
+
+        for (label, blocks, scales) in [("overflow-to-inf", blocks_inf, scales_inf), ("scale-0xff-to-nan", blocks_nan, scales_nan)] {
+            let decoded = crate::weights::mxfp4::dequantize_expert(&blocks, &scales, m, n);
+            let w_narrowed: Vec<f32> = decoded.iter().map(|&x| f32::from_bits((crate::ops::f32_to_bf16_round(x) as u32) << 16)).collect();
+            let expected = crate::ops::matmul(&a_narrowed, &w_narrowed, t, n, m);
+
+            let gpu = GpuMatmul::new(DEFAULT_MAX_VRAM_PCT).expect("device available per the check above");
+            let keys = [format!("native-mxfp4-nonfinite.{label}.weight.0")];
+            let key_refs = [keys[0].as_str()];
+            let blocks_c = blocks.clone();
+            let scales_c = scales.clone();
+            let mxfp4_closures: [Box<dyn Fn() -> Option<(Vec<u8>, Vec<u8>)>>; 1] = [Box::new(move || Some((blocks_c.clone(), scales_c.clone())))];
+            let a_batch = [a.as_slice()];
+
+            let actual = gpu
+                .matmul_wt_batched_cached_mxfp4_native(&a_batch, &key_refs, &mxfp4_closures, t, n, m, true)
+                .unwrap_or_else(|| panic!("[{label}] every index is MXFP4-backed, so this path must not bow out"))
+                .unwrap_or_else(|e| panic!("[{label}] direct-MXFP4 batched gemm should succeed on a real device: {e}"));
+            assert_eq!(actual.len(), 1, "[{label}]");
+            assert_eq!(expected.len(), 1, "[{label}]");
+            if label == "overflow-to-inf" {
+                assert_eq!(expected[0], f32::INFINITY, "[{label}] reference itself should be +inf -- test construction bug if not");
+                assert_eq!(actual[0][0], f32::INFINITY, "[{label}] expected +inf, got {}", actual[0][0]);
+            } else {
+                assert!(expected[0].is_nan(), "[{label}] reference itself should be NaN -- test construction bug if not");
+                assert!(actual[0][0].is_nan(), "[{label}] expected NaN, got {}", actual[0][0]);
+            }
+        }
+    }
+
+    /// Issue #134 review fix (2027-01-02): a caller-supplied
+    /// `blocks`/`scales` pair whose length doesn't match
+    /// `out_features * groups * BLOCK_BYTES`/`out_features * groups`
+    /// must be rejected with an explicit `Err` before the widen kernel
+    /// launches, not read out of bounds on the device.
+    #[test]
+    #[cfg(feature = "gpu")]
+    #[allow(clippy::type_complexity)]
+    fn matmul_wt_batched_cached_mxfp4_native_rejects_mismatched_blocks_scales_length() {
+        if !available() {
+            eprintln!("skipping: no CUDA device available");
+            return;
+        }
+        let (t, n, m) = (1, 32, 2);
+        let a: Vec<f32> = vec![1.0; n];
+        let a_batch = [a.as_slice()];
+        let keys = ["native-mxfp4-badlen.weight.0"];
+        // Correct length would be m*groups*BLOCK_BYTES = 2*1*16 = 32
+        // bytes; one byte short.
+        let blocks = vec![0u8; 31];
+        let scales = vec![100u8; 2];
+        let mxfp4_closures: [Box<dyn Fn() -> Option<(Vec<u8>, Vec<u8>)>>; 1] = [Box::new(move || Some((blocks.clone(), scales.clone())))];
+
+        let gpu = GpuMatmul::new(DEFAULT_MAX_VRAM_PCT).expect("device available per the check above");
+        let result = gpu.matmul_wt_batched_cached_mxfp4_native(&a_batch, &keys, &mxfp4_closures, t, n, m, true);
+        match result {
+            Some(Err(e)) => assert!(e.contains("doesn't match"), "unexpected error message: {e}"),
+            Some(Ok(_)) => panic!("a mismatched blocks/scales length must not silently succeed"),
+            None => panic!("a mismatched blocks/scales length must still return Some(Err(..)), not None"),
         }
     }
 
